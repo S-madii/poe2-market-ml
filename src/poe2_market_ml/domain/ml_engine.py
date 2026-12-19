@@ -21,7 +21,7 @@ import numpy as np
 from sklearn.ensemble import HistGradientBoostingRegressor
 
 from poe2_market_ml.config import ML_MAX_LOCAL_DAYS
-from poe2_market_ml.domain.act_mapper import evaluate_for_stage
+from poe2_market_ml.domain.act_mapper import evaluate_for_stage, farm_explanation, where_to_get
 from poe2_market_ml.data.fetcher import MarketItem
 
 log = logging.getLogger("poe2_market_ml.ml_engine")
@@ -86,6 +86,11 @@ class Recommendation:
     source_hint: str
     action: str
     extra: dict = field(default_factory=dict)
+    # 0.4.0: where it drops in *this* act, and one line explaining the
+    # ranking (value x liquidity x drop realism) — the Advisor shows both,
+    # so a rank is never just a number with no reason behind it.
+    where: str = ""
+    farm_line: str = ""
 
 
 def sparkline_returns(spark: list[float]) -> list[float]:
@@ -322,7 +327,12 @@ def rank_for_stage(
         if prof.farm_weight <= 0:
             continue
         liq = liquidity_score(it, max_log_vol)
-        fc = forecaster.forecast_pct(it.item_id)
+        # 0.4.0: the ranking must not depend on a forecast being useful.
+        # When the model has not proven itself, fc is shown info-only and
+        # trend_mult is exactly 1.0 — value x liquidity x drop realism
+        # alone decide the order. (This was already the behaviour; it is
+        # now stated, and farm_line makes the three factors visible.)
+        fc = forecaster.forecast_pct(it.item_id) if useful else 0.0
         trend_mult = 1.0 + (max(-0.2, min(0.2, fc / 25.0)) if useful else 0.0)
         value_factor = math.log1p(it.exalt_value) * 18.0 + min(it.exalt_value, 40.0) * 0.6
         score = value_factor * (0.25 + liq / 100.0) * prof.farm_weight * trend_mult
@@ -336,6 +346,8 @@ def rank_for_stage(
                 units_for_goal=(goal_ex / it.exalt_value) if it.exalt_value > 0 else float("inf"),
                 source_hint=prof.source_hint,
                 action=action_label(fc, liq, useful),
+                where=where_to_get(it, act_label, player_level),
+                farm_line=farm_explanation(it, act_label, player_level, liq, score),
             )
         )
     out.sort(key=lambda r: r.score, reverse=True)

@@ -35,8 +35,10 @@
     "arcanist's etcher": [15, 0.95, "Drop / salvage with quality"],
     "chaos orb": [20, 1.05, "Drop (Act 2+)"],
     "greater jeweller's orb": [40, 0.6, "Rare drop (Act 3+)"],
+    "perfect jeweller's orb": [65, 0.5, "Endgame drop (maps)"],
     "divine orb": [45, 0.2, "Rare drop (Act 3+)"],
-    "orb of annulment": [40, 0.35, "Rare drop (Act 3+)"]
+    "orb of annulment": [40, 0.35, "Rare drop (Act 3+)"],
+    "fracturing orb": [65, 0.3, "Endgame drop (maps)"]
   },
   "endgame_essences": ["hysteria", "horror", "delirium", "insanity", "abyss"]
 }

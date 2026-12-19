@@ -1,5 +1,111 @@
 # Changelog
 
+## 0.4.0 — 2026-12-20 (unreleased, branch `upgrade/0.4.0-profit-flips-farm-smoothness`)
+
+The user asked what I thought of the app, and the honest answer was: the
+core loop is right (live prices, farm/sell advice, stash plan) and the
+data honesty is good, but ML forecasts are the weakest part (currently
+`useful=False` with 2 days of local history), the UI is not smooth
+(tables rebuild on every refresh), and the missing pieces that matter
+most are a realised-profit ledger, better flip finding, and better
+per-act farm advice. This release does all of that. 79 tests pass (was 63).
+
+### Functionality — realised-profit ledger (new, highest value)
+- New **Profit** tab (before Settings): log a sale — item, qty, price
+  sold at (Ex each), cost basis if known, date, notes. Cost is a
+  three-way distinction, never guessed: a number (what you paid),
+  0 ("farmed for free", known), or unknown (checkbox, the default).
+- Shows total realised profit (known-cost sales only), total revenue,
+  sales count, profit by category, profit over the last 7 days, and
+  profit per item (best first). A sale with unknown cost contributes
+  revenue but its profit cell is blank — never 0.
+- Persisted in SQLite: new `sales_ledger` table, schema v2 -> v3
+  migration in `_migrate()` (runs in order after the v2 step, so
+  existing DBs migrate in place and keep stash/watchlist/settings).
+- CSV/JSON export, delete-selected, and "Log sale from plan" in the
+  Sell plan card: opens Profit with the first plan step pre-filled —
+  the user still confirms price/qty before anything is logged.
+
+### Functionality — Flip Finder, ranked honestly
+- Flips are now ranked by `Flip.rank_score`: profit × liquidity, with
+  gambles (Essence/Soul-Core rerolls, median outcome) halved and
+  flips whose estimated Gold fee is huge relative to their Ex profit
+  demoted. Gold fees are in Gold, not Exalts, and poe.ninja exposes
+  no Gold->Ex rate — so the fee is shown, never converted and deducted
+  from profit (that would invent a rate). The tooltip and export say so.
+- New columns: Spread %, Buy, Sell, Per hour (est). Per-hour is
+  estimated from units traded per day (volume in Divine / price in
+  Divine, capped at 10 flips/hour) and is blank when volume is too
+  thin to estimate, rather than a fake number.
+- Thresholds, configurable in Settings (defaults in config.py):
+  profit ≥ 0.5 Ex, spread ≥ 5%, liquidity ≥ 1, volume ≥ 0.01 Divine/day.
+  The defaults are deliberately modest: on live data (2026-12-20) most
+  recipe flips trade ~0.01–0.5 Divine/day with liquidity 0–5, so a
+  default of liquidity 12 / volume 0.5 would leave the tab permanently
+  empty — only 1 flip clears the defaults today, and the empty state
+  says which thresholds are hiding the rest. Stale prices (older than
+  1h, from `MarketData.category_ages`) are demoted in ranking and
+  labelled "Stale price — verify in-game", not hidden silently.
+
+### Functionality — farm advice, genuinely per act
+- `Recommendation` now carries `where` and `farm_line`:
+  "Act 2 (Lv 17–32) · Drop (Act 2+) (estimate)" in the detail panel's
+  "Where to get" row, and a one-line ranking explanation in every
+  Advisor row's tooltip: "14.1 Ex · liquidity 100/100 · drop realism
+  1.05 · Drop (Act 2+) (estimate) · score 75.2" (value × liquidity ×
+  drop realism).
+- `drop_rules.json`: added Perfect Jeweller's Orb (endgame) and
+  Fracturing Orb (endgame/maps). Unknown drop sources are now labelled
+  "Unknown drop source — <category> (estimate)" instead of a generic
+  "Endgame <category> content" that sounded like knowledge.
+- Ranking no longer depends on a forecast being useful: when the model
+  has not proven itself, `forecast_pct` is forced to 0 in
+  `rank_for_stage` and the trend multiplier is exactly 1.0.
+
+### UI/UX — ML de-emphasised (not removed, no new model work)
+- Subtitle: "forecasts are info only, never a prediction". ML KPI card:
+  "Info only — not a prediction" with the history behind it ("no local
+  history yet — sparklines only" / "N day(s) of local history"), and
+  when the model is useful it says "(info only)" too. Advisor hint says
+  rankings do not use the forecast column.
+
+### UI/UX — smoothness
+- `RowModel.update_rows()`: when the item set is unchanged (same keys,
+  same order) the table updates in place without a model reset —
+  scroll position and selection survive. Advisor, Flip and Buy tables
+  use it; when rows are added/removed/reordered they fall back to a
+  rebuild that restores the saved scroll position and the selected item
+  (Advisor) instead of jumping to row 0. Stash table preserves its
+  scroll position across rebuilds too.
+- Context changes (Stage/Level/Goal) are debounced 250ms — dragging
+  the Level spinbox no longer rebuilds the Advisor table on every step.
+- No animations were added (they would slow the app down); polish is
+  selection/focus/scroll behaviour only.
+- Two real bugs found while verifying: (1) `_load_settings` set the
+  flip-threshold spinboxes without blocking signals, so
+  `_save_flip_settings` wrote their initial 0 values into QSettings —
+  now blocked while loading. (2) The Profit tab's content is taller
+  than a 768px window, so its layout crushed the Log-a-sale form rows
+  to 15px tall and the spinbox text rendered as a dotted 1px line —
+  the tab now scrolls like the Settings tab, and the form is split
+  into two rows.
+
+### Tests
+- 79 tests, all passing (was 63): new `LedgerTests` (totals, unknown
+  cost is not zero profit, validation/delete, v2->v3 migration keeps
+  stash, export blank profit), `FlipRankingTests` (spread/per-hour,
+  thin volume hidden, low liquidity hidden, stale demotion, gamble
+  demotion), `FarmAdviceTests` (where names the act, unknown stays
+  unknown, ranking explains itself and ignores a useless forecast),
+  `InPlaceUpdateTests` (in-place vs fallback). Existing tests updated
+  for schema v3 and the Profit tab (Settings is now tab index 7).
+- `scripts/smoke_layout.py`: ALL CHECKS PASSED, plus new checks for
+  the Profit tab (profit/revenue KPIs, blank unknown-cost profit),
+  Flip columns + stale demotion, farm explanations, and the ML KPI
+  wording. Screenshots: `docs/screenshots/profit-1366.png`,
+  `docs/screenshots/flips-1366.png` (only 1 flip clears the defaults
+  on live data today — see above).
+
 ## 0.3.3 — 2026-12-20 (unreleased, branch `fix/ml-closes-and-ui-smoothness`)
 
 The 0.3.2 split made the data load fast (0.1s) but the background ML

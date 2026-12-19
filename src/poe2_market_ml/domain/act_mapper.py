@@ -130,7 +130,33 @@ def classify(item: MarketItem) -> tuple[int, int, float, str]:
             return 65, 100, 0.4, "Endgame Expedition"
         return 46, 100, 0.8, "Expedition encounters (Act 4+)"
 
-    return 65, 100, 0.6, f"Endgame {cat} content"
+    # No rule knows this category's drop source — say so, instead of
+    # inventing an act. The weight is a guess (endgame-only) and the hint
+    # says unknown, so the Advisor can show "Unknown" honestly.
+    return 65, 100, 0.6, f"Unknown drop source — {cat} (estimate)"
+
+
+def where_to_get(item: MarketItem, act_label: str, player_level: int) -> str:
+    """Where an item drops, for the player's current act — act first, then source.
+
+    e.g. "Act 2 (Lv 17–32) · Drop (Act 2+) (estimate)". Unknown sources
+    stay unknown: "Act 4 (Lv 46–54) · Unknown drop source — Fragments (estimate)".
+    """
+    prof = evaluate_for_stage(item, act_label, player_level)
+    hint = prof.source_hint
+    if not hint.endswith("(estimate)"):
+        hint += " (estimate)"
+    return f"{act_label} · {hint}"
+
+
+def farm_explanation(item: MarketItem, act_label: str, player_level: int,
+                     liquidity: float, score: float) -> str:
+    """One line explaining a farm ranking, in the Advisor's own terms:
+    value × liquidity × how realistic the drop is at this stage.
+    """
+    prof = evaluate_for_stage(item, act_label, player_level)
+    return (f"{item.exalt_value:.1f} Ex · liquidity {liquidity:.0f}/100 · "
+            f"drop realism {prof.farm_weight:.2f} · {prof.source_hint} · score {score:.1f}")
 
 
 def evaluate_for_stage(item: MarketItem, act_label: str, player_level: int) -> DropProfile:
