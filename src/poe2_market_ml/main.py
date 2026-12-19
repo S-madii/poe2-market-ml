@@ -29,6 +29,8 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QSystemTrayIcon,
@@ -125,7 +127,20 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("PoE 2 Market & Farm Advisor")
         self.setWindowIcon(app_icon())
-        self.resize(1380, 860)
+        # 0.3.3: the window used to start at 1380x860 with a layout-driven
+        # minimum of ~1198x1039 — the detail panel alone needed ~695px
+        # tall — so on a 1366x768 / 1280x800 screen it opened taller than
+        # the screen, the status bar and the detail panel's chart/buttons
+        # were off-screen, and Qt refused to shrink the window below its
+        # minimum. Start at a size that fits the available screen, with an
+        # explicit minimum the window can actually shrink to.
+        self.setMinimumSize(1000, 600)
+        screen = QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else None
+        if avail is not None:
+            self.resize(min(1280, avail.width() - 40), min(760, avail.height() - 40))
+        else:
+            self.resize(1280, 760)
 
         self.settings = QSettings("poe2-market-ml", "advisor")
         self.db = MarketDatabase()
@@ -395,19 +410,34 @@ class MainWindow(QMainWindow):
         # the Item column until names elided ("Soul Core of Qu…") at
         # ordinary window widths. Fixed caps leave the rest to Item.
         # Columns: 0 # / 1 Item (stretch) / 2 Signal / 3 Ex / 4 Ch /
-        # 5 7d spark / 6 7d % / 7 24h / 8 Liq / 9 Goal. Fixed total ≈ 580px,
-        # so Item gets ~280px at 1280px window width and ~440px at 1600px.
+        # 5 7d spark / 6 7d % / 7 24h / 8 Liq / 9 Goal. Fixed total ≈ 594px,
+        # so Item gets ~270px at 1280px window width and ~430px at 1600px.
+        # 0.3.3: 7d % / 24h widened from 68px — "+1106.0%" truncated to
+        # "+1106...." at 68px even though fmt_pct now drops the decimal
+        # for |v| >= 100 ("+1106%").
         self.adv_view, self.adv_proxy = make_view(
             self.adv_model, spark_cols=(5,), badge_cols=(2,), rank_col=0,
-            fixed_widths={0: 40, 2: 92, 3: 64, 4: 64, 6: 68, 7: 68, 8: 52, 9: 68})
+            fixed_widths={0: 40, 2: 92, 3: 64, 4: 64, 6: 78, 7: 72, 8: 52, 9: 68})
         set_empty_hint(self.adv_view, "Loading prices from poe.ninja…")
         self.adv_view.selectionModel().selectionChanged.connect(self._on_adv_selected)
         self.adv_view.doubleClicked.connect(lambda _: self._add_selected_to_stash())
         self.adv_view.horizontalHeader().sortIndicatorChanged.connect(self._on_adv_sort_changed)
 
         # detail panel
-        detail, d = card(margins=(16, 14, 16, 14))
+        # 0.3.3: this panel's content (~695px tall: fields + 220px chart +
+        # buttons) used to set the whole window's minimum height, so on a
+        # 768px screen the window opened taller than the screen and the
+        # chart / Add to stash / Watch / Copy buttons were permanently
+        # off-screen with no way to reach them. The panel now scrolls
+        # vertically inside its card, so its content height no longer
+        # drives the window's minimum — scroll to the bottom and the
+        # buttons are always reachable, at any window height.
+        detail, d = card(margins=(0, 0, 0, 0))
         detail.setMinimumWidth(280)
+        det_body = QWidget()
+        bl = QVBoxLayout(det_body)
+        bl.setContentsMargins(16, 14, 16, 14)
+        bl.setSpacing(10)
         top = QHBoxLayout()
         self.det_icon = QLabel()
         self.det_icon.setFixedSize(52, 52)
@@ -416,22 +446,32 @@ class MainWindow(QMainWindow):
         self.det_name.setWordWrap(True)
         top.addWidget(self.det_icon)
         top.addWidget(self.det_name, stretch=1)
-        d.addLayout(top)
+        bl.addLayout(top)
         self.det_price = QLabel("")
         self.det_price.setObjectName("Big")
-        d.addWidget(self.det_price)
+        bl.addWidget(self.det_price)
         self.det_grid = QGridLayout()
         self.det_grid.setHorizontalSpacing(14)
+        # 0.3.3: values clipped at the panel's right edge ("1.00",
+        # "217,829 Divine traded", "Drop (Act 2+) (estimate)") because
+        # neither grid column had a stretch: the value labels sized to
+        # their unwrapped text and ran past the card. Column 1 now takes
+        # all spare width, and the value labels use an Ignored horizontal
+        # size policy so wordWrap actually wraps inside the panel instead
+        # of sizing to the full unwrapped string.
+        self.det_grid.setColumnStretch(0, 0)
+        self.det_grid.setColumnStretch(1, 1)
         self.det_fields: dict[str, QLabel] = {}
         for i, key in enumerate(["Chaos", "Signal", "24h volume", "Liquidity", "Forecast 24h", "7 days", "Sell for goal", "Where to get"]):
             k = subtle(key, wrap=False)
             v = QLabel("—")
             v.setWordWrap(True)
+            v.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             v.setTextInteractionFlags(Qt.TextSelectableByMouse)
             self.det_grid.addWidget(k, i, 0, Qt.AlignTop)
             self.det_grid.addWidget(v, i, 1)
             self.det_fields[key] = v
-        d.addLayout(self.det_grid)
+        bl.addLayout(self.det_grid)
         chart_row = QHBoxLayout()
         chart_row.addWidget(subtle("History", wrap=False))
         self.det_range = QComboBox()
@@ -439,9 +479,14 @@ class MainWindow(QMainWindow):
         self.det_range.currentTextChanged.connect(self._on_detail_range_changed)
         chart_row.addWidget(self.det_range)
         chart_row.addStretch()
-        d.addLayout(chart_row)
+        bl.addLayout(chart_row)
         self.det_chart = PriceChart()
-        d.addWidget(self.det_chart, stretch=1)
+        # 0.3.3: inside the scroll area the chart's sizeHint (~480px) is
+        # no longer clamped by the splitter, so it ballooned and pushed
+        # the buttons ~500px further down the scroll. Cap it; the panel
+        # scrolls anyway, and 260px is plenty for a 7-day sparkline chart.
+        self.det_chart.setMaximumHeight(260)
+        bl.addWidget(self.det_chart, stretch=1)
         btns = QHBoxLayout()
         b_add = QPushButton("Add to stash")
         b_add.clicked.connect(self._add_selected_to_stash)
@@ -451,7 +496,17 @@ class MainWindow(QMainWindow):
         b_copy.clicked.connect(lambda: self.selected_item and QGuiApplication.clipboard().setText(self.selected_item.name))
         for b in (b_add, b_watch, b_copy):
             btns.addWidget(b)
-        d.addLayout(btns)
+        bl.addLayout(btns)
+        self.det_scroll = QScrollArea()
+        self.det_scroll.setWidget(det_body)
+        self.det_scroll.setWidgetResizable(True)
+        self.det_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.det_scroll.setFrameShape(QFrame.NoFrame)
+        # Selector-scoped: a bare "background: transparent" here would
+        # cascade to every child and wipe the gold "Add to stash" button
+        # (and the History combo) — it rendered as disabled-looking.
+        self.det_scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        d.addWidget(self.det_scroll)
 
         # The detail panel used to be fixed at 360px minimum with a
         # 1030/380 split, squeezing the table with no way to reclaim room.
@@ -1083,7 +1138,17 @@ class MainWindow(QMainWindow):
         self.diag.setAlignment(Qt.AlignTop)
         r.addWidget(self.diag, stretch=1)
         lay.addWidget(right, stretch=1)
-        return w
+        # 0.3.3: this tab's content is ~780px tall and, like the detail
+        # panel, has no table to absorb a short window — on a 768px screen
+        # Diagnostics / the data-folder line sat below the fold with no
+        # scroll. Wrap the whole tab so it scrolls vertically.
+        scroll = QScrollArea()
+        scroll.setWidget(w)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        return scroll
 
     # ------------------------------------------------------------------- tray
     def _build_tray(self) -> None:
@@ -1135,6 +1200,10 @@ class MainWindow(QMainWindow):
         geo = s.value("geometry")
         if geo is not None:
             self.restoreGeometry(geo)
+            # 0.3.3: a geometry saved on a bigger monitor — or from the old
+            # 1380x860 default — must not reopen taller/wider than this
+            # screen, or the bottom is cut off again on a laptop.
+            self._clamp_to_screen()
         if hasattr(self, "adv_details"):
             self.adv_details.setChecked(s.value("show_details", True, type=bool))
         self._stash_sort_col = max(0, min(5, int(s.value("stash_sort_col", 0))))
@@ -1165,6 +1234,26 @@ class MainWindow(QMainWindow):
         s.setValue("stash_sort_desc", 1 if self._stash_sort_order == Qt.DescendingOrder else 0)
         if hasattr(self, "adv_split"):
             s.setValue("adv_split_state", self.adv_split.saveState())
+
+    def _clamp_to_screen(self) -> None:
+        """Shrink/move the window into the primary screen's available area.
+
+        Called after restoring a saved geometry: without it a window saved
+        on a larger display reopens overflowing a smaller one, with the
+        status bar and lower content unreachable.
+        """
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        w = min(max(self.width(), self.minimumWidth()), avail.width())
+        h = min(max(self.height(), self.minimumHeight()), avail.height())
+        if (w, h) != (self.width(), self.height()):
+            self.resize(w, h)
+        x = max(avail.left(), min(self.x(), avail.right() - 100))
+        y = max(avail.top(), min(self.y(), avail.bottom() - 100))
+        if (x, y) != (self.x(), self.y()):
+            self.move(x, y)
 
     def _apply_refresh_interval(self) -> None:
         if not hasattr(self, "refresh_timer"):
@@ -1660,13 +1749,19 @@ class MainWindow(QMainWindow):
         f = self.det_fields
         f["Chaos"].setText(fmt_ex(it.chaos_value))
         f["Signal"].setText(rec.action)
-        f["24h volume"].setText((f"{it.volume_divine:,.0f}" if it.volume_divine >= 100 else f"{it.volume_divine:.2f}") + " Divine traded")
+        # 0.3.3: was "217,829 Divine traded" — the row label already says
+        # "24h volume", so the unit alone is enough and it fits the panel.
+        f["24h volume"].setText((f"{it.volume_divine:,.0f}" if it.volume_divine >= 100 else f"{it.volume_divine:.2f}") + " Divine")
         f["Liquidity"].setText(f"{rec.liquidity:.0f} / 100")
         note = "" if self.forecaster.report.useful else "  (info only)"
         f["Forecast 24h"].setText(f"<span style='color:{fc_color}'>{rec.forecast_pct:+.1f}%</span>{note}")
         f["7 days"].setText(f"<span style='color:{ch_color}'>{it.total_change_7d:+.1f}%</span>")
         f["Sell for goal"].setText(f"{rec.units_for_goal:.1f}× to reach {self._goal_ex():.0f} Ex")
-        f["Where to get"].setText(rec.source_hint + " (estimate)")
+        # 0.3.3: act_mapper already appends "(estimate)" to the hint —
+        # appending it again here rendered "Drop (Act 2+) (estimate)
+        # (estimate)" after a refresh.
+        hint = rec.source_hint
+        f["Where to get"].setText(hint if hint.endswith("(estimate)") else hint + " (estimate)")
         self._show_detail_chart(it)
 
     def _on_detail_range_changed(self, *_):

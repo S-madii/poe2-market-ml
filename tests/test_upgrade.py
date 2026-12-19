@@ -607,7 +607,7 @@ class AdvisorLayoutTests(unittest.TestCase):
         model = RowModel(cols)
         view, _proxy = make_view(
             model, spark_cols=(5,), badge_cols=(2,), rank_col=0,
-            fixed_widths={0: 40, 2: 92, 3: 64, 4: 64, 6: 68, 7: 68, 8: 52, 9: 68})
+            fixed_widths={0: 40, 2: 92, 3: 64, 4: 64, 6: 78, 7: 72, 8: 52, 9: 68})
         return view, model
 
     def test_item_column_stretches_and_compact_columns_are_fixed(self):
@@ -615,11 +615,11 @@ class AdvisorLayoutTests(unittest.TestCase):
         view, _model = self._advisor_view()
         hdr = view.horizontalHeader()
         self.assertEqual(hdr.sectionResizeMode(1), QHeaderView.Stretch)
-        for col, width in {0: 40, 3: 64, 6: 68, 8: 52, 9: 68}.items():
+        for col, width in {0: 40, 3: 64, 6: 78, 7: 72, 8: 52, 9: 68}.items():
             self.assertEqual(hdr.sectionResizeMode(col), QHeaderView.Fixed)
             self.assertEqual(view.columnWidth(col), width)
-        # Fixed columns total 576px, so at a 1280px window the stretch
-        # Item column gets ~280px — enough for "Uncut Spirit Gem (Level 14)".
+        # Fixed columns total 594px, so at a 1280px window the stretch
+        # Item column gets ~270px — enough for "Uncut Spirit Gem (Level 14)".
         fixed_total = sum(view.columnWidth(c) for c in (0, 2, 3, 4, 5, 6, 7, 8, 9))
         self.assertLessEqual(fixed_total, 600)
 
@@ -638,6 +638,206 @@ class AdvisorLayoutTests(unittest.TestCase):
         # Visual row 0 shows "1" even though its stored rank is 11.
         self.assertEqual(delegate.display_text(proxy.index(0, 0)), "1")
         self.assertEqual(delegate.display_text(proxy.index(1, 0)), "2")
+
+
+class WindowFitTests(unittest.TestCase):
+    """0.3.3: the window opened at 1380x860 with a layout-driven minimum
+    of ~1198x1039 (the detail panel alone needed ~695px tall), so on a
+    1366x768 screen it was taller than the screen, the status bar and the
+    detail panel's chart/buttons were off-screen, and Qt refused to shrink
+    it. The window must now start small, shrink to 1000x600, and every
+    tab's below-the-fold content must be reachable by scrolling."""
+
+    def _window(self):
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        from poe2_market_ml.main import MainWindow
+        win = MainWindow()
+        win.show()
+        QApplication.processEvents()
+        return app, win
+
+    def test_window_shrinks_to_1000x600_and_fits_1366x768(self):
+        from PySide6.QtWidgets import QApplication
+        app, win = self._window()
+        try:
+            self.assertEqual((win.minimumWidth(), win.minimumHeight()), (1000, 600))
+            for width, height in ((1366, 768), (1280, 800), (1000, 600)):
+                win.resize(width, height)
+                QApplication.processEvents()
+                self.assertEqual((win.width(), win.height()), (width, height),
+                                 f"window refused to shrink to {width}x{height}")
+                self.assertLessEqual(win.statusBar().geometry().bottom(), win.height(),
+                                     "status bar below the window bottom")
+        finally:
+            win.close()
+
+    def test_detail_buttons_reachable_by_scrolling_at_1366x768(self):
+        from PySide6.QtCore import QPoint
+        from PySide6.QtWidgets import QApplication, QPushButton, QScrollArea
+        app, win = self._window()
+        try:
+            win.resize(1366, 768)
+            QApplication.processEvents()
+            self.assertIsInstance(win.det_scroll, QScrollArea)
+            bar = win.det_scroll.verticalScrollBar()
+            self.assertGreater(bar.maximum(), 0,
+                               "detail panel should scroll at 768px height")
+            bar.setValue(bar.maximum())
+            QApplication.processEvents()
+            vp = win.det_scroll.viewport()
+            for b in win.det_scroll.findChildren(QPushButton):
+                if b.text() not in ("Add to stash", "Watch", "Copy"):
+                    continue
+                p = b.mapTo(vp, QPoint(0, 0))
+                self.assertGreaterEqual(p.y(), 0, f"{b.text()} above viewport")
+                self.assertLessEqual(p.y() + b.height(), vp.height(),
+                                     f"{b.text()} still below the fold after scrolling")
+        finally:
+            win.close()
+
+    def test_settings_tab_scrolls(self):
+        from PySide6.QtWidgets import QApplication, QScrollArea
+        app, win = self._window()
+        try:
+            win.resize(1366, 768)
+            win.tabs.setCurrentIndex(6)
+            QApplication.processEvents()
+            tab = win.tabs.widget(6)
+            self.assertIsInstance(tab, QScrollArea)
+            self.assertGreater(tab.verticalScrollBar().maximum(), 0,
+                               "settings content (~780px) must scroll at 768px height")
+        finally:
+            win.close()
+
+
+class ClosesPerformanceTests(unittest.TestCase):
+    """0.3.3: get_daily_closes() took 29.9s on the user's machine (56.9s
+    reproduced here on a 20,196-row DB) for 1,224 returned rows. EXPLAIN
+    showed the JOIN re-scanning the ~1,200-row GROUP BY subquery for
+    every snapshot row (``SCAN last``). The rewrite is a window function
+    (~0.02s), and MLWorker skips the query entirely when < 8 days of
+    local history exist — _series() only uses closes with len >= 8."""
+
+    def _seed_snapshots(self, db, days: int, items: int = 20, pulls_per_day: int = 4):
+        import time as _time
+        day = 86400
+        # Align to UTC midnight so `days` seeded days are exactly `days`
+        # distinct calendar days (an unaligned base straddles an extra date).
+        base = (int(_time.time()) // day) * day - days * day
+        rows = []
+        for d in range(days):
+            for p in range(pulls_per_day):
+                ts = base + d * day + p * 3600
+                for i in range(items):
+                    rows.append((ts, "L", f"item-{i}", f"Item {i}", 1.0 + i + d * 0.01))
+        with db._connect() as conn:
+            conn.executemany(
+                "INSERT INTO snapshots (fetched_at, league, category, item_id, name, primary_value, exalt_value,"
+                " chaos_value, volume_divine, total_change_7d, sparkline_json) VALUES (?, ?, 'C', ?, ?, ?, 0, 0, 0, 0, '[]')",
+                rows,
+            )
+        return rows
+
+    def test_window_query_matches_old_join_result(self):
+        db = _db()
+        day = 86400
+        base = 1_700_000_000 - (1_700_000_000 % day)
+        with db._connect() as conn:
+            conn.executemany(
+                "INSERT INTO snapshots (fetched_at, league, category, item_id, name, primary_value, exalt_value,"
+                " chaos_value, volume_divine, total_change_7d, sparkline_json) VALUES (?, ?, 'C', ?, ?, ?, 0, 0, 0, 0, '[]')",
+                [(base + 100, "L", "a", "a", 1.0), (base + 5000, "L", "a", "a", 2.0),
+                 (base + day + 10, "L", "a", "a", 3.0),
+                 (base + 2 * day + 10, "L", "a", "a", 4.0), (base + 2 * day + 900, "L", "a", "a", 5.0),
+                 (base + 50, "L", "b", "b", 9.0)],
+            )
+            old = conn.execute(
+                "SELECT s.item_id, date(s.fetched_at, 'unixepoch') AS d, s.primary_value"
+                " FROM snapshots AS s JOIN (SELECT item_id, MAX(id) AS last_id FROM snapshots"
+                " WHERE league = ? GROUP BY item_id, date(fetched_at, 'unixepoch')) AS last"
+                " ON s.id = last.last_id WHERE s.league = ? ORDER BY s.item_id, s.fetched_at, s.id",
+                ("L", "L"),
+            ).fetchall()
+        self.assertEqual(db.get_daily_closes("L"), {"a": [2.0, 3.0, 5.0], "b": [9.0]})
+        self.assertEqual([(r[0], r[2]) for r in old],
+                         [("a", 2.0), ("a", 3.0), ("a", 5.0), ("b", 9.0)])
+
+    def test_short_history_skips_closes_query_in_ml_worker(self):
+        # 2 days of history: distinct days < 8, so MLWorker must not call
+        # get_daily_closes at all — its result would be thrown away by _series.
+        from unittest import mock
+        from PySide6.QtCore import QCoreApplication
+        from poe2_market_ml.worker import MLWorker
+        app = QCoreApplication.instance() or QCoreApplication([])
+        db = _db()
+        self._seed_snapshots(db, days=2, items=5)
+        self.assertEqual(db.snapshot_distinct_days("L"), 2)
+        items = [_item(f"item-{i}", f"Item {i}", "Currency", 1.0,
+                       spark=[float(x) for x in range(10)]) for i in range(60)]
+        trained, failed = [], []
+        with mock.patch("poe2_market_ml.worker.MarketDatabase", return_value=db), \
+                mock.patch.object(db, "get_daily_closes",
+                                  side_effect=AssertionError("slow query must not run")), \
+                self.assertLogs("poe2_market_ml.worker", level="INFO") as logs:
+            ml = MLWorker("L", items, seq=99)
+            ml.trained.connect(trained.append)
+            ml.failed.connect(failed.append)
+            ml.run()
+        self.assertEqual(failed, [])
+        self.assertEqual(len(trained), 1)
+        self.assertEqual(trained[0].report.local_history_items, 0)
+        self.assertIn("skipping daily closes", "\n".join(logs.output))
+
+    def test_closes_fast_and_correct_on_realistic_db(self):
+        import time as _time
+        db = _db()
+        # User's shape: 33 pulls over ~1.5 days, 612 items = 20,196 rows.
+        import time as _t
+        # Aligned to UTC midnight: 33 hourly pulls span exactly 2 days.
+        base = (int(_t.time()) // 86400) * 86400 - 86400
+        rows = []
+        for pull in range(33):
+            ts = base + pull * 3600
+            for i in range(612):
+                rows.append((ts, "L", f"item-{i}", f"Item {i}", 1.0))
+        with db._connect() as conn:
+            conn.executemany(
+                "INSERT INTO snapshots (fetched_at, league, category, item_id, name, primary_value, exalt_value,"
+                " chaos_value, volume_divine, total_change_7d, sparkline_json) VALUES (?, ?, 'C', ?, ?, ?, 0, 0, 0, 0, '[]')",
+                rows,
+            )
+        self.assertEqual(db.snapshot_distinct_days("L"), 2)
+        t0 = _time.monotonic()
+        out = db.get_daily_closes("L")
+        elapsed = _time.monotonic() - t0
+        self.assertEqual(len(out), 612)
+        self.assertEqual(sum(len(v) for v in out.values()), 1224)
+        self.assertLess(elapsed, 5.0, f"get_daily_closes took {elapsed:.1f}s on 20k rows")
+
+    def test_long_history_closes_still_returned(self):
+        db = _db()
+        self._seed_snapshots(db, days=10, items=5)
+        self.assertEqual(db.snapshot_distinct_days("L"), 10)
+        out = db.get_daily_closes("L")
+        self.assertEqual(len(out), 5)
+        self.assertTrue(all(len(v) == 10 for v in out.values()))
+
+
+class FmtPctTests(unittest.TestCase):
+    """0.3.3: '+1106.0%' truncated to '+1106....' in the 7d % column."""
+
+    def test_large_values_drop_the_decimal(self):
+        from poe2_market_ml.ui.widgets import fmt_pct
+        self.assertEqual(fmt_pct(1106.0), "+1106%")
+        self.assertEqual(fmt_pct(692.4), "+692%")
+        self.assertEqual(fmt_pct(-1106.0), "-1106%")
+
+    def test_small_values_keep_one_decimal(self):
+        from poe2_market_ml.ui.widgets import fmt_pct
+        self.assertEqual(fmt_pct(-25.4), "-25.4%")
+        self.assertEqual(fmt_pct(0.0), "+0.0%")
+        self.assertEqual(fmt_pct(None), "")
 
 
 if __name__ == "__main__":

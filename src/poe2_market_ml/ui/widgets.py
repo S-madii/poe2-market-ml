@@ -286,7 +286,10 @@ class PriceChart(QChartView):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setRenderHint(QPainter.Antialiasing)
-        self.setMinimumHeight(220)
+        # 0.3.3: was 220 — at short window heights the chart alone pushed
+        # the detail panel's buttons below the fold; the panel scrolls now,
+        # but a shorter chart means more of it fits without scrolling.
+        self.setMinimumHeight(180)
         self.setStyleSheet("background: transparent;")
         self.show_empty("Select an item")
 
@@ -414,7 +417,15 @@ def fmt_ex(v: Any) -> str:
 
 
 def fmt_pct(v: Any) -> str:
-    return "" if v is None else f"{float(v):+.1f}%"
+    """Percent with a sign. Large moves drop the decimal — "+1106.0%"
+    (8 chars) truncated to "+1106...." in the 68px 7d % column, while
+    "+1106%" (6 chars) fits and loses nothing at that magnitude."""
+    if v is None:
+        return ""
+    v = float(v)
+    if abs(v) >= 100:
+        return f"{v:+.0f}%"
+    return f"{v:+.1f}%"
 
 
 def pct_color(v: Any) -> str | None:

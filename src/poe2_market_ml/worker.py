@@ -161,8 +161,21 @@ class MLWorker(QThread):
         try:
             db = MarketDatabase()
             t_closes = time.monotonic()
-            log.info("ml #%d fetching daily closes", self.seq)
-            closes = db.get_daily_closes(self.league)
+            # 0.3.3: daily closes are only usable once an item has >= 8
+            # days of local history (ml_engine._series); the user's DB had
+            # 1.5 days, so the old code spent 29.9s on a query whose result
+            # was thrown away. Check the span first (one cheap aggregate)
+            # and skip the query entirely when it cannot help.
+            from poe2_market_ml.config import MIN_LOCAL_HISTORY_DAYS
+            days = db.snapshot_distinct_days(self.league)
+            if days < MIN_LOCAL_HISTORY_DAYS:
+                log.info("ml #%d skipping daily closes: only %d distinct day(s) (< %d) — "
+                         "local history is unused, training on sparklines only",
+                         self.seq, days, MIN_LOCAL_HISTORY_DAYS)
+                closes = {}
+            else:
+                log.info("ml #%d fetching daily closes (%d distinct days)", self.seq, days)
+                closes = db.get_daily_closes(self.league)
             log.info("ml #%d daily closes finished in %.1fs: %d items, %d points",
                      self.seq, time.monotonic() - t_closes, len(closes),
                      sum(len(v) for v in closes.values()))
