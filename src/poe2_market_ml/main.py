@@ -732,6 +732,10 @@ class MainWindow(QMainWindow):
         self.pc_toggle = QCheckBox("Enable Ctrl+C price check")
         self.pc_toggle.toggled.connect(self._on_pc_toggled)
         l.addWidget(self.pc_toggle)
+        self.pc_autoadd = QCheckBox("Auto-add Ctrl+C items to My Stash")
+        self.pc_autoadd.setChecked(self.settings.value("pc_autoadd", False, type=bool))
+        self.pc_autoadd.toggled.connect(lambda on: self.settings.setValue("pc_autoadd", on))
+        l.addWidget(self.pc_autoadd)
         self.pc_backend = subtle("")
         l.addWidget(self.pc_backend)
         l.addWidget(subtle("Hover an item in PoE 2 and press Ctrl+C. You get a notification with its price, "
@@ -1370,8 +1374,20 @@ class MainWindow(QMainWindow):
                                      "each": it.exalt_value, "total": total, "_icon": it.image_url})
         self.pc_hist_rows = self.pc_hist_rows[:100]
         self.pc_hist_model.set_rows(list(self.pc_hist_rows))
+        auto_note = ""
+        if self.pc_autoadd.isChecked():
+            now_t = time.monotonic()
+            last_auto = getattr(self, "_last_autoadd", None)
+            if last_auto and last_auto[0] == it.item_id and now_t - last_auto[1] < 2.5:
+                auto_note = " · Skipped duplicate"
+            else:
+                self._last_autoadd = (it.item_id, now_t)
+                self.db.add_to_stash(self.league, it.item_id, it.name, qty)
+                self.refresh_stash()
+                auto_note = " · Added to stash"
+                self.statusBar().showMessage(f"Auto-added {qty}× {it.name} to your stash")
         self.notify(f"{it.name}" + (f" ×{qty}" if qty > 1 else ""),
-                    f"{fmt_ex(total)} Ex  ({fmt_ex(it.exalt_value)} each · {it.total_change_7d:+.0f}% 7d)")
+                    f"{fmt_ex(total)} Ex  ({fmt_ex(it.exalt_value)} each · {it.total_change_7d:+.0f}% 7d){auto_note}")
 
     def _pc_add_to_stash(self) -> None:
         if self.last_parsed_item and self.last_parsed:
