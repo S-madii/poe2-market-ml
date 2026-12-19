@@ -26,6 +26,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from poe2_market_ml.main import MainWindow
+from poe2_market_ml.ui.theme import THEME
 
 ROOT = Path(__file__).resolve().parents[1]
 SHOTS = ROOT / "docs" / "screenshots"
@@ -53,6 +54,10 @@ def wait_for(cond, timeout: float = 30.0, label: str = "") -> bool:
 
 def main() -> int:
     app = QApplication(sys.argv)
+    # 0.3.3: the previous smoke run never applied the theme, so its
+    # screenshots were light/default Qt — which hid the dark-theme
+    # clipping in the detail panel. Real runs apply THEME in main().
+    app.setStyleSheet(THEME)
     win = MainWindow()
     win.show()
     if not wait_for(lambda: win.market is not None, 30.0, "market load"):
@@ -62,6 +67,59 @@ def main() -> int:
     # ML training is background-only now; wait briefly, do not require it.
     wait_for(lambda: not win._ml_training, 15.0, "ML training")
     print(f"ML trained={win.forecaster.report.trained} useful={win.forecaster.report.useful}")
+
+    # --- Window fits the screen (0.3.3) ------------------------------------
+    # The window used to open at 1380x860 with a ~1198x1039 minimum, so on
+    # a 1366x768 screen it was taller than the screen, the status bar and
+    # the detail panel's buttons were off-screen, and Qt refused to shrink
+    # it. Now: it must actually take the requested size, the status bar
+    # must sit at the bottom, and the detail buttons must be reachable by
+    # scrolling the panel to the bottom — at 1366x768, 1280x800 and even
+    # 1000x600 (the minimum).
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QPushButton
+    win.tabs.setCurrentIndex(0)
+    QApplication.processEvents()
+    win.adv_view.selectRow(0)
+    QApplication.processEvents()
+    for width, height in ((1366, 768), (1280, 800), (1000, 600)):
+        win.resize(width, height)
+        QApplication.processEvents()
+        time.sleep(0.2)
+        QApplication.processEvents()
+        check(f"window actually fits {width}x{height}",
+              win.width() == width and win.height() == height,
+              f"got {win.width()}x{win.height()}")
+        check(f"status bar visible at {width}x{height}",
+              win.statusBar().geometry().bottom() <= win.height(),
+              f"statusbar bottom={win.statusBar().geometry().bottom()}")
+        sc = win.det_scroll
+        bar = sc.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        QApplication.processEvents()
+        vp = sc.viewport()
+        unreachable = []
+        for b in sc.findChildren(QPushButton):
+            if b.text() not in ("Add to stash", "Watch", "Copy"):
+                continue
+            p = b.mapTo(vp, QPoint(0, 0))
+            if p.y() < 0 or p.y() + b.height() > vp.height():
+                unreachable.append(b.text())
+        check(f"detail buttons reachable by scrolling at {width}x{height}",
+              not unreachable, f"unreachable={unreachable} scroll_max={bar.maximum()}")
+        if (width, height) == (1366, 768):
+            win.grab().save(str(SHOTS / "advisor-1366x768.png"))
+    # Settings tab must scroll too (its content is ~780px tall).
+    win.tabs.setCurrentIndex(6)
+    QApplication.processEvents()
+    win.resize(1366, 768)
+    QApplication.processEvents()
+    st = win.tabs.widget(6)
+    check("settings tab scrolls at 1366x768",
+          st.verticalScrollBar().maximum() > 0,
+          f"scroll_max={st.verticalScrollBar().maximum()}")
+    win.tabs.setCurrentIndex(0)
+    QApplication.processEvents()
 
     # --- Advisor layout at two widths -------------------------------------
     win.tabs.setCurrentIndex(0)
@@ -83,6 +141,38 @@ def main() -> int:
                 truncated.append(name)
         check(f"advisor names fit at {width}x{height}",
               not truncated, f"item col={col_w}px truncated={truncated} shot={shot}")
+        # 0.3.3: 7d % values like "+1106.0%" truncated to "+1106...." in
+        # the 68px column. fmt_pct now drops the decimal for |v| >= 100
+        # and the column is 78px — every visible value must fit whole.
+        fm7 = win.adv_view.fontMetrics()
+        clipped_pct = []
+        for r in range(min(win.adv_view.model().rowCount(), 20)):
+            for col in (6, 7):
+                text = win.adv_view.model().data(win.adv_view.model().index(r, col)) or ""
+                if fm7.horizontalAdvance(text) + 10 > win.adv_view.columnWidth(col):
+                    clipped_pct.append((col, text))
+        check(f"7d % / 24h values fit at {width}x{height}",
+              not clipped_pct, f"clipped={clipped_pct}")
+
+    # --- Detail panel values fit inside the panel (dark theme) ----------
+    # Select the first row, then every value label's right edge must sit
+    # inside the detail card (16px card margin) — previously "1.00",
+    # "FAST SELL", "217,829 Divine traded" ran past the panel edge.
+    win.adv_view.selectRow(0)
+    QApplication.processEvents()
+    time.sleep(0.3)
+    QApplication.processEvents()
+    det = win.adv_detail
+    overflowing = []
+    for key, lbl in win.det_fields.items():
+        right = lbl.geometry().x() + lbl.width()
+        if right > det.width() - 16:
+            overflowing.append((key, lbl.text()[:30], right, det.width()))
+    check("detail panel values fit inside the panel",
+          not overflowing, f"overflowing={overflowing} panel_w={det.width()}")
+    check("detail 24h volume is shortened",
+          "Divine traded" not in win.det_fields["24h volume"].text(),
+          win.det_fields["24h volume"].text())
 
     # --- Sorting by Signal: hint explains it, # is position ---------------
     win.resize(1400, 860)

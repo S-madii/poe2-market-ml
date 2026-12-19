@@ -13,7 +13,7 @@ import os
 import re
 from pathlib import Path
 
-APP_VERSION = "0.3.2"
+APP_VERSION = "0.3.3"
 
 KNOWN_LEAGUES = [
     "Conquerors of Wraeclast",
@@ -59,6 +59,10 @@ ML_TRAIN_TIMEOUT_SECONDS = 120
 # long local history cannot make training unbounded, and prices from two
 # leagues ago say nothing about tomorrow.
 ML_MAX_LOCAL_DAYS = 60
+# Local daily closes are only used by the ML model once an item has this
+# many days of history (see ml_engine._series); with fewer days the
+# closes query buys nothing, so MLWorker skips it entirely.
+MIN_LOCAL_HISTORY_DAYS = 8
 
 
 def ml_enabled() -> bool:

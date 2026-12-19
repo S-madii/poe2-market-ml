@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.3.3 — 2026-12-20 (unreleased, branch `fix/ml-closes-and-ui-smoothness`)
+
+The 0.3.2 split made the data load fast (0.1s) but the background ML
+step still took 30s: the user's log showed `get_daily_closes(...):
+1224 rows -> 613 items, 1224 points in 29.87s`, while training itself
+was 0.4s. The 30s was the closes query, not the model — and it bought
+nothing, because the user only had 1.5 days of local history and the
+model only uses closes with >= 8 days.
+
+### Performance — daily closes (root cause, with evidence)
+- Reproduced locally: the old JOIN query took **56.9s** on a realistic
+  20,196-row DB (33 pulls x 612 items). EXPLAIN QUERY PLAN showed the
+  join had no usable index (`SCAN last`): it re-scanned the ~1,200-row
+  GROUP BY subquery for every snapshot row.
+- `get_daily_closes()` is now a window function (`ROW_NUMBER() OVER
+  (PARTITION BY item_id, date(...))`), using `idx_snapshots_daily`:
+  **0.024s** on the same DB, identical results (verified by test).
+- `MLWorker` now checks the span first (`snapshot_distinct_days()`,
+  one cheap aggregate, ~5ms) and **skips the query entirely when
+  < 8 distinct days** exist — training on sparklines only, as
+  `ml_engine._series()` would have done with the result anyway.
+  The user's case (1.5 days) now logs `skipping daily closes: only
+  1–2 distinct day(s) (< 8)` and trains in ~0.5s.
+- Pure reads (`get_daily_closes`, `get_item_history`, span check) now
+  use a read-only autocommit connection (`_read_conn`, 5s busy
+  timeout) instead of the transactional `_connect()`, so a long read
+  no longer holds a WAL snapshot while the UI thread writes.
+
+### UI/UX — window fit (the main complaint)
+- The window opened at 1380x860 with a layout-driven minimum of
+  ~1198x1039 — the detail panel alone needed ~695px tall — so on a
+  1366x768 / 1280x800 screen it was taller than the screen, the status
+  bar and the detail panel's chart and Add to stash / Watch / Copy
+  buttons were off-screen, and Qt refused to shrink the window. That
+  is why the user "couldn't see what's down".
+- It now starts at a size that fits the available screen (capped at
+  1280x760), has an explicit minimum of 1000x600, and a geometry saved
+  on a bigger monitor is clamped back onto the current screen on
+  startup (`_clamp_to_screen()`).
+- The detail panel scrolls vertically inside its card, so its chart
+  and buttons are always reachable at any window height; the chart is
+  capped at 260px (was 220 minimum, ballooning to ~480 inside the
+  scroll area) and its minimum is 180px. The Settings tab — ~780px of
+  form content with no table to absorb a short window — scrolls too.
+  The other tabs are table-driven and already shrink/scroll.
+- Caught while verifying: a bare `background: transparent` stylesheet
+  on the detail scroll area cascaded to its children and wiped the
+  gold "Add to stash" button (it rendered as disabled). The rule is
+  now selector-scoped (`QScrollArea { ... }`).
+- Smoke script checks the window actually takes 1366x768, 1280x800
+  and 1000x600, the status bar sits at the bottom, the detail buttons
+  are reachable by scrolling to the panel bottom, and Settings
+  scrolls; new screenshot `docs/screenshots/advisor-1366x768.png`.
+
+### UI/UX — clipping and smoothness
+- 7d % column: `fmt_pct()` drops the decimal for |v| >= 100
+  (`+1106%` instead of `+1106.0%`) and the 7d % / 24h columns widened
+  68px -> 78px / 72px. Values like +692%, +1106%, +1272% are fully
+  visible at 1280px and 1600px (verified in the dark theme).
+- Detail panel: the value grid had no column stretch, so value labels
+  sized to their unwrapped text and ran past the panel edge ("1.00",
+  "FAST SELL", "217,829 Divine traded"). Column 1 now stretches and
+  value labels wrap inside the panel; "24h volume" is shortened to
+  "217,829 Divine" (the row label already says the unit). Also fixed a
+  double "(estimate)": `act_mapper` already appends it, and the detail
+  panel appended it again.
+- Smoke script (`scripts/smoke_layout.py`) now applies the real dark
+  `THEME` — the previous run never did, so its screenshots were light
+  Qt and hid the dark-theme clipping — and checks 7d % fit and detail
+  values fitting inside the panel at both widths.
+
 ## 0.3.2 — 2026-12-20 (unreleased, branch `fix/ml-train-hang`)
 
 Fixes the pinpointed cause of the stuck-loading report: the user's log
