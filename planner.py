@@ -1,0 +1,219 @@
+"""Sell planner, flip finder and watchlist alert checks."""
+from __future__ import annotations
+
+import math
+import re
+import statistics
+import time
+from dataclasses import dataclass
+
+from fetcher import MarketItem
+from ml_engine import PriceForecaster, liquidity_score
+from storage import MarketDatabase, StashEntry
+
+ALERT_COOLDOWN = 6 * 3600
+
+
+# ======================================================================= planner
+@dataclass
+class SellStep:
+    item: MarketItem
+    qty: int
+    total_ex: float
+    reason: str
+
+
+@dataclass
+class SellPlan:
+    steps: list[SellStep]
+    goal_ex: float
+    planned_ex: float
+    holdings_ex: float
+    sellable_ex: float
+    protected_ex: float
+    unpriced: list[str]
+
+    @property
+    def shortfall_ex(self) -> float:
+        return max(0.0, self.goal_ex - self.planned_ex)
+
+
+def plan_sales(
+    stash: list[StashEntry],
+    by_id: dict[str, MarketItem],
+    forecaster: PriceForecaster,
+    goal_ex: float,
+) -> SellPlan:
+    useful = forecaster.report.useful
+    max_log_vol = max((math.log1p(max(0.0, it.volume_divine)) for it in by_id.values()), default=1.0)
+    holdings = sellable_total = protected = 0.0
+    candidates: list[tuple[float, MarketItem, int, str]] = []
+    unpriced: list[str] = []
+
+    for e in stash:
+        it = by_id.get(e.item_id)
+        if not it:
+            unpriced.append(e.name)
+            continue
+        holdings += e.qty * it.exalt_value
+        keep = min(e.keep_qty, e.qty)
+        protected += keep * it.exalt_value
+        sellable = e.qty - keep
+        if sellable <= 0:
+            continue
+        sellable_total += sellable * it.exalt_value
+        liq = liquidity_score(it, max_log_vol)
+        fc = forecaster.forecast_pct(it.item_id) if useful else 0.0
+        # lower = sell earlier. Falling + liquid first, rising / illiquid last.
+        priority = fc * 2.0 - liq * 0.5
+        if useful and fc <= -3:
+            reason = f"Forecast {fc:+.1f}% - sell before it drops"
+        elif useful and fc >= 3:
+            reason = f"Forecast {fc:+.1f}% - sold last (rising)"
+        elif liq >= 45:
+            reason = "Very liquid - sells instantly"
+        elif liq < 12:
+            reason = "Illiquid - may take time to fill"
+        else:
+            reason = "Steady market"
+        candidates.append((priority, it, sellable, reason))
+
+    candidates.sort(key=lambda c: c[0])
+    steps: list[SellStep] = []
+    remaining = goal_ex
+    for _, it, sellable, reason in candidates:
+        if remaining <= 0:
+            break
+        units = min(sellable, max(1, math.ceil(remaining / it.exalt_value)))
+        if it.exalt_value * units < 0.05:
+            continue
+        total = units * it.exalt_value
+        steps.append(SellStep(it, units, total, reason))
+        remaining -= total
+
+    planned = sum(s.total_ex for s in steps)
+    return SellPlan(steps, goal_ex, planned, holdings, sellable_total, protected, unpriced)
+
+
+# ================================================================== flip finder
+@dataclass
+class Flip:
+    kind: str
+    recipe: str
+    inputs: str
+    output: str
+    cost_ex: float
+    revenue_ex: float
+    liquidity: float
+    confidence: str
+
+    @property
+    def profit_ex(self) -> float:
+        return self.revenue_ex - self.cost_ex
+
+    @property
+    def roi_pct(self) -> float:
+        return (self.profit_ex / self.cost_ex * 100.0) if self.cost_ex > 0 else 0.0
+
+
+SHARD_RECIPES = {
+    # verified: 10 shards auto-combine into 1 orb in PoE 2
+    "Chance Shard": "Orb of Chance",
+    "Transmutation Shard": "Orb of Transmutation",
+    "Regal Shard": "Regal Orb",
+    "Artificer's Shard": "Artificer's Orb",
+}
+# Greater -> Perfect is NOT included: market prices (3x ~1 Ex vs ~270 Ex) prove it is not a bench recipe.
+RUNE_TIERS = ["Lesser ", "", "Greater "]
+SUSPICIOUS_ROI = 300.0  # real, repeatable recipes get arbitraged away long before this
+ESSENCE_TIERS = ["Lesser ", "", "Greater ", "Perfect "]
+
+
+def find_flips(items: list[MarketItem], min_profit_ex: float = 0.5, min_roi: float = 5.0) -> list[Flip]:
+    by_name = {it.name: it for it in items}
+    max_log_vol = max((math.log1p(max(0.0, it.volume_divine)) for it in items), default=1.0)
+    liq = lambda it: liquidity_score(it, max_log_vol)  # noqa: E731
+    flips: list[Flip] = []
+
+    # 1) Shards -> orb
+    for shard_name, orb_name in SHARD_RECIPES.items():
+        s, o = by_name.get(shard_name), by_name.get(orb_name)
+        if s and o:
+            flips.append(Flip("Shards", "10 shards auto-combine", f"10× {shard_name}", f"1× {orb_name}",
+                              10 * s.exalt_value, o.exalt_value, min(liq(s), liq(o)), "High"))
+
+    # 2) Rune upgrades: 3 of a tier -> 1 of the next tier (Reforging Bench)
+    rune_bases = set()
+    for it in items:
+        if it.category == "Runes":
+            m = re.match(r"^(Lesser |Greater |Perfect )?([A-Z][a-z]+) Rune$", it.name)
+            if m:
+                rune_bases.add(m.group(2))
+    for base in rune_bases:
+        for lo, hi in zip(RUNE_TIERS[:-1], RUNE_TIERS[1:]):
+            a, b = by_name.get(f"{lo}{base} Rune"), by_name.get(f"{hi}{base} Rune")
+            if a and b:
+                flips.append(Flip("Rune upgrade", "Reforging Bench 3 → 1 higher tier",
+                                  f"3× {a.name}", f"1× {b.name}", 3 * a.exalt_value, b.exalt_value,
+                                  min(liq(a), liq(b)), "Medium - check bench"))
+
+    # 3) Essence reroll: 3 essences -> 1 random essence (EV, assumes same-tier pool)
+    for tier in ESSENCE_TIERS:
+        pool = [
+            it for it in items
+            if it.category == "Essences" and it.name.startswith(f"{tier}Essence of")
+            and not any(k in it.name.lower() for k in ("hysteria", "horror", "delirium", "insanity", "abyss", "breach"))
+        ]
+        if len(pool) < 4:
+            continue
+        ev = statistics.median(p.exalt_value for p in pool)  # median: robust to outliers
+        for e in pool:
+            flips.append(Flip("Essence reroll (gamble)", "Reforging Bench 3 → 1 random",
+                              f"3× {e.name}", f"Random {tier.strip() or 'normal'} essence (median {ev:.1f} Ex)",
+                              3 * e.exalt_value, ev, liq(e), "Low - EV estimate"))
+
+    # 4) Soul Core reroll: 3 same -> 1 random different basic Soul Core (EV)
+    cores = [it for it in items if it.category == "SoulCores" and it.name.startswith("Soul Core of")]
+    if len(cores) >= 4:
+        for c in cores:
+            others = [o.exalt_value for o in cores if o is not c]
+            ev = statistics.median(others)
+            flips.append(Flip("Soul Core reroll (gamble)", "Reforging Bench 3 → 1 random",
+                              f"3× {c.name}", f"Random Soul Core (median {ev:.1f} Ex)",
+                              3 * c.exalt_value, ev, liq(c), "Low - EV estimate"))
+
+    for f in flips:
+        if f.roi_pct > SUSPICIOUS_ROI:
+            f.confidence = "Suspicious - verify recipe in-game"
+    good = [f for f in flips if f.profit_ex >= min_profit_ex and f.roi_pct >= min_roi]
+    good.sort(key=lambda f: (f.profit_ex * (0.3 + f.liquidity / 100.0)), reverse=True)
+    return good
+
+
+# ===================================================================== alerts
+@dataclass
+class Alert:
+    watch_id: int
+    title: str
+    message: str
+
+
+def check_watchlist(db: MarketDatabase, league: str, by_id: dict[str, MarketItem]) -> list[Alert]:
+    alerts: list[Alert] = []
+    now = time.time()
+    for w in db.get_watchlist(league):
+        if not w.enabled:
+            continue
+        it = by_id.get(w.item_id)
+        if not it:
+            continue
+        hit = (w.direction == "above" and it.exalt_value >= w.threshold_ex) or (
+            w.direction == "below" and it.exalt_value <= w.threshold_ex
+        )
+        if not hit or (w.last_triggered_at and now - w.last_triggered_at < ALERT_COOLDOWN):
+            continue
+        db.mark_watch_triggered(w.watch_id)
+        verb = "rose above" if w.direction == "above" else "dropped below"
+        alerts.append(Alert(w.watch_id, f"PoE 2 price alert: {it.name}",
+                            f"{it.name} {verb} {w.threshold_ex:g} Ex - now {it.exalt_value:.2f} Ex"))
+    return alerts
