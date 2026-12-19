@@ -4,7 +4,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from storage import APP_DIR
+from poe2_market_ml.data.storage import APP_DIR
 
 APP_ID = "poe2-market-advisor"
 MENU_FILE = Path.home() / ".local" / "share" / "applications" / f"{APP_ID}.desktop"
@@ -16,7 +16,7 @@ def _entry(extra_args: str = "") -> str:
     return (
         "[Desktop Entry]\nType=Application\nName=PoE 2 Market Advisor\n"
         "Comment=poe.ninja prices, sell planner and Ctrl+C price check for Path of Exile 2\n"
-        f"Exec={sys.executable} {APP_DIR / 'app.py'} {extra_args}\n"
+        f"Exec={sys.executable} -m poe2_market_ml.main {extra_args}\n"
         f"Path={APP_DIR}\nIcon={ICON_FILE}\nTerminal=false\nCategories=Game;Utility;\n"
         "StartupWMClass=poe2-market-advisor\n"
     )

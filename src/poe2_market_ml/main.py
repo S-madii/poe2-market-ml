@@ -40,16 +40,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-import collector
-from act_mapper import ACTS
-from clipboard_watch import ClipboardWatcher, ParsedItem, match_market_item
-from fetcher import DEFAULT_LEAGUE, EXCHANGE_CATEGORIES, MarketData, MarketItem, PoeNinjaFetcher
-from icons import IconCache
-from ml_engine import PriceForecaster, Recommendation, goal_in_exalts, liquidity_score, rank_for_stage
-from planner import Flip, check_watchlist, find_flips, plan_sales
-from storage import APP_DIR, CACHE_TTL_SECONDS, MarketDatabase
-import desktop_integration
-from ui_widgets import (
+from poe2_market_ml.domain.act_mapper import ACTS
+from poe2_market_ml.platform.clipboard_watch import ClipboardWatcher, ParsedItem, match_market_item
+from poe2_market_ml.data.fetcher import DEFAULT_LEAGUE, EXCHANGE_CATEGORIES, MarketData, MarketItem, PoeNinjaFetcher
+from poe2_market_ml.data.icons import IconCache
+from poe2_market_ml.domain.ml_engine import PriceForecaster, Recommendation, goal_in_exalts, liquidity_score, rank_for_stage
+from poe2_market_ml.domain.planner import Flip, check_watchlist, find_flips, plan_sales
+from poe2_market_ml.data.storage import APP_DIR, CACHE_TTL_SECONDS, MarketDatabase
+from poe2_market_ml.platform import desktop_integration
+from poe2_market_ml.ui.widgets import (
     GOLD,
     GREEN,
     MUTED,
@@ -71,7 +70,9 @@ from ui_widgets import (
 )
 
 
-# ============================================================== background work
+import sys as _sys
+_sys.path.insert(0, str(APP_DIR / "scripts"))
+import collector
 @dataclass
 class LoadResult:
     market: MarketData

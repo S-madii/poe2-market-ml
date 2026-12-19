@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from fetcher import MarketItem
+from poe2_market_ml.data.fetcher import MarketItem
 
 ACTS: dict[str, tuple[int, int]] = {
     "Act 1 (Lv 1–16)": (1, 16),

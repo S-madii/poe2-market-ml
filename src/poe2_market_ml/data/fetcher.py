@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from storage import MarketDatabase
+from poe2_market_ml.data.storage import MarketDatabase
 
 BASE_URL = "https://poe.ninja/poe2/api/economy/exchange/current/overview"
 DEFAULT_LEAGUE = "Conquerors of Wraeclast"

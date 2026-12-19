@@ -1,13 +1,16 @@
+import sys
 import unittest
 from pathlib import Path
 import tempfile
 
-from act_mapper import evaluate_for_stage
-from clipboard_watch import match_market_item, parse_item_text
-from fetcher import MarketItem
-from ml_engine import PriceForecaster, rank_for_stage
-from planner import check_watchlist, find_flips, plan_sales
-from storage import MarketDatabase, StashEntry
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from poe2_market_ml.domain.act_mapper import evaluate_for_stage
+from poe2_market_ml.platform.clipboard_watch import match_market_item, parse_item_text
+from poe2_market_ml.data.fetcher import MarketItem
+from poe2_market_ml.domain.ml_engine import PriceForecaster, rank_for_stage
+from poe2_market_ml.domain.planner import check_watchlist, find_flips, plan_sales
+from poe2_market_ml.data.storage import MarketDatabase, StashEntry
 
 
 def _item(iid: str, name: str, cat: str, ex: float, vol: float = 10.0) -> MarketItem:

@@ -14,16 +14,19 @@ import subprocess
 import sys
 from pathlib import Path
 
-from storage import APP_DIR
+ROOT_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT_DIR / "src"))
+
+from poe2_market_ml.data.storage import APP_DIR
 
 UNIT = "poe2-market-collector"
 UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
 
 
 def collect(league: str) -> int:
-    from fetcher import PoeNinjaFetcher
-    from planner import check_watchlist
-    from storage import MarketDatabase
+    from poe2_market_ml.data.fetcher import PoeNinjaFetcher
+    from poe2_market_ml.domain.planner import check_watchlist
+    from poe2_market_ml.data.storage import MarketDatabase
 
     db = MarketDatabase()
     data = PoeNinjaFetcher(db).fetch_all(league, force_refresh=True)
@@ -46,7 +49,7 @@ def install(league: str) -> str:
         "[Unit]\nDescription=PoE 2 market price snapshot (poe.ninja)\n"
         "After=network-online.target\n\n[Service]\nType=oneshot\n"
         f"WorkingDirectory={APP_DIR}\n"
-        f'ExecStart={py} {APP_DIR / "collector.py"} --league "{league}"\n'
+        f'ExecStart={py} {APP_DIR / "scripts" / "collector.py"} --league "{league}"\n'
     )
     (UNIT_DIR / f"{UNIT}.timer").write_text(
         "[Unit]\nDescription=Hourly PoE 2 market snapshot\n\n[Timer]\n"
@@ -76,7 +79,7 @@ def status() -> str:
 
 
 if __name__ == "__main__":
-    from fetcher import DEFAULT_LEAGUE
+    from poe2_market_ml.data.fetcher import DEFAULT_LEAGUE
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--league", default=DEFAULT_LEAGUE)

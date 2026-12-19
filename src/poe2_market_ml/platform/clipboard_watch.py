@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover
     QDBusConnection = None  # type: ignore
     QDBusInterface = None  # type: ignore
 
-from fetcher import MarketItem
+from poe2_market_ml.data.fetcher import MarketItem
 
 
 @dataclass

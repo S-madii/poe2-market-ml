@@ -8,7 +8,7 @@ from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
-from storage import APP_DIR
+from poe2_market_ml.data.storage import APP_DIR
 
 ICON_DIR = APP_DIR / "cache" / "icons"
 

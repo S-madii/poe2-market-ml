@@ -12,4 +12,7 @@ dependencies = [
 ]
 
 [project.scripts]
-poe2-market-advisor = "app:main"
+poe2-market-advisor = "poe2_market_ml.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -7,9 +7,9 @@ import statistics
 import time
 from dataclasses import dataclass
 
-from fetcher import MarketItem
-from ml_engine import PriceForecaster, liquidity_score
-from storage import MarketDatabase, StashEntry
+from poe2_market_ml.data.fetcher import MarketItem
+from poe2_market_ml.domain.ml_engine import PriceForecaster, liquidity_score
+from poe2_market_ml.data.storage import MarketDatabase, StashEntry
 
 ALERT_COOLDOWN = 6 * 3600
 

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-APP_DIR = Path(__file__).resolve().parent
+APP_DIR = Path(__file__).resolve().parents[3]
 DB_PATH = APP_DIR / "market_history.db"
 
 CACHE_TTL_SECONDS = 20 * 60          # never hit poe.ninja more than every 20 min per category

@@ -18,8 +18,8 @@ from dataclasses import dataclass, field
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingRegressor
 
-from act_mapper import evaluate_for_stage
-from fetcher import MarketItem
+from poe2_market_ml.domain.act_mapper import evaluate_for_stage
+from poe2_market_ml.data.fetcher import MarketItem
 
 WINDOW = 3                 # past daily returns used as features
 TARGET_CLIP = 0.6          # winsorise daily returns at +/-60 %
