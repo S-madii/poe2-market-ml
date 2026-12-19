@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.3.1 — 2026-12-20 (unreleased, branch `fix/worker-stuck-loading`)
+
+Fixes a real stuck-loading report on 0.3.0: cache held all 12 poe.ninja
+categories, the direct fetcher returned 612 items in 450 ms, yet the app
+stayed on "Loading…" with Refresh disabled, diagnostics showing 0 items,
+and the log containing only the schema-migration line.
+
+### Reliability
+- Worker stage logging: every load now logs `load #N started`, `worker #N
+  started / database ready / fetch finished (items, errors, from_network)
+  / training model / train finished / emitting done` with elapsed times to
+  `cache/logs/poe2-market-ml.log`, so a load that never reports back can be
+  located instead of leaving only the migration line.
+- UI watchdog: if neither `done` nor `failed` arrives within 60s
+  (`WORKER_TIMEOUT_SECONDS`), Refresh is re-enabled and a plain-language
+  banner says the load seems stuck, with Retry. The worker thread is never
+  killed; a late result from it is ignored as stale, and Retry only starts
+  a fresh load once the old worker is confirmed finished (never two workers
+  at once). F5 / Retry while a load is running now says so in the status bar
+  instead of silently doing nothing.
+- Cached fallback: a fresh fetch that returns 0 items now shows usable
+  cached prices with a banner instead of failing with an empty UI
+  (`load_cached_market()` in `worker.py`, no network involved).
+- The fetcher no longer overwrites good cache with an empty-lines poe.ninja
+  response — that blip used to turn the next load into 0 items with no
+  fallback left.
+- `_on_loaded` / `_on_failed` are defensive: an exception while showing
+  loaded prices is logged and bannered instead of dying silently (Qt used
+  to print it to stderr only, leaving the UI half-updated).
+
+### Tests
+- 42 tests, all passing (was 35): new `StuckLoadingTests` cover the cached
+  fallback, worker emitting `failed` (not hanging) on 0 items with no cache,
+  worker using the cached fallback, worker stage-log lines, the fetcher not
+  overwriting good cache with empty lines, and the 60s watchdog timeout.
+- Offscreen smoke run: app loads 612 cached items, trains in ~1.0s, and
+  emits done in ~1.1s; the log now contains the `worker #1 …` stage lines.
+
+### How to verify (on the reporter's machine)
+- `git checkout fix/worker-stuck-loading` (or merge to main), then `./run.sh`.
+- If it loads, the log should contain `worker #1 … fetch finished … 612
+  items` and `emitting done after …`.
+- If it still hangs, wait 60s: the banner should appear and Refresh should
+  re-enable. Then paste back the last `worker #` lines from
+  `cache/logs/poe2-market-ml.log` — the stage where it stops (database
+  ready / fetch finished / training model / train finished) pinpoints the
+  stall.
+
 ## 0.3.0 — 2026-12-19
 
 Full review + upgrade, driven by `docs/REVIEW-2026-12-19.md`. Local branch

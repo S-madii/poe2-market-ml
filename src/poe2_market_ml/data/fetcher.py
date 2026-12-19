@@ -326,6 +326,16 @@ class PoeNinjaFetcher:
                         if stale is not None:
                             raw[cat] = stale[1]
                         continue
+                    if not valid.get("lines"):
+                        # A poe.ninja blip that returns an empty category must
+                        # not overwrite the good cache with nothing (that
+                        # turned the next load into 0 items with no fallback).
+                        # Keep the stale cache in raw; do not save this one.
+                        log.info("%s: poe.ninja returned no lines — keeping cached data", cat)
+                        stale = cached.get(cat)
+                        if stale is not None:
+                            raw[cat] = stale[1]
+                        continue
                     fresh[cat] = valid
                     raw[cat] = valid
                     any_network = True

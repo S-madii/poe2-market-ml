@@ -44,6 +44,7 @@ from poe2_market_ml.config import (
     DEFAULT_LEAGUE,
     KNOWN_LEAGUES,
     MIN_FORCED_REFRESH_INTERVAL_SECONDS,
+    WORKER_TIMEOUT_SECONDS,
     is_known_league,
     setup_logging,
     validate_league,
@@ -109,6 +110,15 @@ class MainWindow(QMainWindow):
         self.flips: list[Flip] = []
         self.recs: list[Recommendation] = []
         self.worker: DataWorker | None = None
+        # Load watchdog (0.3.1): a load that never reports back used to leave
+        # the UI on "Loading…" forever with nothing in the log. The timer
+        # below surfaces that instead; the thread itself is never killed.
+        self._load_seq = 0
+        self._load_started_at = 0.0
+        self._load_timed_out = False
+        self._load_watchdog = QTimer(self)
+        self._load_watchdog.setSingleShot(True)
+        self._load_watchdog.timeout.connect(self._on_load_timeout)
         self.selected_item: MarketItem | None = None
         self.last_parsed: ParsedItem | None = None
         self.last_parsed_item: MarketItem | None = None
@@ -1105,7 +1115,22 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ data loading
     def load_market(self, force: bool, cache_only: bool = False) -> None:
         if self.worker and self.worker.isRunning():
-            return
+            if not self._load_timed_out:
+                # Was a silent no-op: F5 / Retry while a load was running
+                # looked broken with no feedback at all.
+                self.statusBar().showMessage("Still loading — please wait for the current load to finish.")
+                return
+            # The watchdog already fired: the previous load is stuck. Give it
+            # a brief chance to finish, then start a fresh load — but never
+            # run two workers at once.
+            log.warning("load #%d: previous worker timed out, waiting briefly before retry", self._load_seq)
+            self.worker.wait(2000)
+            if self.worker.isRunning():
+                self._show_banner("The previous load is still running — please wait a little longer, "
+                                  "or restart the app if it stays stuck.")
+                self.statusBar().showMessage("Previous load still running — Retry did not start a second load.")
+                return
+            log.info("load #%d: timed-out worker finished during the retry wait", self._load_seq)
         # Forced refreshes are throttled: poe.ninja's cache is 20 minutes,
         # so hammering Refresh only burns their rate limit (REVIEW M5).
         if force and not cache_only:
@@ -1120,14 +1145,50 @@ class MainWindow(QMainWindow):
             self._show_banner(f"League name problem: {exc} Fix it in Settings, then retry.")
             self.statusBar().showMessage(str(exc))
             return
+        self._load_seq += 1
+        self._load_started_at = time.monotonic()
+        self._load_timed_out = False
         self.refresh_btn.setEnabled(False)
         self.refresh_btn.setText("Loading…")
         self.statusBar().showMessage("Loading cached prices…" if cache_only else
                                      "Fetching poe.ninja exchange data and training model…")
-        self.worker = DataWorker(league, force, cache_only)
+        log.info("load #%d started: league=%r force=%s cache_only=%s",
+                 self._load_seq, league, force, cache_only)
+        self.worker = DataWorker(league, force, cache_only, seq=self._load_seq)
         self.worker.done.connect(self._on_loaded)
         self.worker.failed.connect(self._on_failed)
-        self.worker.start()
+        try:
+            self.worker.start()
+        except Exception:
+            log.exception("load #%d: failed to start worker", self._load_seq)
+            self._load_watchdog.stop()
+            self.refresh_btn.setEnabled(True)
+            self.refresh_btn.setText("Refresh")
+            self._show_banner("Could not start the price load — try Refresh. Details are in the log.")
+            return
+        self._load_watchdog.start(WORKER_TIMEOUT_SECONDS * 1000)
+
+    def _on_load_timeout(self) -> None:
+        """Watchdog: the worker has not reported back in 60s.
+
+        Surface it and re-enable Refresh. Do NOT kill the thread (unsafe);
+        a late done/failed from it is ignored as stale (see _on_loaded /
+        _on_failed sender checks), and Retry only starts a fresh load once
+        the old worker is confirmed finished (see load_market).
+        """
+        if not self.worker or not self.worker.isRunning():
+            return  # finished just as the timer fired — nothing to do
+        elapsed = time.monotonic() - self._load_started_at
+        log.warning("load #%d timed out after %.0fs with no result — worker may be stuck "
+                    "(fetch / SQLite lock / model training); check the last 'worker #' "
+                    "lines in cache/logs/poe2-market-ml.log", self._load_seq, elapsed)
+        self._load_timed_out = True
+        self.refresh_btn.setEnabled(True)
+        self.refresh_btn.setText("Refresh")
+        self._show_banner(f"Still loading after {WORKER_TIMEOUT_SECONDS}s — the price load seems stuck. "
+                          "Try Refresh; if it stays stuck, restart the app and paste the last "
+                          "'worker #' lines from cache/logs/poe2-market-ml.log.")
+        self.statusBar().showMessage(f"Load timed out after {WORKER_TIMEOUT_SECONDS}s — try Refresh.")
 
     def _show_banner(self, text: str, show_retry: bool = True) -> None:
         self.banner.setText(text)
@@ -1139,15 +1200,43 @@ class MainWindow(QMainWindow):
         self.banner_retry.hide()
 
     def _on_failed(self, msg: str) -> None:
-        log.warning("market load failed: %s", msg)
-        self.refresh_btn.setEnabled(True)
-        self.refresh_btn.setText("Refresh")
-        self._show_banner("Could not load prices: " + msg.split("\n")[0])
-        # Status bar gets the first line only — the full traceback goes to
-        # the log file, not the user's screen.
-        self.statusBar().showMessage("Error: " + msg.split("\n")[0])
+        self._load_watchdog.stop()
+        if self.sender() is not None and self.sender() is not self.worker:
+            log.info("ignoring failure from a stale load worker (a newer load is running)")
+            return
+        self._load_timed_out = False
+        try:
+            log.warning("market load failed: %s", msg)
+            self._show_banner("Could not load prices: " + msg.split("\n")[0])
+            # Status bar gets the first line only — the full traceback goes to
+            # the log file, not the user's screen.
+            self.statusBar().showMessage("Error: " + msg.split("\n")[0])
+        except Exception:
+            log.exception("market load failed and showing the error also failed")
+        finally:
+            self.refresh_btn.setEnabled(True)
+            self.refresh_btn.setText("Refresh")
 
     def _on_loaded(self, res: LoadResult) -> None:
+        self._load_watchdog.stop()
+        if self.sender() is not None and self.sender() is not self.worker:
+            log.info("ignoring result from a stale load worker (a newer load is running)")
+            return
+        self._load_timed_out = False
+        try:
+            self._apply_loaded(res)
+        except Exception:
+            # Previously an exception anywhere in the refresh below died
+            # silently (Qt prints it to stderr, not the log file) and left
+            # the UI half-updated with no banner. Log it and say so.
+            log.exception("load #%d: prices loaded but showing them failed", getattr(res, "seq", 0))
+            self._show_banner("Prices loaded, but showing them failed — try Refresh. Details are in the log.")
+            self.statusBar().showMessage("Error showing loaded prices — try Refresh")
+        finally:
+            self.refresh_btn.setEnabled(True)
+            self.refresh_btn.setText("Refresh")
+
+    def _apply_loaded(self, res: LoadResult) -> None:
         self.refresh_btn.setEnabled(True)
         self.refresh_btn.setText("Refresh")
         self.market = res.market
