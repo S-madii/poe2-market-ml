@@ -1376,10 +1376,16 @@ class MainWindow(QMainWindow):
         self.pc_hist_model.set_rows(list(self.pc_hist_rows))
         auto_note = ""
         if self.pc_autoadd.isChecked():
-            self.db.add_to_stash(self.league, it.item_id, it.name, qty)
-            self.refresh_stash()
-            auto_note = " · Added to stash"
-            self.statusBar().showMessage(f"Auto-added {qty}× {it.name} to your stash")
+            now_t = time.monotonic()
+            last_auto = getattr(self, "_last_autoadd", None)
+            if last_auto and last_auto[0] == it.item_id and now_t - last_auto[1] < 2.5:
+                auto_note = " · Skipped duplicate"
+            else:
+                self._last_autoadd = (it.item_id, now_t)
+                self.db.add_to_stash(self.league, it.item_id, it.name, qty)
+                self.refresh_stash()
+                auto_note = " · Added to stash"
+                self.statusBar().showMessage(f"Auto-added {qty}× {it.name} to your stash")
         self.notify(f"{it.name}" + (f" ×{qty}" if qty > 1 else ""),
                     f"{fmt_ex(total)} Ex  ({fmt_ex(it.exalt_value)} each · {it.total_change_7d:+.0f}% 7d){auto_note}")
 
