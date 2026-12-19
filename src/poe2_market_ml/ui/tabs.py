@@ -19,7 +19,14 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from poe2_market_ml.ui.widgets import BadgeDelegate, RowModel, SortProxy, SparklineDelegate, set_empty_hint
+from poe2_market_ml.ui.widgets import (
+    BadgeDelegate,
+    RankDelegate,
+    RowModel,
+    SortProxy,
+    SparklineDelegate,
+    set_empty_hint,
+)
 
 
 def card(parent_layout=None, margins=(16, 14, 16, 14)) -> tuple[QFrame, QVBoxLayout]:
@@ -53,7 +60,18 @@ def ghost(text: str) -> QPushButton:
 
 
 def make_view(model: RowModel, spark_cols=(), badge_cols=(), stretch_col: int | None = 1,
-              sortable: bool = True) -> tuple[QTableView, SortProxy]:
+              sortable: bool = True, fixed_widths: dict | None = None,
+              rank_col: int | None = None) -> tuple[QTableView, SortProxy]:
+    """Build a sortable table view.
+
+    fixed_widths: {column: px} for compact numeric/badge columns. Without
+    them those columns use ResizeToContents, whose widths grow with the
+    widest value and squeeze the stretch (name) column until names elide
+    ("Soul Core of Qu…") at ordinary window widths. Fixed widths cap them
+    so the stretch column gets everything that is left.
+    rank_col: column whose "#" shows the row's position in the current
+    sort (see RankDelegate), instead of the stored score rank.
+    """
     proxy = SortProxy()
     proxy.setSourceModel(model)
     v = QTableView()
@@ -76,7 +94,10 @@ def make_view(model: RowModel, spark_cols=(), badge_cols=(), stretch_col: int | 
         # Stretch distributes space in proportion to current sizes; without
         # a starting width the name column was squeezed to ~55px by the
         # ResizeToContents columns around it (names rendered blank).
-        hdr.resizeSection(stretch_col, 240)
+        hdr.resizeSection(stretch_col, 280)
+    for c, w in (fixed_widths or {}).items():
+        hdr.setSectionResizeMode(c, QHeaderView.Fixed)
+        v.setColumnWidth(c, w)
     for c in spark_cols:
         v.setItemDelegateForColumn(c, SparklineDelegate(v))
         hdr.setSectionResizeMode(c, QHeaderView.Fixed)
@@ -85,6 +106,8 @@ def make_view(model: RowModel, spark_cols=(), badge_cols=(), stretch_col: int | 
         v.setItemDelegateForColumn(c, BadgeDelegate(v))
         hdr.setSectionResizeMode(c, QHeaderView.Fixed)
         v.setColumnWidth(c, 88)
+    if rank_col is not None:
+        v.setItemDelegateForColumn(rank_col, RankDelegate(v))
     return v, proxy
 
 

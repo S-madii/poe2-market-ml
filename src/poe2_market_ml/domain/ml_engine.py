@@ -12,14 +12,19 @@ beats the baseline on average AND never loses badly on any fold; otherwise they 
 """
 from __future__ import annotations
 
+import logging
 import math
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingRegressor
 
+from poe2_market_ml.config import ML_MAX_LOCAL_DAYS
 from poe2_market_ml.domain.act_mapper import evaluate_for_stage
 from poe2_market_ml.data.fetcher import MarketItem
+
+log = logging.getLogger("poe2_market_ml.ml_engine")
 
 WINDOW = 3                 # past daily returns used as features
 TARGET_CLIP = 0.6          # winsorise daily returns at +/-60 %
@@ -131,6 +136,9 @@ class PriceForecaster:
         for it in items:
             closes = local_closes.get(it.item_id, [])
             if len(closes) >= 8:
+                # Bound the work: only the most recent ML_MAX_LOCAL_DAYS days
+                # can influence tomorrow, however long the local DB is.
+                closes = closes[-ML_MAX_LOCAL_DAYS:]
                 series[it.item_id] = closes_returns(closes)
                 local_used += 1
             else:
@@ -146,11 +154,14 @@ class PriceForecaster:
         )
 
     def train(self, items: list[MarketItem], local_closes: dict[str, list[float]] | None = None) -> ModelReport:
+        started = time.monotonic()
         local_closes = local_closes or {}
         self.report = ModelReport()
         self.forecasts = {}
         series = self._series(items, local_closes)
         by_id = {it.item_id: it for it in items}
+        log.info("train: series built in %.1fs: %d items, %d with local history",
+                 time.monotonic() - started, len(series), self.report.local_history_items)
 
         # Build every sample once (vectorised per item), tagged with its age (0 = most recent day of that series)
         X_parts, y_parts, w_parts, age_parts = [], [], [], []
@@ -167,8 +178,10 @@ class PriceForecaster:
             age_parts.append(np.arange(n - 1 - WINDOW, -1, -1))
         y = np.concatenate(y_parts) if y_parts else np.empty(0)
         self.report.samples = len(y)
+        log.info("train: %d samples built in %.1fs", len(y), time.monotonic() - started)
         if len(y) < MIN_TRAIN_SAMPLES + 30:
             self.report.note = f"Not enough history ({len(y)} samples) - forecasts disabled"
+            log.info("train: not enough history (%d samples) - forecasts disabled", len(y))
             return self.report
         X_a, y_a = np.vstack(X_parts), y
         w_a, age_a = np.concatenate(w_parts), np.concatenate(age_parts)
@@ -178,12 +191,17 @@ class PriceForecaster:
         for k in range(MAX_FOLDS):
             tr, te = age_a > k, age_a == k
             if tr.sum() < MIN_TRAIN_SAMPLES or te.sum() < 30:
+                log.info("train: fold %d skipped (train=%d test=%d)", k, int(tr.sum()), int(te.sum()))
                 break
+            t_fold = time.monotonic()
+            log.info("train: fold %d fitting on %d samples", k, int(tr.sum()))
             m = self._new_model()
             m.fit(X_a[tr], y_a[tr], sample_weight=w_a[tr])
+            log.info("train: fold %d fit finished in %.1fs (test=%d)", k, time.monotonic() - t_fold, int(te.sum()))
             fold_preds.append((m.predict(X_a[te]), y_a[te], w_a[te]))
         if not fold_preds:
             self.report.note = f"Not enough history ({len(y)} samples) - forecasts disabled"
+            log.info("train: no walk-forward folds - forecasts disabled")
             return self.report
 
         def gains(shrink: float) -> list[float]:
@@ -223,8 +241,11 @@ class PriceForecaster:
         self.report.useful = float(np.mean(g)) >= USEFUL_MEAN_GAIN and min(g) >= USEFUL_WORST_FOLD
 
         # ---- final model on all data, forecast tomorrow
+        t_final = time.monotonic()
+        log.info("train: final fit on %d samples", len(y_a))
         self.model = self._new_model()
         self.model.fit(X_a, y_a, sample_weight=w_a)
+        log.info("train: final fit finished in %.1fs", time.monotonic() - t_final)
         self.report.trained = True
         ids = [iid for iid, rets in series.items() if len(rets) >= WINDOW]
         if ids:
@@ -237,6 +258,9 @@ class PriceForecaster:
             self.report.note = f"Beats flat baseline on {len(g)} walk-forward days ({folds_txt})"
         else:
             self.report.note = f"Not reliable yet ({folds_txt} vs flat) - forecast is info only"
+        log.info("train: finished in %.1fs: trained=%s useful=%s samples=%d forecasts=%d",
+                 time.monotonic() - started, self.report.trained, self.report.useful,
+                 self.report.samples, len(self.forecasts))
         return self.report
 
     def forecast_pct(self, item_id: str) -> float:

@@ -176,6 +176,28 @@ class SparklineDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class RankDelegate(QStyledItemDelegate):
+    """Shows the row's position in the *current sort* (1 = top row shown).
+
+    The stored rank (score order) is still what sorting uses — the proxy
+    sorts on SORT_ROLE, which this delegate does not touch — but displaying
+    the stored rank after sorting by another column looked broken: FAST SELL
+    rows first with ranks 11, 12, 13, 23, 27 … out of order. Position in
+    the list you are looking at is what "#" should mean.
+    """
+
+    def display_text(self, index) -> str:
+        return str(index.row() + 1)
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        if option.state & QStyle.State_Selected:
+            painter.fillRect(option.rect, option.palette.highlight())
+        painter.save()
+        painter.setPen(QColor(MUTED))
+        painter.drawText(option.rect, Qt.AlignRight | Qt.AlignVCenter, self.display_text(index))
+        painter.restore()
+
+
 class BadgeDelegate(QStyledItemDelegate):
     def paint(self, painter: QPainter, option, index) -> None:
         if option.state & QStyle.State_Selected:
