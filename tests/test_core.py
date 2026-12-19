@@ -6,6 +6,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from poe2_market_ml.domain.act_mapper import evaluate_for_stage
+from poe2_market_ml.domain.buy_advisor import find_buy_opportunities, summarize_shopping_list
 from poe2_market_ml.platform.clipboard_watch import match_market_item, parse_item_text
 from poe2_market_ml.data.fetcher import MarketItem
 from poe2_market_ml.domain.ml_engine import PriceForecaster, rank_for_stage
@@ -78,6 +79,28 @@ class CoreTests(unittest.TestCase):
         self.assertGreater(prof.farm_weight, 0.0)
         recs = rank_for_stage(items, PriceForecaster(), "Act 4 (Lv 46–54)", 53, "Exalted Orb", 50.0, {"exalts_per_chaos": 12.0})
         self.assertGreaterEqual(len(recs), 1)
+
+    def test_buy_dip_and_shopping_list(self) -> None:
+        dip_item = _item("dip", "Greater Iron Rune", "Runes", 8.0, vol=100.0)
+        dip_item.sparkline = [0.0, -5.0, -10.0, -15.0, -20.0, -25.0, -30.0]
+        high_item = _item("high", "Chaos Orb", "Currency", 14.0, vol=500.0)
+        high_item.sparkline = [0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0]
+
+        opps = find_buy_opportunities([dip_item, high_item], PriceForecaster(), min_liquidity=10.0)
+        self.assertEqual(opps[0].item.item_id, "dip")
+        self.assertIn(opps[0].verdict, ("STRONG DIP", "DIP"))
+
+        db = MarketDatabase(Path(tempfile.mkdtemp()) / "shop.db")
+        db.upsert_shopping("Standard", "dip", "Greater Iron Rune", 2)
+        db.upsert_shopping("Standard", "high", "Chaos Orb", 1)
+        summary, rows = summarize_shopping_list(
+            db.get_shopping_list("Standard"),
+            {"dip": dip_item, "high": high_item},
+            PriceForecaster(),
+        )
+        self.assertEqual(len(rows), 2)
+        self.assertAlmostEqual(summary.total_ex, 30.0)
+        self.assertEqual(summary.dip_count, 1)
 
 
 if __name__ == "__main__":

@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 from poe2_market_ml.domain.act_mapper import ACTS
+from poe2_market_ml.domain.buy_advisor import BuyOpportunity, find_buy_opportunities, summarize_shopping_list
 from poe2_market_ml.platform.clipboard_watch import ClipboardWatcher, ParsedItem, match_market_item
 from poe2_market_ml.data.fetcher import DEFAULT_LEAGUE, EXCHANGE_CATEGORIES, MarketData, MarketItem, PoeNinjaFetcher
 from poe2_market_ml.data.icons import IconCache
@@ -279,6 +280,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_stash_tab(), "🎒  My Stash && Sell Plan")
         self.tabs.addTab(self._build_flips_tab(), "🔁  Flip Finder")
         self.tabs.addTab(self._build_watch_tab(), "🔔  Watchlist")
+        self.tabs.addTab(self._build_buy_tab(), "🛒  Buy && Plan")
         self.tabs.addTab(self._build_pricecheck_tab(), "📋  Price Check")
         self.tabs.addTab(self._build_settings_tab(), "⚙  Settings")
         main.addWidget(self.tabs, stretch=1)
@@ -534,6 +536,189 @@ class MainWindow(QMainWindow):
         wh.setSectionResizeMode(0, QHeaderView.Stretch)
         lay.addWidget(self.watch_table, stretch=1)
         return w
+
+    # ------------------------------------------------------------ buy & plan
+    def _build_buy_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(10)
+
+        left, l = card()
+        l.addWidget(section("BUY DIP screener (Currency Exchange)"))
+        l.addWidget(subtle("High-liquidity items trading below their 7-day median price. Double-click a row to add it to your Shopping List."))
+        bar = QHBoxLayout()
+        self.buy_cat = QComboBox()
+        self.buy_cat.addItems(["All"] + EXCHANGE_CATEGORIES)
+        self.buy_search = QLineEdit()
+        self.buy_search.setPlaceholderText("Filter item…")
+        self.buy_search.setClearButtonEnabled(True)
+        self.buy_liq = QSpinBox()
+        self.buy_liq.setRange(0, 100)
+        self.buy_liq.setValue(25)
+        self.buy_liq.setPrefix("Liq ≥ ")
+        bar.addWidget(self.buy_cat)
+        bar.addWidget(self.buy_search, stretch=1)
+        bar.addWidget(self.buy_liq)
+        l.addLayout(bar)
+        self.buy_model = RowModel([
+            Col("name", "Item", "name"),
+            Col("verdict", "Verdict", "badge"),
+            Col("ex", "Now (Ex)", "num", fmt_ex),
+            Col("avg", "7d Med", "num", fmt_ex),
+            Col("vs_avg", "vs 7d Med", "num", fmt_pct, lambda v: GREEN if v is not None and v <= -5 else (RED if v is not None and v >= 12 else None)),
+            Col("vs_high", "vs 7d High", "num", fmt_pct),
+            Col("liq", "Liq", "num", lambda v: f"{v:.0f}", liq_color),
+        ], self.icons)
+        self.buy_view, self.buy_proxy = make_view(self.buy_model, badge_cols=(1,), stretch_col=0)
+        self.buy_view.sortByColumn(4, Qt.AscendingOrder)
+        self.buy_view.doubleClicked.connect(self._buy_double_clicked)
+        l.addWidget(self.buy_view, stretch=1)
+        lay.addWidget(left, stretch=3)
+
+        right, r = card()
+        r.addWidget(section("Shopping list → Sell plan"))
+        r.addWidget(subtle("Add items you want to buy. Send the total straight to your Goal & Sell Plan."))
+        add = QHBoxLayout()
+        self.shop_item = QComboBox()
+        self.shop_item.setEditable(True)
+        self.shop_item.setInsertPolicy(QComboBox.NoInsert)
+        self.shop_item.lineEdit().setPlaceholderText("Item to buy…")
+        self.shop_qty = QSpinBox()
+        self.shop_qty.setRange(1, 10000)
+        b_add = QPushButton("＋ Add")
+        b_add.clicked.connect(self._shop_add_clicked)
+        add.addWidget(self.shop_item, stretch=1)
+        add.addWidget(self.shop_qty)
+        add.addWidget(b_add)
+        r.addLayout(add)
+
+        self.shop_table = QTableWidget(0, 6)
+        self.shop_table.setHorizontalHeaderLabels(["Item", "Qty", "Total (Ex)", "vs 7d", "Verdict", ""])
+        self.shop_table.verticalHeader().setVisible(False)
+        self.shop_table.verticalHeader().setDefaultSectionSize(34)
+        self.shop_table.setShowGrid(False)
+        self.shop_table.setAlternatingRowColors(True)
+        self.shop_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.shop_table.setSelectionMode(QAbstractItemView.NoSelection)
+        sh = self.shop_table.horizontalHeader()
+        sh.setSectionResizeMode(QHeaderView.ResizeToContents)
+        sh.setSectionResizeMode(0, QHeaderView.Stretch)
+        sh.setSectionResizeMode(1, QHeaderView.Fixed)
+        self.shop_table.setColumnWidth(1, 76)
+        r.addWidget(self.shop_table, stretch=1)
+
+        sums = QHBoxLayout()
+        self.k_shop_ex = KpiCard("Total cost")
+        self.k_shop_ch = KpiCard("In Chaos")
+        self.k_shop_dips = KpiCard("On dip")
+        for k in (self.k_shop_ex, self.k_shop_ch, self.k_shop_dips):
+            sums.addWidget(k)
+        r.addLayout(sums)
+
+        self.shop_send_btn = QPushButton("→ Set as Goal && Open Sell Plan")
+        self.shop_send_btn.clicked.connect(self._shop_send_to_goal)
+        r.addWidget(self.shop_send_btn)
+        lay.addWidget(right, stretch=2)
+
+        self.buy_cat.currentTextChanged.connect(self.refresh_buy)
+        self.buy_search.textChanged.connect(self.refresh_buy)
+        self.buy_liq.valueChanged.connect(self.refresh_buy)
+        return w
+
+    def refresh_buy(self, *_):
+        if not self.market:
+            return
+        opps = find_buy_opportunities(
+            self.market.items,
+            self.forecaster,
+            min_liquidity=float(self.buy_liq.value()),
+            category_filter=self.buy_cat.currentText(),
+            search=self.buy_search.text(),
+        )
+        rows = [
+            {
+                "name": o.item.name, "verdict": o.verdict, "ex": o.item.exalt_value,
+                "avg": o.avg_7d_ex, "vs_avg": o.vs_avg_pct, "vs_high": o.vs_high_pct,
+                "liq": o.liquidity, "_icon": o.item.image_url, "_obj": o,
+                "_tip": f"7d median: {fmt_ex(o.avg_7d_ex)} Ex · 7d high: {fmt_ex(o.high_7d_ex)} Ex",
+            }
+            for o in opps[:150]
+        ]
+        self.buy_model.set_rows(rows)
+
+    def _buy_double_clicked(self, proxy_idx) -> None:
+        opp: BuyOpportunity | None = self.buy_proxy.data(proxy_idx, OBJ_ROLE)
+        if not opp:
+            return
+        existing = {e.item_id: e.qty for e in self.db.get_shopping_list(self.league)}
+        self.db.upsert_shopping(self.league, opp.item.item_id, opp.item.name, existing.get(opp.item.item_id, 0) + 1)
+        self.refresh_shopping()
+        self.statusBar().showMessage(f"Added 1× {opp.item.name} to Shopping List")
+
+    def _shop_add_clicked(self) -> None:
+        name = self.shop_item.currentText().strip()
+        it = self.by_name.get(name) or next((i for i in self.by_name.values() if i.name.lower() == name.lower()), None)
+        if not it:
+            self.statusBar().showMessage(f"Unknown item: {name!r} - pick one from the list")
+            return
+        existing = {e.item_id: e.qty for e in self.db.get_shopping_list(self.league)}
+        self.db.upsert_shopping(self.league, it.item_id, it.name, existing.get(it.item_id, 0) + self.shop_qty.value())
+        self.shop_item.setEditText("")
+        self.shop_qty.setValue(1)
+        self.refresh_shopping()
+
+    def refresh_shopping(self) -> None:
+        entries = self.db.get_shopping_list(self.league)
+        summary, rows = summarize_shopping_list(entries, self.by_id, self.forecaster)
+        t = self.shop_table
+        t.clearContents()
+        t.setRowCount(0)
+        t.setRowCount(len(rows))
+        for r, (e, opp) in enumerate(rows):
+            ni = QTableWidgetItem(e.name)
+            if opp:
+                icon = self.icons.get(opp.item.image_url)
+                if icon:
+                    ni.setIcon(icon)
+            t.setItem(r, 0, ni)
+            qty_w = QSpinBox()
+            qty_w.setRange(1, 10000)
+            qty_w.setFixedWidth(70)
+            qty_w.setValue(e.qty)
+            qty_w.valueChanged.connect(lambda val, iid=e.item_id, nm=e.name: (self.db.upsert_shopping(self.league, iid, nm, val), self.refresh_shopping()))
+            t.setCellWidget(r, 1, qty_w)
+            tot = QTableWidgetItem(fmt_ex(opp.item.exalt_value * e.qty) if opp else "—")
+            tot.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            t.setItem(r, 2, tot)
+            vs = QTableWidgetItem(fmt_pct(opp.vs_avg_pct) if opp else "—")
+            vs.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            if opp:
+                vs.setForeground(QColor(GREEN if opp.vs_avg_pct <= -5 else (RED if opp.vs_avg_pct >= 12 else MUTED)))
+            t.setItem(r, 3, vs)
+            verd = QTableWidgetItem(opp.verdict if opp else "—")
+            if opp:
+                verd.setForeground(QColor(GREEN if "DIP" in opp.verdict else (RED if opp.verdict == "HIGH" else MUTED)))
+            t.setItem(r, 4, verd)
+            rm = QPushButton("✕")
+            rm.setObjectName("Danger")
+            rm.setFixedWidth(32)
+            rm.clicked.connect(lambda _=False, iid=e.item_id: (self.db.delete_shopping(self.league, iid), self.refresh_shopping()))
+            t.setCellWidget(r, 5, rm)
+        self._last_shop_total_ex = summary.total_ex
+        self.k_shop_ex.set(f"{fmt_ex(summary.total_ex)} Ex")
+        self.k_shop_ch.set(f"{fmt_ex(summary.total_chaos)} Ch")
+        self.k_shop_dips.set(f"{summary.dip_count} / {len(entries)}", color=GREEN if summary.dip_count else None)
+        self.shop_send_btn.setEnabled(summary.total_ex > 0)
+
+    def _shop_send_to_goal(self) -> None:
+        total = getattr(self, "_last_shop_total_ex", 0.0)
+        if total <= 0:
+            return
+        self.goal_curr.setCurrentText("Exalted Orb")
+        self.goal_spin.setValue(max(1.0, round(total + 0.49)))
+        self.tabs.setCurrentIndex(1)  # My Stash & Sell Plan
+        self.statusBar().showMessage(f"Goal set to {self.goal_spin.value():.0f} Exalted Orbs from Shopping List")
 
     # ------------------------------------------------------------ price check
     def _build_pricecheck_tab(self) -> QWidget:
@@ -794,6 +979,8 @@ class MainWindow(QMainWindow):
         self.refresh_advisor()
         self.refresh_stash()
         self.refresh_flips()
+        self.refresh_buy()
+        self.refresh_shopping()
         self.refresh_watchlist()
         self._refresh_diagnostics(res)
         for alert in check_watchlist(self.db, self.league, self.by_id):
@@ -808,7 +995,7 @@ class MainWindow(QMainWindow):
 
     def _update_completers(self) -> None:
         names = sorted(self.by_name)
-        for combo in (self.stash_item, self.watch_item):
+        for combo in (self.stash_item, self.watch_item, self.shop_item):
             current = combo.currentText()
             combo.blockSignals(True)
             combo.clear()

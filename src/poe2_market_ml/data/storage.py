@@ -35,6 +35,13 @@ class WatchEntry:
     last_triggered_at: int | None
 
 
+@dataclass
+class ShoppingEntry:
+    item_id: str
+    name: str
+    qty: int
+
+
 class MarketDatabase:
     def __init__(self, db_path: Path = DB_PATH) -> None:
         self.db_path = db_path
@@ -89,6 +96,13 @@ class MarketDatabase:
                     threshold_ex REAL NOT NULL,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     last_triggered_at INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS shopping_list (
+                    league TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    qty INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (league, item_id)
                 );
                 """
             )
@@ -248,3 +262,26 @@ class MarketDatabase:
     def mark_watch_triggered(self, watch_id: int) -> None:
         with self._connect() as conn:
             conn.execute("UPDATE watchlist SET last_triggered_at = ? WHERE id = ?", (int(time.time()), watch_id))
+
+    # shopping list
+    def get_shopping_list(self, league: str) -> list[ShoppingEntry]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT item_id, name, qty FROM shopping_list WHERE league = ? ORDER BY name",
+                (league,),
+            ).fetchall()
+        return [ShoppingEntry(r[0], r[1], int(r[2])) for r in rows]
+
+    def upsert_shopping(self, league: str, item_id: str, name: str, qty: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO shopping_list (league, item_id, name, qty) VALUES (?, ?, ?, ?)
+                ON CONFLICT(league, item_id) DO UPDATE SET name = excluded.name, qty = excluded.qty
+                """,
+                (league, item_id, name, max(1, qty)),
+            )
+
+    def delete_shopping(self, league: str, item_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM shopping_list WHERE league = ? AND item_id = ?", (league, item_id))
