@@ -73,6 +73,7 @@ class CoreTests(unittest.TestCase):
         ]
         flips = find_flips(items)
         self.assertTrue(any(f.output == "1× Orb of Chance" for f in flips))
+        self.assertTrue(all(f.est_gold_fee > 0 for f in flips))
         prof = evaluate_for_stage(items[1], "Act 4 (Lv 46–54)", 53)
         self.assertGreater(prof.farm_weight, 0.0)
         recs = rank_for_stage(items, PriceForecaster(), "Act 4 (Lv 46–54)", 53, "Exalted Orb", 50.0, {"exalts_per_chaos": 12.0})

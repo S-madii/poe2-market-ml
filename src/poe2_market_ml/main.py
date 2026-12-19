@@ -480,11 +480,12 @@ class MainWindow(QMainWindow):
             Col("rev", "Value", "num", fmt_ex),
             Col("profit", "Profit", "num", lambda v: f"+{fmt_ex(v)}", lambda v: GREEN),
             Col("roi", "ROI", "num", lambda v: f"{v:.0f}%"),
+            Col("gold", "~Gold", "num", lambda v: f"{v:,}", tooltip="Estimated Currency Exchange Gold fee (not from API)"),
             Col("liq", "Liquidity", "num", lambda v: f"{v:.0f}", liq_color),
             Col("conf", "Confidence", "badge"),
         ], self.icons)
-        self.flip_view, _ = make_view(self.flip_model, badge_cols=(8,), stretch_col=2)
-        self.flip_view.setColumnWidth(8, 190)
+        self.flip_view, _ = make_view(self.flip_model, badge_cols=(9,), stretch_col=2)
+        self.flip_view.setColumnWidth(9, 190)
         lay.addWidget(self.flip_view, stretch=1)
         self.flip_empty = subtle("")
         lay.addWidget(self.flip_empty)
@@ -1064,7 +1065,7 @@ class MainWindow(QMainWindow):
             first_input = f.inputs.split("× ", 1)[-1]
             it = self.by_name.get(first_input)
             rows.append({"kind": f.kind, "inputs": f.inputs, "output": f.output, "cost": f.cost_ex, "rev": f.revenue_ex,
-                         "profit": f.profit_ex, "roi": f.roi_pct, "liq": f.liquidity, "conf": f.confidence,
+                         "profit": f.profit_ex, "roi": f.roi_pct, "gold": f.est_gold_fee, "liq": f.liquidity, "conf": f.confidence,
                          "_icon": it.image_url if it else "", "_tip": f.recipe})
         self.flip_model.set_rows(rows)
         self.flip_empty.setText("" if rows else "No profitable conversions right now — the market is efficient at the moment.")

@@ -12,6 +12,9 @@ import difflib
 import re
 from dataclasses import dataclass
 
+import os
+import sys
+
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 
@@ -112,7 +115,11 @@ class ClipboardWatcher(QObject):
                 self._klipper = iface
                 self.backend = "KDE Klipper (works while the game is focused)"
         if self._klipper is None:
-            self.backend = "Qt clipboard (only while this window is focused on Wayland)"
+            is_wayland = os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" or bool(os.environ.get("WAYLAND_DISPLAY"))
+            if sys.platform in ("win32", "darwin") or not is_wayland:
+                self.backend = "Qt clipboard polling (works while the game is focused)"
+            else:
+                self.backend = "Qt clipboard (Wayland non-KDE: works while window is focused)"
 
     def set_enabled(self, enabled: bool) -> None:
         if enabled == self._enabled:
@@ -125,6 +132,7 @@ class ClipboardWatcher(QObject):
                 self._timer.start()
             else:
                 cb.dataChanged.connect(self._on_qt_clipboard)
+                self._timer.start()
         else:
             self._timer.stop()
             try:

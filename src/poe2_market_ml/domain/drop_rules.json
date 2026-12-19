@@ -1,0 +1,42 @@
+{
+  "acts": {
+    "Act 1 (Lv 1–16)": [1, 16],
+    "Act 2 (Lv 17–32)": [17, 32],
+    "Act 3 (Lv 33–45)": [33, 45],
+    "Act 4 (Lv 46–54)": [46, 54],
+    "Interludes (Lv 55–64)": [55, 64],
+    "Early Maps (Lv 65–74)": [65, 74],
+    "Endgame Maps (Lv 75+)": [75, 100]
+  },
+  "stage_value_cap": {
+    "Act 1 (Lv 1–16)": 4.0,
+    "Act 2 (Lv 17–32)": 8.0,
+    "Act 3 (Lv 33–45)": 15.0,
+    "Act 4 (Lv 46–54)": 30.0,
+    "Interludes (Lv 55–64)": 60.0,
+    "Early Maps (Lv 65–74)": 250.0,
+    "Endgame Maps (Lv 75+)": 1000000000.0
+  },
+  "campaign_currency": {
+    "scroll of wisdom": [1, 1.0, "Everywhere"],
+    "transmutation": [1, 1.25, "Common drop / shards"],
+    "augmentation": [1, 1.2, "Common drop"],
+    "armourer's scrap": [1, 1.2, "Common drop / salvage armour with quality"],
+    "blacksmith's whetstone": [1, 1.2, "Common drop / salvage weapons with quality"],
+    "artificer's": [1, 1.15, "Drop / salvage socketed items"],
+    "glassblower's bauble": [5, 1.0, "Drop / salvage flasks with quality"],
+    "orb of alchemy": [8, 1.1, "Drop (Act 1+)"],
+    "regal": [8, 1.05, "Drop / Regal shards"],
+    "chance": [8, 1.0, "Chance shards from disenchanting uniques"],
+    "lesser jeweller's orb": [10, 1.0, "Drop (Act 1+)"],
+    "exalted orb": [12, 1.1, "Drop (Act 1+)"],
+    "vaal orb": [15, 1.0, "Drop (Act 2+)"],
+    "gemcutter's prism": [15, 0.95, "Drop / salvage gems with quality"],
+    "arcanist's etcher": [15, 0.95, "Drop / salvage with quality"],
+    "chaos orb": [20, 1.05, "Drop (Act 2+)"],
+    "greater jeweller's orb": [40, 0.6, "Rare drop (Act 3+)"],
+    "divine orb": [45, 0.2, "Rare drop (Act 3+)"],
+    "orb of annulment": [40, 0.35, "Rare drop (Act 3+)"]
+  },
+  "endgame_essences": ["hysteria", "horror", "delirium", "insanity", "abyss"]
+}
