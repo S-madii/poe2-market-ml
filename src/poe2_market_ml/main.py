@@ -183,7 +183,7 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(app_icon())
         self.resize(1380, 860)
 
-        self.settings = QSettings("reyushi", "poe2-market-ml")
+        self.settings = QSettings("poe2-market-ml", "advisor")
         self.db = MarketDatabase()
         self.icons = IconCache(self)
         self.market: MarketData | None = None
