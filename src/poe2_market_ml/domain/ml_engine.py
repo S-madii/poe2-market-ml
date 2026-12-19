@@ -43,6 +43,19 @@ class ModelReport:
     fold_gains: list = field(default_factory=list)   # % improvement per fold, newest first
     shrink: float = 1.0
     note: str = "Not trained yet"
+    # New in 0.3.0 — data-quality signals, so a forecast is never presented
+    # as more trustworthy than the history behind it.
+    distinct_days: int = 0  # longest local daily-close series (0 = sparklines only)
+    fold_maes: list = field(default_factory=list)  # (model MAE, naive MAE) per fold
+    confidence: str = "Low"  # Low | Limited | Moderate
+
+    @property
+    def confidence_note(self) -> str:
+        if self.local_history_items == 0:
+            return "Limited — trained on poe.ninja 7-day sparklines only, no local history yet"
+        if self.distinct_days < 14:
+            return f"Limited — only {self.distinct_days} days of local history"
+        return f"Moderate — {self.local_history_items} items with {self.distinct_days} days of local history"
 
     @property
     def improvement_pct(self) -> float:
@@ -181,12 +194,25 @@ class PriceForecaster:
                 out.append((1.0 - model / naive) * 100.0 if naive > 0 else 0.0)
             return out
 
+        self.report.distinct_days = max((len(v) for v in local_closes.values()), default=0)
+
         # choose the shrink with the best worst-case fold (conservative), tie-break on mean
         gains_by_shrink = {s: gains(s) for s in SHRINKS}
         best = max(SHRINKS, key=lambda s: (round(min(gains_by_shrink[s]), 2), float(np.mean(gains_by_shrink[s]))))
         g = gains_by_shrink[best]
         self.report.shrink = best
         self.report.fold_gains = [round(float(x), 2) for x in g]
+        # Per-fold error (with the chosen shrink), so diagnostics show every
+        # fold, not just fold 0.
+        self.report.fold_maes = [
+            (round(float(np.average(np.abs(p * best - yt), weights=wt)), 4),
+             round(float(np.average(np.abs(yt), weights=wt)), 4))
+            for p, yt, wt in fold_preds
+        ]
+        self.report.confidence = (
+            "Moderate" if self.report.local_history_items >= 5 and self.report.distinct_days >= 14
+            else "Limited"
+        )
         p0, y0, w0 = fold_preds[0]
         self.report.holdout = len(y0)
         self.report.mae_naive = float(np.average(np.abs(y0), weights=w0))

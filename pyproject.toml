@@ -1,12 +1,12 @@
 [project]
 name = "poe2-market-ml"
-version = "0.2.0"
+version = "0.3.0"
 description = "Standalone PoE 2 Currency Exchange advisor, stash sell planner, flip finder, and ML price forecaster powered by poe.ninja."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27.0",
-    "pandas>=2.2.0",
+    "numpy>=1.26.0",
     "scikit-learn>=1.5.0",
     "PySide6>=6.7.0",
 ]
@@ -19,3 +19,9 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 poe2_market_ml = ["domain/*.json", "ui/assets/*.svg"]
+
+# Notes:
+# - pandas was dropped in 0.3.0: nothing in src/ ever imported it.
+# - numpy is used directly by domain/ml_engine.py (declared explicitly now).
+# - QtCharts is imported by ui/widgets.py and ships inside PySide6;
+#   it is not a separate package on PyPI.

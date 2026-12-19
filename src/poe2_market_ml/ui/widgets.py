@@ -12,14 +12,23 @@ from PySide6.QtCore import (QAbstractTableModel, QDateTime, QEvent, QMargins, QM
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QAbstractItemView, QFrame, QLabel, QStyle, QStyledItemDelegate, QVBoxLayout
 
+from poe2_market_ml.ui.theme import BLUE as _BLUE  # noqa: F401  (re-exported for callers)
+from poe2_market_ml.ui.theme import (
+    BG,
+    BLUE,
+    CARD,
+    FAINT,
+    GOLD,
+    GREEN,
+    MUTED,
+    RED,
+    TEXT,
+    THEME,
+)
+
 SORT_ROLE = Qt.UserRole
 SPARK_ROLE = Qt.UserRole + 1
 OBJ_ROLE = Qt.UserRole + 2
-
-GOLD = "#d4af37"
-GREEN = "#5bd68a"
-RED = "#e86f6f"
-MUTED = "#8f98a8"
 
 BADGE_COLORS = {
     "SELL NOW": ("#5a1f1f", "#ff9b9b"),
@@ -42,91 +51,8 @@ BADGE_COLORS = {
 
 _ASSETS = (Path(__file__).resolve().parent / "assets").as_posix()
 
-THEME = f"""
-* {{ font-family: "Inter", "Segoe UI", "SF Pro Text", "Helvetica Neue", "Noto Sans", "Cantarell", "Ubuntu", sans-serif;
-     font-size: 13px; }}
-QMainWindow, QWidget {{ background-color: #0e1014; color: #e6dfd3; }}
-QLabel, QCheckBox {{ background: transparent; }}
-QWidget#Transparent {{ background: transparent; }}
-QFrame#Card {{ background-color: #161920; border: 1px solid #262b36; border-radius: 10px; }}
-QFrame#HeaderBar {{ background-color: #12151b; border: 1px solid #262b36; border-radius: 10px; }}
-QLabel#Title {{ color: {GOLD}; font-size: 19px; font-weight: 800; }}
-QLabel#Subtle {{ color: {MUTED}; }}
-QLabel#CardLabel {{ color: {MUTED}; font-size: 11px; font-weight: 600; letter-spacing: 0.5px; }}
-QLabel#CardValue {{ color: #f3e6c8; font-size: 16px; font-weight: 700; }}
-QLabel#Section {{ color: {GOLD}; font-size: 14px; font-weight: 700; }}
-QLabel#Big {{ color: #f8e5b5; font-size: 26px; font-weight: 800; }}
-QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit {{
-    background-color: #1a1e27; border: 1px solid #333a48; border-radius: 6px; padding: 5px 8px; color: #f2ece1;
-    selection-background-color: #6b5418;
-}}
-QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover, QLineEdit:hover {{ border: 1px solid #4a5263; }}
-QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus {{ border: 1px solid {GOLD}; }}
-QSpinBox, QDoubleSpinBox {{ padding-right: 20px; }}
-QSpinBox::up-button, QDoubleSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::down-button {{
-    subcontrol-origin: border; width: 18px; border: none; border-left: 1px solid #333a48; background: #20252f;
-}}
-QSpinBox::up-button, QDoubleSpinBox::up-button {{ subcontrol-position: top right; border-top-right-radius: 6px; }}
-QSpinBox::down-button, QDoubleSpinBox::down-button {{ subcontrol-position: bottom right; border-bottom-right-radius: 6px; }}
-QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
-QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{ background: #2c3340; }}
-QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ image: url({_ASSETS}/chevron-up-muted.svg); width: 9px; height: 7px; }}
-QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ image: url({_ASSETS}/chevron-down-muted.svg); width: 9px; height: 7px; }}
-QSpinBox::up-arrow:hover, QDoubleSpinBox::up-arrow:hover {{ image: url({_ASSETS}/chevron-up-gold.svg); }}
-QSpinBox::down-arrow:hover, QDoubleSpinBox::down-arrow:hover {{ image: url({_ASSETS}/chevron-down-gold.svg); }}
-QComboBox::drop-down {{ border: none; width: 24px; }}
-QComboBox::down-arrow {{ image: url({_ASSETS}/chevron-down-muted.svg); width: 10px; height: 8px; }}
-QComboBox::down-arrow:on, QComboBox::down-arrow:hover {{ image: url({_ASSETS}/chevron-down-gold.svg); }}
-QComboBox QAbstractItemView {{
-    background-color: #1a1e27; border: 1px solid #333a48; selection-background-color: #3a2f12; outline: 0;
-}}
-QPushButton {{
-    background-color: #a17c2a; color: #0e1014; font-weight: 700; border: none; border-radius: 6px; padding: 7px 14px;
-}}
-QPushButton:hover {{ background-color: #c9a043; }}
-QPushButton:pressed {{ background-color: #8a6a22; }}
-QPushButton:disabled {{ background-color: #3d3a33; color: #807a6e; }}
-QPushButton:focus {{ outline: none; }}
-QPushButton#Ghost {{ background-color: #1d222c; color: #e6dfd3; border: 1px solid #333a48; }}
-QPushButton#Ghost:hover {{ border: 1px solid {GOLD}; color: {GOLD}; }}
-QPushButton#Ghost:disabled {{ background-color: #181b22; color: #5d6472; border: 1px solid #262b36; }}
-QPushButton#Danger {{ background-color: #3a1d1d; color: #ff9b9b; }}
-QPushButton#Danger:hover {{ background-color: #5a2626; }}
-QTabWidget::pane {{ border: 1px solid #262b36; border-radius: 10px; top: -1px; background: #12151b; }}
-QTabBar::tab {{
-    background: #161920; color: {MUTED}; padding: 9px 18px; border: 1px solid #262b36; border-bottom: none;
-    border-top-left-radius: 8px; border-top-right-radius: 8px; margin-right: 3px; font-weight: 600;
-}}
-QTabBar::tab:selected {{ background: #12151b; color: {GOLD}; }}
-QTabBar::tab:hover {{ color: #f3e6c8; }}
-QTableView {{
-    background-color: #12151b; alternate-background-color: #161a21; gridline-color: transparent;
-    border: 1px solid #262b36; border-radius: 8px; selection-background-color: #33290f; selection-color: #fbe9bd;
-}}
-QTableView::item {{ padding: 4px; }}
-QTableView::item:hover {{ background-color: #1c212b; }}
-QTableView::item:selected {{ background-color: #33290f; color: #fbe9bd; }}
-QTableView QTableCornerButton::section {{ background-color: #191d25; border: none; }}
-QHeaderView::section {{
-    background-color: #191d25; color: {GOLD}; font-weight: 700; padding: 7px 6px; border: none;
-    border-bottom: 1px solid #2f3542;
-}}
-QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
-QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
-QScrollBar::handle:vertical {{ background: #333a48; border-radius: 3px; min-height: 30px; }}
-QScrollBar::handle:horizontal {{ background: #333a48; border-radius: 3px; min-width: 30px; }}
-QScrollBar::handle:hover {{ background: #4a5263; }}
-QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
-QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
-QCheckBox {{ spacing: 8px; }}
-QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid #444c5c; border-radius: 4px; background: #1a1e27; }}
-QCheckBox::indicator:hover {{ border: 1px solid {GOLD}; }}
-QCheckBox::indicator:checked {{ background: {GOLD}; border: 1px solid {GOLD}; }}
-QStatusBar {{ color: {MUTED}; }}
-QToolTip {{ background-color: #1d222c; color: #f3e6c8; border: 1px solid {GOLD}; padding: 6px; }}
-QSplitter::handle {{ background: #12151b; width: 6px; }}
-QSplitter::handle:hover {{ background: #262b36; }}
-"""
+# THEME lives in poe2_market_ml.ui.theme and is re-exported above.
+
 
 
 # ------------------------------------------------------------------- table model
@@ -261,7 +187,7 @@ class BadgeDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
         f = QFont(option.font)
-        f.setPointSizeF(max(7.5, f.pointSizeF() - 1.5))
+        f.setPointSizeF(max(9.0, f.pointSizeF() - 1.0))
         f.setBold(True)
         painter.setFont(f)
         short = text if len(text) <= 22 else text[:20] + "…"
@@ -296,7 +222,9 @@ class EmptyStateHint(QObject):
                 p = QPainter(vp)
                 p.setPen(QColor(MUTED))
                 f = QFont(self.view.font())
-                f.setPointSizeF(f.pointSizeF() + 0.5)
+                # pointSizeF() is -1 for pixel-size fonts (e.g. offscreen);
+                # never set a non-positive size.
+                f.setPointSizeF(max(10.0, f.pointSizeF() + 0.5) if f.pointSizeF() > 0 else 10.0)
                 p.setFont(f)
                 p.drawText(QRectF(vp.rect()).adjusted(24, 24, -24, -24), Qt.AlignCenter | Qt.TextWordWrap, self.text)
                 p.end()
@@ -343,7 +271,7 @@ class PriceChart(QChartView):
     def _base_chart(self, title: str) -> QChart:
         ch = QChart()
         ch.setTheme(QChart.ChartThemeDark)
-        ch.setBackgroundBrush(QBrush(QColor("#161920")))
+        ch.setBackgroundBrush(QBrush(QColor(CARD)))
         ch.setBackgroundRoundness(8)
         ch.setTitle(title)
         ch.setTitleBrush(QBrush(QColor(GOLD)))
@@ -351,14 +279,14 @@ class PriceChart(QChartView):
         tf.setBold(True)
         ch.setTitleFont(tf)
         ch.legend().setFont(self._small_font())
-        ch.legend().setLabelColor(QColor("#c9c2b5"))
+        ch.legend().setLabelColor(QColor(TEXT))
         ch.legend().setAlignment(Qt.AlignBottom)
         ch.setMargins(QMargins(4, 4, 4, 4))
         return ch
 
     def _small_font(self) -> QFont:
         f = QFont(self.font())
-        f.setPointSizeF(max(7.5, f.pointSizeF() - 1.0))
+        f.setPointSizeF(max(9.0, f.pointSizeF() - 1.0))
         return f
 
     def show_empty(self, msg: str) -> None:
@@ -366,11 +294,20 @@ class PriceChart(QChartView):
         ch.legend().hide()
         self.setChart(ch)
 
-    def show_item(self, name: str, current_ex: float, sparkline: list[float], history: list[tuple[int, float]]) -> None:
+    def show_item(self, name: str, current_ex: float, sparkline: list[float], history: list[tuple[int, float]],
+                  days: int | None = None) -> None:
+        """Plot the 7-day poe.ninja sparkline plus the user's own snapshots.
+
+        days: limit the snapshot series to the last N days (None = all).
+        The sparkline is always the last 7 days from poe.ninja.
+        """
         ch = self._base_chart(f"{name} — price in Exalts")
         now_ms = int(time.time() * 1000)
         all_vals: list[float] = []
         all_ts: list[int] = []
+        if days is not None:
+            cutoff = int(time.time()) - days * 86400
+            history = [(ts, v) for ts, v in history if ts >= cutoff]
 
         if len(sparkline) >= 2:
             last = 1.0 + sparkline[-1] / 100.0
@@ -389,7 +326,7 @@ class PriceChart(QChartView):
         if len(history) >= 2:
             h = QLineSeries()
             h.setName(f"Your snapshots ({len(history)})")
-            h.setPen(QPen(QColor("#6fb7ff"), 1.8))
+            h.setPen(QPen(QColor(BLUE), 1.8))
             for ts, v in history:
                 h.append(ts * 1000, v)
                 all_vals.append(v)
@@ -404,7 +341,7 @@ class PriceChart(QChartView):
         ax.setFormat("dd MMM")
         ax.setLabelsColor(QColor(MUTED))
         ax.setLabelsFont(self._small_font())
-        ax.setGridLineColor(QColor("#232833"))
+        ax.setGridLineColor(QColor("#3a3222"))
         ax.setRange(QDateTime.fromMSecsSinceEpoch(min(all_ts)), QDateTime.fromMSecsSinceEpoch(max(all_ts)))
         ay = QValueAxis()
         lo, hi = min(all_vals), max(all_vals)
@@ -413,7 +350,7 @@ class PriceChart(QChartView):
         ay.setLabelFormat("%.2f")
         ay.setLabelsColor(QColor(MUTED))
         ay.setLabelsFont(self._small_font())
-        ay.setGridLineColor(QColor("#232833"))
+        ay.setGridLineColor(QColor("#3a3222"))
         ch.addAxis(ax, Qt.AlignBottom)
         ch.addAxis(ay, Qt.AlignLeft)
         for s in ch.series():

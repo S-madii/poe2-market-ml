@@ -13,10 +13,12 @@ ICON_FILE = APP_DIR / "cache" / "app_icon.png"
 
 
 def _entry(extra_args: str = "") -> str:
+    # Exec/Path are quoted: an APP_DIR containing spaces must not split the
+    # command (REVIEW M12).
     return (
         "[Desktop Entry]\nType=Application\nName=PoE 2 Market Advisor\n"
         "Comment=poe.ninja prices, sell planner and Ctrl+C price check for Path of Exile 2\n"
-        f"Exec={APP_DIR / 'run.sh'} {extra_args}\n".rstrip() + "\n"
+        f'Exec="{APP_DIR / "run.sh"}" {extra_args}\n'.rstrip() + "\n"
         f"Path={APP_DIR}\nIcon={ICON_FILE}\nTerminal=false\nCategories=Game;Utility;\n"
         "StartupWMClass=poe2-market-advisor\n"
     )
