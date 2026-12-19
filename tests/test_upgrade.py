@@ -710,6 +710,27 @@ class WindowFitTests(unittest.TestCase):
         finally:
             win.close()
 
+    def test_close_waits_for_running_ml_worker(self):
+        from unittest import mock
+        from PySide6.QtGui import QCloseEvent
+        from PySide6.QtWidgets import QApplication
+        from poe2_market_ml.main import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        with mock.patch.object(MainWindow, "load_market"):
+            win = MainWindow()
+        win._really_quit = True
+        win._ml_worker = mock.Mock()
+        win._ml_worker.isRunning.return_value = True
+
+        event = QCloseEvent()
+        win.closeEvent(event)
+
+        win._ml_worker.wait.assert_called_once_with()
+        self.assertTrue(event.isAccepted())
+        win.deleteLater()
+        app.processEvents()
+
 
 class ClosesPerformanceTests(unittest.TestCase):
     """0.3.3: get_daily_closes() took 29.9s on the user's machine (56.9s

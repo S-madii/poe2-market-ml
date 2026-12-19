@@ -1276,8 +1276,8 @@ class MainWindow(QMainWindow):
         if self.worker and self.worker.isRunning():
             self.worker.wait(3000)
         if self._ml_worker and self._ml_worker.isRunning():
-            # Training is background-only; do not hold up quitting for it.
-            self._ml_worker.wait(1000)
+            # QThread cannot be destroyed while it is still running.
+            self._ml_worker.wait()
         self.tray.hide()
         event.accept()
         QApplication.quit()
