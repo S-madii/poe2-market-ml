@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import time
 from collections import defaultdict
@@ -10,11 +11,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
+log = logging.getLogger("poe2_market_ml.storage")
+
 APP_DIR = Path(__file__).resolve().parents[3]
 DB_PATH = APP_DIR / "market_history.db"
 
 CACHE_TTL_SECONDS = 20 * 60
 SNAPSHOT_MIN_INTERVAL = 10 * 60
+# Schema version. Bump when the schema changes and add a step in _migrate().
+SCHEMA_VERSION = 2
+SNAPSHOT_RETENTION_DAYS = 90
 
 
 @dataclass
@@ -48,6 +54,8 @@ class MarketDatabase:
         self.db_path = db_path
         self.cache_ttl = cache_ttl
         self._init_db()
+        if not self.integrity_check():
+            log.error("database failed integrity check: %s", db_path)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -63,6 +71,85 @@ class MarketDatabase:
                 yield conn
         finally:
             conn.close()
+
+    def integrity_check(self) -> bool:
+        """True when the DB passes SQLite's integrity check."""
+        try:
+            with self._connect() as conn:
+                row = conn.execute("PRAGMA integrity_check").fetchone()
+            ok = bool(row and row[0] == "ok")
+            if not ok:
+                log.error("SQLite integrity check failed: %s", row)
+            return ok
+        except sqlite3.Error as exc:
+            log.error("SQLite integrity check error: %s", exc)
+            return False
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        """Tiny migration runner. v1 -> v2 adds alerts + net-worth history."""
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version < 2:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    triggered_at INTEGER NOT NULL,
+                    league TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    threshold_ex REAL NOT NULL,
+                    price_ex REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_alerts_league_time
+                    ON alerts (league, triggered_at);
+                CREATE TABLE IF NOT EXISTS net_worth_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    recorded_at INTEGER NOT NULL,
+                    league TEXT NOT NULL,
+                    holdings_ex REAL NOT NULL,
+                    sellable_ex REAL NOT NULL,
+                    protected_ex REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_networth_league_time
+                    ON net_worth_history (league, recorded_at);
+                """
+            )
+            # Drop duplicate watches (keep the oldest) before the unique index.
+            conn.execute(
+                """
+                DELETE FROM watchlist WHERE id NOT IN (
+                    SELECT MIN(id) FROM watchlist
+                    GROUP BY league, item_id, direction
+                )
+                """
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_watchlist_unique"
+                " ON watchlist (league, item_id, direction)"
+            )
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            log.info("migrated database schema v%s -> v%s", version, SCHEMA_VERSION)
+
+    def prune_snapshots(self, retention_days: int = SNAPSHOT_RETENTION_DAYS) -> int:
+        """Delete snapshots older than retention_days; returns rows removed."""
+        cutoff = int(time.time()) - retention_days * 86400
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM snapshots WHERE fetched_at < ?", (cutoff,))
+            removed = cur.rowcount
+        if removed:
+            # VACUUM cannot run inside a transaction, so use a separate
+            # autocommit connection.
+            try:
+                conn = sqlite3.connect(self.db_path, timeout=15, isolation_level=None)
+                try:
+                    conn.execute("VACUUM")
+                finally:
+                    conn.close()
+            except sqlite3.Error as exc:
+                log.warning("VACUUM after pruning failed (data was still pruned): %s", exc)
+            log.info("pruned %d snapshots older than %d days", removed, retention_days)
+        return removed
 
     def _init_db(self) -> None:
         with self._connect() as conn:
@@ -121,6 +208,9 @@ class MarketDatabase:
                 );
                 """
             )
+            # Migrations run after the v1 tables exist (the v2 unique index
+            # on watchlist needs that table to be there first).
+            self._migrate(conn)
 
     # cache
     def get_cached(self, league: str, category: str, max_age_seconds: int | None = None) -> dict[str, Any] | None:
@@ -135,7 +225,11 @@ class MarketDatabase:
         fetched_at, payload_json = row
         if time.time() - fetched_at > max_age_seconds:
             return None
-        return json.loads(payload_json)
+        try:
+            return json.loads(payload_json)
+        except json.JSONDecodeError:
+            log.warning("corrupt cache row for %s/%s — treating as not cached", league, category)
+            return None
 
     def save_cache(self, league: str, category: str, payload: dict[str, Any]) -> None:
         with self._connect() as conn:
@@ -250,11 +344,11 @@ class MarketDatabase:
                 SELECT s.item_id, date(s.fetched_at, 'unixepoch') AS d, s.primary_value
                 FROM snapshots AS s
                 JOIN (
-                    SELECT item_id, MAX(fetched_at) AS last_at
+                    SELECT item_id, MAX(id) AS last_id
                     FROM snapshots
                     WHERE league = ?
                     GROUP BY item_id, date(fetched_at, 'unixepoch')
-                ) AS last ON s.item_id = last.item_id AND s.fetched_at = last.last_at
+                ) AS last ON s.id = last.last_id
                 WHERE s.league = ?
                 ORDER BY s.item_id, s.fetched_at, s.id
                 """,
@@ -330,12 +424,76 @@ class MarketDatabase:
             ).fetchall()
         return [WatchEntry(int(r[0]), r[1], r[2], r[3], float(r[4]), bool(r[5]), r[6]) for r in rows]
 
-    def add_watch(self, league: str, item_id: str, name: str, direction: str, threshold_ex: float) -> None:
+    def add_watch(self, league: str, item_id: str, name: str, direction: str, threshold_ex: float) -> bool:
+        """Insert a watch; returns False when an identical watch already exists."""
         with self._connect() as conn:
-            conn.execute(
-                "INSERT INTO watchlist (league, item_id, name, direction, threshold_ex) VALUES (?, ?, ?, ?, ?)",
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO watchlist (league, item_id, name, direction, threshold_ex) VALUES (?, ?, ?, ?, ?)",
                 (league, item_id, name, direction, threshold_ex),
             )
+            if cur.rowcount == 0:
+                # Same item+direction exists — update its threshold instead of duplicating.
+                conn.execute(
+                    "UPDATE watchlist SET threshold_ex = ?, name = ? WHERE league = ? AND item_id = ? AND direction = ?",
+                    (threshold_ex, name, league, item_id, direction),
+                )
+                return False
+            return True
+
+    # alert history (new in 0.3.0 — alerts used to be notified once and lost)
+    @dataclass
+    class AlertRecord:
+        triggered_at: int
+        item_id: str
+        name: str
+        direction: str
+        threshold_ex: float
+        price_ex: float
+
+    def record_alert(self, league: str, item_id: str, name: str, direction: str, threshold_ex: float, price_ex: float) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO alerts (triggered_at, league, item_id, name, direction, threshold_ex, price_ex)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (int(time.time()), league, item_id, name, direction, threshold_ex, price_ex),
+            )
+
+    def get_alert_history(self, league: str, limit: int = 100) -> list["MarketDatabase.AlertRecord"]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT triggered_at, item_id, name, direction, threshold_ex, price_ex FROM alerts"
+                " WHERE league = ? ORDER BY triggered_at DESC LIMIT ?",
+                (league, limit),
+            ).fetchall()
+        return [self.AlertRecord(int(r[0]), r[1], r[2], r[3], float(r[4]), float(r[5])) for r in rows]
+
+    def clear_alert_history(self, league: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM alerts WHERE league = ?", (league,))
+
+    # net-worth history (new in 0.3.0)
+    def record_net_worth(self, league: str, holdings_ex: float, sellable_ex: float, protected_ex: float) -> None:
+        """Record one net-worth point, at most once an hour."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(recorded_at) FROM net_worth_history WHERE league = ?", (league,)
+            ).fetchone()
+            if row and row[0] and int(time.time()) - int(row[0]) < 3600:
+                return
+            conn.execute(
+                "INSERT INTO net_worth_history (recorded_at, league, holdings_ex, sellable_ex, protected_ex)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (int(time.time()), league, holdings_ex, sellable_ex, protected_ex),
+            )
+
+    def get_net_worth_history(self, league: str, limit: int = 90) -> list[tuple[int, float, float, float]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT recorded_at, holdings_ex, sellable_ex, protected_ex FROM net_worth_history"
+                " WHERE league = ? ORDER BY recorded_at DESC LIMIT ?",
+                (league, limit),
+            ).fetchall()
+        return [(int(r[0]), float(r[1]), float(r[2]), float(r[3])) for r in rows]
 
     def delete_watch(self, watch_id: int) -> None:
         with self._connect() as conn:

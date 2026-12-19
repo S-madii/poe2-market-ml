@@ -17,7 +17,37 @@ from pathlib import Path
 from poe2_market_ml.data.fetcher import MarketItem
 
 _RULES_PATH = Path(__file__).with_name("drop_rules.json")
-_RULES = json.loads(_RULES_PATH.read_text(encoding="utf-8"))
+
+
+def validate_drop_rules(rules: dict) -> None:
+    """Validate the hand-tuned drop rules; raise ValueError with a clear reason.
+
+    These rules are estimates, not datamined data — but a corrupt or
+    half-edited file must fail with a readable message, not crash the app
+    at import time with a bare KeyError/JSON error.
+    """
+    if not isinstance(rules, dict):
+        raise ValueError("drop_rules.json: top level must be an object")
+    for key in ("acts", "stage_value_cap", "campaign_currency", "endgame_essences"):
+        if key not in rules:
+            raise ValueError(f"drop_rules.json: missing required section {key!r}")
+    for act, span in rules["acts"].items():
+        if not (isinstance(span, list) and len(span) == 2 and all(isinstance(x, int) for x in span)):
+            raise ValueError(f"drop_rules.json: act {act!r} must be [min_level, max_level]")
+        if not (1 <= span[0] <= span[1] <= 100):
+            raise ValueError(f"drop_rules.json: act {act!r} has an impossible level range {span}")
+    for act, cap in rules["stage_value_cap"].items():
+        if not isinstance(cap, (int, float)) or cap <= 0:
+            raise ValueError(f"drop_rules.json: stage_value_cap for {act!r} must be a positive number")
+    if not isinstance(rules["endgame_essences"], list):
+        raise ValueError("drop_rules.json: endgame_essences must be a list")
+
+
+try:
+    _RULES = json.loads(_RULES_PATH.read_text(encoding="utf-8"))
+    validate_drop_rules(_RULES)
+except (json.JSONDecodeError, ValueError, OSError) as exc:
+    raise RuntimeError(f"Cannot load drop rules from {_RULES_PATH}: {exc}") from exc
 
 ACTS: dict[str, tuple[int, int]] = {k: (int(v[0]), int(v[1])) for k, v in _RULES["acts"].items()}
 STAGE_VALUE_CAP: dict[str, float] = {k: float(v) for k, v in _RULES["stage_value_cap"].items()}

@@ -24,11 +24,14 @@ UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
 
 
 def collect(league: str) -> int:
+    from poe2_market_ml.config import setup_logging
     from poe2_market_ml.data.fetcher import PoeNinjaFetcher
     from poe2_market_ml.domain.planner import check_watchlist
     from poe2_market_ml.data.storage import MarketDatabase
 
+    setup_logging()
     db = MarketDatabase()
+    db.prune_snapshots()
     data = PoeNinjaFetcher(db).fetch_all(league, force_refresh=True)
     print(f"Fetched {len(data.items)} items (network={data.from_network}) errors={data.errors}")
     for alert in check_watchlist(db, league, data.by_id):
@@ -43,7 +46,14 @@ def _systemctl(*args: str) -> subprocess.CompletedProcess:
 
 
 def install(league: str) -> str:
-    safe_league = "".join(ch for ch in league if ch not in '"\\\n\r')
+    # Allowlist-validate the league name: it ends up in a systemd ExecStart
+    # line, so only plain league-name characters are allowed (REVIEW M12).
+    from poe2_market_ml.config import validate_league
+
+    try:
+        safe_league = validate_league(league)
+    except ValueError as exc:
+        return f"Install failed: {exc}"
     UNIT_DIR.mkdir(parents=True, exist_ok=True)
     py = Path(sys.executable)
     (UNIT_DIR / f"{UNIT}.service").write_text(

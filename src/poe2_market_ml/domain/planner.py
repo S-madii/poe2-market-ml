@@ -121,10 +121,49 @@ class Flip:
         return (self.est_gold_fee / self.profit_ex) if self.profit_ex > 0 else float("inf")
 
 
+GOLD_FEE_NOTE = (
+    "~Gold is a rough estimate only — poe.ninja does not expose GGG's exact "
+    "Gold fee formula. It is NOT deducted from the profit shown; verify the "
+    "real fee in-game before trading."
+)
+
+
 def _estimate_gold_fee(input_qty: int, cost_ex: float, kind: str) -> int:
     """Rough Currency Exchange Gold fee estimate (poe.ninja does not expose exact GGG fees)."""
     base_per_unit = 150 if "Shard" in kind else 400
     return int(round(input_qty * base_per_unit + cost_ex * 120))
+
+
+@dataclass
+class NetWorth:
+    holdings_ex: float
+    sellable_ex: float
+    protected_ex: float
+    unpriced: list[str]
+    by_category: dict[str, float]  # category -> holdings value in Ex
+
+
+def compute_net_worth(
+    stash: list[StashEntry],
+    by_id: dict[str, MarketItem],
+) -> NetWorth:
+    """Total stash value, split into sellable / kept, with a per-category breakdown."""
+    holdings = sellable = protected = 0.0
+    by_category: dict[str, float] = {}
+    unpriced: list[str] = []
+    for e in stash:
+        it = by_id.get(e.item_id)
+        if not it:
+            unpriced.append(e.name)
+            continue
+        value = e.qty * it.exalt_value
+        holdings += value
+        keep = min(e.keep_qty, e.qty)
+        protected += keep * it.exalt_value
+        sellable += (e.qty - keep) * it.exalt_value
+        by_category[it.category] = by_category.get(it.category, 0.0) + value
+    by_category = dict(sorted(by_category.items(), key=lambda kv: kv[1], reverse=True))
+    return NetWorth(holdings, sellable, protected, unpriced, by_category)
 
 
 SHARD_RECIPES = {
@@ -181,7 +220,7 @@ def find_flips(items: list[MarketItem], min_profit_ex: float = 0.5, min_roi: flo
         for e in pool:
             flips.append(Flip("Essence reroll (gamble)", "Reforging Bench 3 → 1 random",
                               f"3× {e.name}", f"Random {tier.strip() or 'normal'} essence (median {ev:.1f} Ex)",
-                              3 * e.exalt_value, ev, liq(e), "Low - EV estimate"))
+                              3 * e.exalt_value, ev, liq(e), "Low - median gamble, not expected value"))
 
     # 4) Soul Core reroll: 3 same -> 1 random different basic Soul Core (EV)
     cores = [it for it in items if it.category == "SoulCores" and it.name.startswith("Soul Core of")]
@@ -191,7 +230,7 @@ def find_flips(items: list[MarketItem], min_profit_ex: float = 0.5, min_roi: flo
             ev = statistics.median(others)
             flips.append(Flip("Soul Core reroll (gamble)", "Reforging Bench 3 → 1 random",
                               f"3× {c.name}", f"Random Soul Core (median {ev:.1f} Ex)",
-                              3 * c.exalt_value, ev, liq(c), "Low - EV estimate"))
+                              3 * c.exalt_value, ev, liq(c), "Low - median gamble, not expected value"))
 
     for f in flips:
         if f.est_gold_fee == 0:
@@ -228,6 +267,7 @@ def check_watchlist(db: MarketDatabase, league: str, by_id: dict[str, MarketItem
         if not hit or (w.last_triggered_at and now - w.last_triggered_at < ALERT_COOLDOWN):
             continue
         db.mark_watch_triggered(w.watch_id)
+        db.record_alert(league, w.item_id, it.name, w.direction, w.threshold_ex, it.exalt_value)
         verb = "rose above" if w.direction == "above" else "dropped below"
         alerts.append(Alert(w.watch_id, f"PoE 2 price alert: {it.name}",
                             f"{it.name} {verb} {w.threshold_ex:g} Ex - now {it.exalt_value:.2f} Ex"))
