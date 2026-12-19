@@ -395,7 +395,17 @@ class MainWindow(QMainWindow):
         lay.setSpacing(10)
 
         left, l = card()
-        l.addWidget(section("What you own"))
+        lh = QHBoxLayout()
+        lh.addWidget(section("What you own"))
+        lh.addStretch()
+        b_suggest = ghost("Suggest Keep")
+        b_suggest.setToolTip("Set sensible crafting reserves (Whetstones, Scraps, Artificer's, etc.)")
+        b_suggest.clicked.connect(self._suggest_keep)
+        b_reset_k = ghost("Reset Keep")
+        b_reset_k.clicked.connect(self._reset_keep)
+        lh.addWidget(b_suggest)
+        lh.addWidget(b_reset_k)
+        l.addLayout(lh)
         l.addWidget(subtle("Add what's in your stash. “Keep” protects items you need for your build. "
                            "Tip: Ctrl+C an item in-game and add it from the Price Check tab."))
         add = QHBoxLayout()
@@ -1224,6 +1234,37 @@ class MainWindow(QMainWindow):
             if self.stash_table.cellWidget(r, 1) is qty_w and it:
                 self.stash_table.item(r, 4).setText(fmt_ex(it.exalt_value * qty_w.value()))
         self.refresh_plan()
+
+    def _suggest_keep(self) -> None:
+        reserves = {
+            "Blacksmith's Whetstone": 10,
+            "Armourer's Scrap": 10,
+            "Artificer's Orb": 4,
+            "Gemcutter's Prism": 4,
+            "Glassblower's Bauble": 4,
+            "Orb of Transmutation": 5,
+            "Orb of Augmentation": 5,
+            "Regal Orb": 3,
+            "Orb of Alchemy": 3,
+            "Vaal Orb": 2,
+            "Greater Jeweller's Orb": 1,
+        }
+        updated = 0
+        for e in self.db.get_stash(self.league):
+            target = reserves.get(e.name)
+            if target:
+                keep = min(e.qty, target)
+                self.db.upsert_stash(self.league, e.item_id, e.name, e.qty, keep)
+                updated += 1
+        self.refresh_stash()
+        self.statusBar().showMessage(f"Applied suggested Keep reserves to {updated} crafting items")
+
+    def _reset_keep(self) -> None:
+        for e in self.db.get_stash(self.league):
+            if e.keep_qty != 0:
+                self.db.upsert_stash(self.league, e.item_id, e.name, e.qty, 0)
+        self.refresh_stash()
+        self.statusBar().showMessage("Reset all Keep amounts to 0")
 
     def refresh_plan(self) -> None:
         if not self.market:
