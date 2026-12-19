@@ -13,7 +13,7 @@ import os
 import re
 from pathlib import Path
 
-APP_VERSION = "0.3.3"
+APP_VERSION = "0.4.0"
 
 KNOWN_LEAGUES = [
     "Conquerors of Wraeclast",
@@ -63,6 +63,31 @@ ML_MAX_LOCAL_DAYS = 60
 # many days of history (see ml_engine._series); with fewer days the
 # closes query buys nothing, so MLWorker skips it entirely.
 MIN_LOCAL_HISTORY_DAYS = 8
+
+# Flip Finder thresholds (0.4.0, configurable in Settings; these are the
+# defaults). A flip must clear all of them to be shown: enough profit in
+# Exalts, enough spread, enough liquidity, and enough daily volume that
+# the prices are real and repeatable — not one thin listing.
+# Flip Finder thresholds (0.4.0, configurable in Settings; these are the
+# defaults). A flip must clear all of them to be shown: enough profit in
+# Exalts, enough spread, enough liquidity, and enough daily volume that
+# the prices are real and repeatable — not one thin listing.
+#
+# Defaults are deliberately modest: on live poe.ninja data most recipe
+# flips (runes, essences) trade only ~0.01–0.5 Divine/day with liquidity
+# scores of 0–5, while the big liquid items score 45–100. A default of
+# liquidity 12 / volume 0.5 Divine would hide nearly every flip on a
+# normal day and leave the tab permanently empty; 1 / 0.01 keeps the
+# genuinely repeatable ones visible, ranks thin ones last, and lets the
+# user raise the bar in Settings. (Verified against live data 2026-12-20:
+# 11 unfiltered flips, most with liquidity 0–3.)
+FLIP_MIN_PROFIT_EX = 0.5
+FLIP_MIN_ROI_PCT = 5.0
+FLIP_MIN_LIQUIDITY = 1.0
+FLIP_MIN_VOLUME_DIVINE = 0.01
+# Prices older than this are labelled stale in the Flip Finder and demoted
+# in ranking (the app's cache TTL is 20 min; 1h is comfortably stale).
+FLIP_STALE_AFTER_SECONDS = 3600
 
 
 def ml_enabled() -> bool:

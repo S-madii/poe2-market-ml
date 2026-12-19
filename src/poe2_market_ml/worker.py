@@ -129,7 +129,17 @@ class DataWorker(QThread):
             # untrained forecaster; MLWorker trains afterwards (see below).
             fc = PriceForecaster()
             fc.report.note = "Training model in background…"
-            result = LoadResult(market, fc, find_flips(market.items), db.snapshot_stats(self.league),
+            # 0.4.0: flips get the price ages (so stale prices are demoted)
+            # and the configured thresholds — the worker reads QSettings
+            # defaults here; the UI re-runs find_flips with the live
+            # Settings values on refresh (see MainWindow.refresh_flips).
+            from poe2_market_ml.config import (
+                FLIP_MIN_LIQUIDITY, FLIP_MIN_PROFIT_EX, FLIP_MIN_ROI_PCT, FLIP_MIN_VOLUME_DIVINE,
+            )
+            flips = find_flips(market.items, min_profit_ex=FLIP_MIN_PROFIT_EX, min_roi=FLIP_MIN_ROI_PCT,
+                               min_liquidity=FLIP_MIN_LIQUIDITY, min_volume_divine=FLIP_MIN_VOLUME_DIVINE,
+                               category_ages=market.category_ages)
+            result = LoadResult(market, fc, flips, db.snapshot_stats(self.league),
                                 db.get_last_fetch_time(self.league), self.cache_only, seq=self.seq)
             log.info("worker #%d emitting done after %.1fs: %d items (forecaster untrained — ML trains next)",
                      self.seq, time.monotonic() - started, len(market.items))

@@ -109,7 +109,7 @@ class StorageUpgradeTests(unittest.TestCase):
         db = _db()
         with db._connect() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-        self.assertEqual(version, 2)
+        self.assertEqual(version, 3)  # 0.4.0: v3 adds the sales ledger
         self.assertTrue(db.integrity_check())
 
     def test_prune_snapshots_removes_old_rows(self):
@@ -678,6 +678,18 @@ class WindowFitTests(unittest.TestCase):
         app, win = self._window()
         try:
             win.resize(1366, 768)
+            # Wait for the (async, cached) market load and the debounced
+            # context refresh: both rebuild the detail panel, so checking
+            # scroll reachability before they land races the layout.
+            import time as _time
+            _deadline = _time.monotonic() + 10.0
+            while win.market is None and _time.monotonic() < _deadline:
+                QApplication.processEvents()
+                _time.sleep(0.05)
+            QApplication.processEvents()
+            _time.sleep(0.3)
+            QApplication.processEvents()
+            win.adv_view.selectRow(0)
             QApplication.processEvents()
             self.assertIsInstance(win.det_scroll, QScrollArea)
             bar = win.det_scroll.verticalScrollBar()
@@ -701,9 +713,9 @@ class WindowFitTests(unittest.TestCase):
         app, win = self._window()
         try:
             win.resize(1366, 768)
-            win.tabs.setCurrentIndex(6)
+            win.tabs.setCurrentIndex(7)  # 0.4.0: Profit tab is 6, Settings is 7
             QApplication.processEvents()
-            tab = win.tabs.widget(6)
+            tab = win.tabs.widget(7)
             self.assertIsInstance(tab, QScrollArea)
             self.assertGreater(tab.verticalScrollBar().maximum(), 0,
                                "settings content (~780px) must scroll at 768px height")
@@ -838,6 +850,185 @@ class FmtPctTests(unittest.TestCase):
         self.assertEqual(fmt_pct(-25.4), "-25.4%")
         self.assertEqual(fmt_pct(0.0), "+0.0%")
         self.assertEqual(fmt_pct(None), "")
+
+
+
+class LedgerTests(unittest.TestCase):
+    """0.4.0: realised-profit ledger — profit only where cost is known."""
+
+    def test_add_sale_and_totals(self):
+        from poe2_market_ml.domain.ledger import summarize_sales
+        db = _db()
+        db.add_sale("L", "chaos", "Chaos Orb", "Currency", 10, 14.0, 12.0, sold_at=1700000000)
+        db.add_sale("L", "chaos", "Chaos Orb", "Currency", 5, 14.0, None, sold_at=1700003600)  # unknown cost
+        db.add_sale("L", "divine", "Divine Orb", "Currency", 1, 300.0, 0.0, sold_at=1700007200)  # farmed free
+        sales = db.get_sales("L")
+        self.assertEqual(len(sales), 3)
+        summary = summarize_sales(sales)
+        self.assertAlmostEqual(summary.revenue_ex, 10*14 + 5*14 + 300)
+        # Profit: (14-12)*10 + (300-0)*1 = 320; unknown-cost sale contributes revenue only.
+        self.assertAlmostEqual(summary.profit_ex, 320.0)
+        self.assertEqual(summary.profit_known_sales, 2)
+        self.assertEqual(summary.unknown_cost_sales, 1)
+        self.assertEqual(summary.by_category["Currency"]["sales"], 3)
+
+    def test_unknown_cost_is_not_zero_profit(self):
+        from poe2_market_ml.domain.ledger import summarize_sales
+        db = _db()
+        db.add_sale("L", "chaos", "Chaos Orb", "Currency", 2, 14.0, None)
+        self.assertIsNone(db.get_sales("L")[0].profit_ex)
+        self.assertAlmostEqual(summarize_sales(db.get_sales("L")).profit_ex, 0.0)
+        self.assertEqual(summarize_sales(db.get_sales("L")).unknown_cost_sales, 1)
+
+    def test_sale_validation_and_delete(self):
+        db = _db()
+        with self.assertRaises(ValueError):
+            db.add_sale("L", "chaos", "Chaos Orb", "Currency", 0, 14.0, 12.0)
+        with self.assertRaises(ValueError):
+            db.add_sale("L", "chaos", "Chaos Orb", "Currency", 1, -1.0, 12.0)
+        sid = db.add_sale("L", "chaos", "Chaos Orb", "Currency", 1, 14.0, 12.0)
+        db.delete_sale(sid)
+        self.assertEqual(db.get_sales("L"), [])
+
+    def test_migration_v2_to_v3_keeps_existing_data(self):
+        # A v2 DB (no sales_ledger table) must migrate in place, keeping stash.
+        db = _db()
+        db.upsert_stash("L", "chaos", "Chaos Orb", 3)
+        with db._connect() as conn:
+            conn.execute("DROP TABLE sales_ledger")
+            conn.execute("PRAGMA user_version = 2")
+        db2 = MarketDatabase(db.db_path)
+        self.assertEqual(len(db2.get_stash("L")), 1)
+        sid = db2.add_sale("L", "chaos", "Chaos Orb", "Currency", 1, 14.0, 12.0)
+        self.assertGreater(sid, 0)
+
+    def test_ledger_export_roundtrip(self):
+        from poe2_market_ml.domain.exporter import export_rows, ledger_rows
+        db = _db()
+        db.add_sale("L", "chaos", "Chaos Orb", "Currency", 2, 14.0, None, sold_at=1700000000)
+        rows, fields = ledger_rows(db.get_sales("L"))
+        self.assertEqual(rows[0]["profit_ex"], "")  # unknown cost -> blank, not 0
+        self.assertEqual(rows[0]["revenue_ex"], 28.0)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "ledger.csv"
+            export_rows(path, rows, fields)
+            self.assertIn("Chaos Orb", path.read_text())
+
+
+class FlipRankingTests(unittest.TestCase):
+    """0.4.0: flips ranked by profit after costs, with thresholds and stale demotion."""
+
+    def _flips(self, **kw):
+        items = [
+            _item("chance-shard", "Chance Shard", "Currency", 1.0, vol=100.0),
+            _item("chance", "Orb of Chance", "Currency", 12.0, vol=100.0),
+            _item("trans-shard", "Transmutation Shard", "Currency", 0.1, vol=100.0),
+            _item("trans", "Orb of Transmutation", "Currency", 0.5, vol=100.0),
+        ]
+        return find_flips(items, **kw)
+
+    def test_profit_spread_and_per_hour_fields(self):
+        flips = self._flips()
+        shard = next(f for f in flips if f.output == "1× Orb of Chance")
+        self.assertAlmostEqual(shard.profit_ex, 2.0)
+        self.assertAlmostEqual(shard.spread_pct, 20.0)
+        self.assertAlmostEqual(shard.buy_ex, 10.0)
+        self.assertAlmostEqual(shard.sell_ex, 12.0)
+        self.assertIsNotNone(shard.per_hour_ex)  # volume supports an estimate
+        self.assertGreater(shard.per_hour_ex, 0)
+
+    def test_thin_volume_flip_is_hidden(self):
+        items = [_item("chance-shard", "Chance Shard", "Currency", 1.0, vol=0.01),
+                 _item("chance", "Orb of Chance", "Currency", 12.0, vol=0.01)]
+        self.assertEqual(find_flips(items, min_volume_divine=0.5), [])
+        # Same flip shows when the volume threshold is lowered (liquidity
+        # threshold lowered too — with vol 0.01 the liquidity score is ~3).
+        self.assertEqual(len(find_flips(items, min_volume_divine=0.0, min_liquidity=0.0)), 1)
+
+    def test_low_liquidity_flip_is_hidden(self):
+        items = [_item("chance-shard", "Chance Shard", "Currency", 1.0, vol=0.01),
+                 _item("chance", "Orb of Chance", "Currency", 12.0, vol=0.01)]
+        self.assertEqual(find_flips(items, min_liquidity=90.0), [])
+
+    def test_stale_price_is_demoted_not_hidden(self):
+        import time as _t
+        now = _t.time()
+        ages = {"Currency": int(now - 7200)}  # 2h old
+        flips = self._flips(category_ages=ages, now=now)
+        shard = next(f for f in flips if f.output == "1× Orb of Chance")
+        self.assertTrue(shard.stale)
+        self.assertIn("Stale", shard.confidence)
+        # A fresh-price flip outranks the identical stale one.
+        fresh = self._flips(category_ages={"Currency": int(now)}, now=now)
+        self.assertGreater(fresh[0].rank_score, flips[0].rank_score)
+
+    def test_gamble_is_demoted_vs_sure_flip(self):
+        # Same profit, same liquidity: a sure shard flip must outrank a gamble.
+        from poe2_market_ml.domain.planner import Flip
+        sure = Flip("Shards", "r", "10× X", "1× Y", 10.0, 12.0, 50.0, "High")
+        gamble = Flip("Essence reroll (gamble)", "r", "3× X", "1× Y", 10.0, 12.0, 50.0, "Low",
+                      is_gamble=True)
+        self.assertGreater(sure.rank_score, gamble.rank_score)
+
+
+class FarmAdviceTests(unittest.TestCase):
+    """0.4.0: per-act farm advice — where it drops, and why it ranks there."""
+
+    def test_where_to_get_names_the_act(self):
+        from poe2_market_ml.domain.act_mapper import where_to_get
+        it = _item("chaos", "Chaos Orb", "Currency", 14.0)
+        where = where_to_get(it, "Act 2 (Lv 17–32)", 20)
+        self.assertIn("Act 2 (Lv 17–32)", where)
+        self.assertIn("Drop (Act 2+)", where)
+
+    def test_unknown_drop_source_stays_unknown(self):
+        from poe2_market_ml.domain.act_mapper import where_to_get
+        it = _item("x", "Weird Fragment", "Fragments", 5.0)
+        self.assertIn("Unknown", where_to_get(it, "Act 4 (Lv 46–54)", 53))
+
+    def test_ranking_explains_itself_and_ignores_forecast_when_not_useful(self):
+        from poe2_market_ml.domain.ml_engine import PriceForecaster, rank_for_stage
+        fc = PriceForecaster()  # untrained, useful=False
+        items = [_item("chaos", "Chaos Orb", "Currency", 14.0, vol=500.0),
+                 _item("divine", "Divine Orb", "Currency", 300.0, vol=50.0)]
+        recs = rank_for_stage(items, fc, "Act 2 (Lv 17–32)", 20, "Exalted Orb", 50.0,
+                              {"exalts_per_chaos": 12.0})
+        self.assertTrue(recs)
+        for r in recs:
+            self.assertIn("Ex ·", r.farm_line)
+            self.assertIn("liquidity", r.farm_line)
+            self.assertIn("drop realism", r.farm_line)
+            self.assertTrue(r.where)
+        # Ranking with a (useless) forecast present must equal ranking
+        # with forecast_pct forced to 0 — i.e. it does not depend on it.
+        self.assertEqual([r.item.item_id for r in recs],
+                         [r.item.item_id for r in rank_for_stage(items, PriceForecaster(),
+                                                                  "Act 2 (Lv 17–32)", 20, "Exalted Orb", 50.0,
+                                                                  {"exalts_per_chaos": 12.0})])
+
+    def test_perfect_jeweller_drop_rule_exists(self):
+        from poe2_market_ml.domain.act_mapper import evaluate_for_stage
+        it = _item("perfect-jeweller", "Perfect Jeweller's Orb", "Currency", 100.0)
+        prof = evaluate_for_stage(it, "Endgame Maps (Lv 75+)", 80)
+        self.assertGreater(prof.farm_weight, 0.0)
+
+
+class InPlaceUpdateTests(unittest.TestCase):
+    """0.4.0: RowModel.update_rows — in-place when the set is unchanged."""
+
+    def test_update_in_place_when_same_items_same_order(self):
+        from poe2_market_ml.ui.widgets import Col, RowModel
+        m = RowModel([Col("name", "Item", "name"), Col("ex", "Ex", "num")])
+        m.set_rows([{"name": "A", "ex": 1.0}, {"name": "B", "ex": 2.0}])
+        self.assertTrue(m.update_rows([{"name": "A", "ex": 1.5}, {"name": "B", "ex": 2.5}]))
+        self.assertEqual(m.rows[0]["ex"], 1.5)
+
+    def test_falls_back_when_items_change(self):
+        from poe2_market_ml.ui.widgets import Col, RowModel
+        m = RowModel([Col("name", "Item", "name"), Col("ex", "Ex", "num")])
+        m.set_rows([{"name": "A", "ex": 1.0}])
+        self.assertFalse(m.update_rows([{"name": "A", "ex": 1.0}, {"name": "C", "ex": 3.0}]))
+        self.assertFalse(m.update_rows([{"name": "B", "ex": 1.0}]))
 
 
 if __name__ == "__main__":

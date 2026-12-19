@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QCompleter,
+    QDateTimeEdit,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -44,6 +45,10 @@ from PySide6.QtWidgets import (
 
 from poe2_market_ml.config import (
     DEFAULT_LEAGUE,
+    FLIP_MIN_LIQUIDITY,
+    FLIP_MIN_PROFIT_EX,
+    FLIP_MIN_ROI_PCT,
+    FLIP_MIN_VOLUME_DIVINE,
     KNOWN_LEAGUES,
     MIN_FORCED_REFRESH_INTERVAL_SECONDS,
     ML_TRAIN_TIMEOUT_SECONDS,
@@ -55,12 +60,13 @@ from poe2_market_ml.config import (
 )
 from poe2_market_ml.domain.act_mapper import ACTS
 from poe2_market_ml.domain.buy_advisor import BuyOpportunity, find_buy_opportunities, summarize_shopping_list
-from poe2_market_ml.domain.exporter import export_rows, flip_rows, sell_plan_rows, stash_rows
+from poe2_market_ml.domain.exporter import export_rows, flip_rows, ledger_rows, sell_plan_rows, stash_rows
+from poe2_market_ml.domain.ledger import SaleRecord, profit_per_item, summarize_sales
 from poe2_market_ml.platform.clipboard_watch import ClipboardWatcher, ParsedItem, match_market_item
 from poe2_market_ml.data.fetcher import EXCHANGE_CATEGORIES, MarketData, MarketItem
 from poe2_market_ml.data.icons import IconCache
 from poe2_market_ml.domain.ml_engine import PriceForecaster, Recommendation, goal_in_exalts, liquidity_score, rank_for_stage
-from poe2_market_ml.domain.planner import GOLD_FEE_NOTE, Flip, check_watchlist, compute_net_worth, plan_sales
+from poe2_market_ml.domain.planner import GOLD_FEE_NOTE, Flip, check_watchlist, compute_net_worth, find_flips, plan_sales
 from poe2_market_ml.data.storage import APP_DIR, CACHE_TTL_SECONDS, MarketDatabase
 from poe2_market_ml.platform import desktop_integration
 from poe2_market_ml.ui.tabs import card, ghost, make_view, notify_send, section, set_empty_hint, subtle
@@ -212,7 +218,7 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
         QShortcut(QKeySequence("Ctrl+Q"), self, activated=self._quit)
         QShortcut(QKeySequence("Ctrl+E"), self, activated=self._export_stash)
-        for i in range(7):
+        for i in range(8):
             QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self,
                       activated=(lambda n=i: lambda: self.tabs.setCurrentIndex(n))())
         self.load_market(force=False, cache_only=True)  # show cached prices instantly, then refresh
@@ -255,7 +261,9 @@ class MainWindow(QMainWindow):
         t = QLabel("PoE 2 Market & Farm Advisor")
         t.setObjectName("Title")
         titles.addWidget(t)
-        self.subtitle = subtle("poe.ninja live exchange · ML price forecasts", wrap=False)
+        # 0.4.0: ML is secondary — the subtitle no longer sells forecasts
+        # as a headline feature. They are info only until proven useful.
+        self.subtitle = subtle("poe.ninja live exchange · forecasts are info only, never a prediction", wrap=False)
         titles.addWidget(self.subtitle)
         h.addLayout(titles)
         h.addStretch()
@@ -321,11 +329,15 @@ class MainWindow(QMainWindow):
             self._build_watch_tab,
             self._build_buy_tab,
             self._build_pricecheck_tab,
+            self._build_profit_tab,
             self._build_settings_tab,
         ]
+        # 0.4.0: Profit (realised-profit ledger) sits before Settings.
+        # Tab indices: 0 Advisor, 1 Stash, 2 Flips, 3 Watchlist, 4 Buy,
+        # 5 Price Check, 6 Profit, 7 Settings.
         for i, label in enumerate(["Advisor", "My Stash && Sell Plan", "Flip Finder",
-                                   "Watchlist", "Buy && Plan", "Price Check", "Settings"]):
-            if i in (0, 5, 6):
+                                   "Watchlist", "Buy && Plan", "Price Check", "Profit", "Settings"]):
+            if i in (0, 5, 7):
                 self.tabs.addTab(self._tab_builders[i](), label)
                 self._built_tabs.add(i)
             else:
@@ -356,7 +368,7 @@ class MainWindow(QMainWindow):
         self._update_completers()
         if self.market:
             for refresh in (self.refresh_stash, self.refresh_flips, self.refresh_buy,
-                            self.refresh_shopping, self.refresh_watchlist):
+                            self.refresh_shopping, self.refresh_watchlist, self.refresh_ledger):
                 try:
                     refresh()
                 except AttributeError:
@@ -628,8 +640,14 @@ class MainWindow(QMainWindow):
         b_exp_stash.clicked.connect(self._export_stash)
         b_exp_plan = ghost("Export sell plan (CSV/JSON)")
         b_exp_plan.clicked.connect(self._export_sell_plan)
+        # 0.4.0: one click to log a sale from the plan — pre-filled in the
+        # Profit tab, still confirmed by the user before anything is logged.
+        b_log_sale = QPushButton("Log sale from plan")
+        b_log_sale.setToolTip("Open the Profit tab with the first sell-plan step pre-filled")
+        b_log_sale.clicked.connect(lambda: self._log_sale_from_plan())
         exp_row.addWidget(b_exp_stash)
         exp_row.addWidget(b_exp_plan)
+        exp_row.addWidget(b_log_sale)
         exp_row.addStretch()
         r.addLayout(exp_row)
         lay.addWidget(right, stretch=2)
@@ -662,12 +680,16 @@ class MainWindow(QMainWindow):
             Col("rev", "Value", "num", fmt_ex),
             Col("profit", "Profit", "num", lambda v: f"+{fmt_ex(v)}", lambda v: GREEN),
             Col("roi", "ROI", "num", lambda v: f"{v:.0f}%"),
-            Col("gold", "~Gold", "num", lambda v: f"{v:,}", tooltip="Estimated Currency Exchange Gold fee (not from API)"),
+            Col("spread", "Spread", "num", lambda v: f"{v:.0f}%", tooltip="Profit as % of cost — same as ROI for recipes"),
+            Col("per_hr", "Per hour (est)", "num", lambda v: "—" if v is None else f"+{fmt_ex(v)}",
+                tooltip="Estimated Ex/hour if you repeated the flip all day at today's volume — blank when volume is too thin to estimate"),
+            Col("gold", "~Gold", "num", lambda v: f"{v:,}", tooltip="Estimated Currency Exchange Gold fee (not from API, not deducted from profit)"),
             Col("liq", "Liquidity", "num", lambda v: f"{v:.0f}", liq_color),
             Col("conf", "Confidence", "badge"),
         ], self.icons)
-        self.flip_view, _ = make_view(self.flip_model, badge_cols=(9,), stretch_col=2)
-        self.flip_view.setColumnWidth(9, 190)
+        self.flip_view, _ = make_view(self.flip_model, badge_cols=(11,), stretch_col=2,
+                                      fixed_widths={7: 64, 8: 112, 9: 76, 10: 82})
+        self.flip_view.setColumnWidth(11, 190)
         set_empty_hint(self.flip_view, "No profitable conversions right now.")
         lay.addWidget(self.flip_view, stretch=1)
         self.flip_empty = subtle("")
@@ -879,7 +901,12 @@ class MainWindow(QMainWindow):
             }
             for o in opps[:150]
         ]
-        self.buy_model.set_rows(rows)
+        bar = self.buy_view.verticalScrollBar()
+        pos = bar.value() if bar is not None else 0
+        if not self.buy_model.update_rows(rows, key="name"):
+            self.buy_model.set_rows(rows)
+        if bar is not None:
+            bar.setValue(pos)
 
     def _buy_double_clicked(self, proxy_idx) -> None:
         opp: BuyOpportunity | None = self.buy_proxy.data(proxy_idx, OBJ_ROLE)
@@ -1047,6 +1074,215 @@ class MainWindow(QMainWindow):
         lay.addWidget(right, stretch=3)
         return w
 
+    # ------------------------------------------------------------ profit (0.4.0)
+    def _build_profit_tab(self) -> QWidget:
+        """Realised-profit ledger: sales you actually made, not paper value.
+
+        Profit is only shown where the cost is known; a sale with unknown
+        cost contributes revenue but its profit cell is blank, never 0.
+        Cost 0 means "farmed for free" (known); unknown cost is a checkbox.
+        """
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(10)
+        sums = QHBoxLayout()
+        self.k_profit = KpiCard("Realised profit")
+        self.k_revenue = KpiCard("Revenue")
+        self.k_sales = KpiCard("Sales logged")
+        for k in (self.k_profit, self.k_revenue, self.k_sales):
+            sums.addWidget(k)
+        lay.addLayout(sums)
+        self.profit_note = subtle("")
+        lay.addWidget(self.profit_note)
+
+        left, l = card()
+        l.addWidget(section("Log a sale"))
+        l.addWidget(subtle("Record what you actually sold it for. Cost is what you paid — "
+                           "leave “Cost unknown” ticked if you farmed it and don't know, "
+                           "or set cost to 0 if it was free."))
+        # Two rows: one row squeezed every field until the text elided
+        # to dots at ~1000px window width. Row 1 is the money, row 2 is
+        # date + notes + the button.
+        form = QHBoxLayout()
+        self.sale_item = QComboBox()
+        self.sale_item.setEditable(True)
+        self.sale_item.setInsertPolicy(QComboBox.NoInsert)
+        self.sale_item.lineEdit().setPlaceholderText("Item sold…")
+        self.sale_qty = QSpinBox()
+        self.sale_qty.setRange(1, 100000)
+        self.sale_qty.setValue(1)
+        self.sale_price = QDoubleSpinBox()
+        self.sale_price.setRange(0, 1000000)
+        self.sale_price.setDecimals(2)
+        self.sale_price.setSuffix(" Ex each")
+        self.sale_cost = QDoubleSpinBox()
+        self.sale_cost.setRange(0, 1000000)
+        self.sale_cost.setDecimals(2)
+        self.sale_cost.setSuffix(" Ex each")
+        self.sale_cost_unknown = QCheckBox("Cost unknown")
+        self.sale_cost_unknown.setChecked(True)
+        self.sale_cost_unknown.toggled.connect(lambda on: self.sale_cost.setEnabled(not on))
+        self.sale_cost.setEnabled(False)
+        form.addWidget(self.sale_item, stretch=2)
+        form.addWidget(subtle("Qty", wrap=False))
+        form.addWidget(self.sale_qty)
+        form.addWidget(subtle("Sold at", wrap=False))
+        form.addWidget(self.sale_price)
+        form.addWidget(subtle("Cost", wrap=False))
+        form.addWidget(self.sale_cost)
+        form.addWidget(self.sale_cost_unknown)
+        l.addLayout(form)
+        notes_row = QHBoxLayout()
+        self.sale_when = QDateTimeEdit()
+        self.sale_when.setCalendarPopup(True)
+        self.sale_when.setDateTime(datetime.datetime.now())
+        self.sale_when.setDisplayFormat("yyyy-MM-dd HH:mm")
+        self.sale_notes = QLineEdit()
+        self.sale_notes.setPlaceholderText("Notes (optional) — e.g. “sold via Currency Exchange, buyer paid in Divine”")
+        b_add_sale = QPushButton("Log sale")
+        b_add_sale.clicked.connect(self._sale_add_clicked)
+        notes_row.addWidget(self.sale_when)
+        notes_row.addWidget(self.sale_notes, stretch=1)
+        notes_row.addWidget(b_add_sale)
+        l.addLayout(notes_row)
+        lay.addWidget(left)
+
+        self.ledger_model = RowModel([
+            Col("date", "Date"),
+            Col("name", "Item", "name"),
+            Col("qty", "Qty", "num"),
+            Col("price", "Sold each (Ex)", "num", fmt_ex),
+            Col("cost", "Cost each (Ex)", "num", lambda v: "unknown" if v is None else fmt_ex(v)),
+            Col("revenue", "Revenue (Ex)", "num", fmt_ex),
+            Col("profit", "Profit (Ex)", "num", lambda v: "" if v is None else fmt_ex(v),
+                lambda v: GREEN if v is not None and v > 0 else (RED if v is not None and v < 0 else None)),
+            Col("notes", "Notes"),
+        ], self.icons)
+        self.ledger_view, _ = make_view(self.ledger_model, stretch_col=1)
+        # The Profit tab has no scroll area of its own: without a minimum
+        # the table was squeezed to ~1 visible row under the Log-a-sale
+        # card at 768px height. 180px shows ~5 rows; the tab still fits.
+        self.ledger_view.setMinimumHeight(180)
+        set_empty_hint(self.ledger_view, "No sales logged yet.\nLog a sale above, or log one from the Sell plan.")
+        lay.addWidget(self.ledger_view, stretch=1)
+        bottom = QHBoxLayout()
+        b_del_sale = ghost("Delete selected sale")
+        b_del_sale.clicked.connect(self._sale_delete_selected)
+        b_exp_ledger = ghost("Export ledger (CSV/JSON)")
+        b_exp_ledger.clicked.connect(self._export_ledger)
+        bottom.addWidget(b_del_sale)
+        bottom.addWidget(b_exp_ledger)
+        bottom.addStretch()
+        lay.addLayout(bottom)
+        self.profit_by_cat = subtle("")
+        self.profit_by_day = subtle("")
+        self.profit_per_item = subtle("")
+        lay.addWidget(self.profit_by_cat)
+        lay.addWidget(self.profit_by_day)
+        lay.addWidget(self.profit_per_item)
+        # 0.4.0: like the Settings tab, this tab's content (KPIs + Log-a-sale
+        # card + 180px table + summaries) is taller than a 768px window.
+        # Without a scroll area the layout crushed the form rows to 15px
+        # tall — the spinboxes' text rendered as a dotted 1px line.
+        # Wrap it so the form keeps its full height and the tab scrolls.
+        scroll = QScrollArea()
+        scroll.setWidget(w)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        return scroll
+
+    def _sale_add_clicked(self) -> None:
+        name = self.sale_item.currentText().strip()
+        it = self.by_name.get(name) or next((i for i in self.by_name.values() if i.name.lower() == name.lower()), None)
+        if not it:
+            self.statusBar().showMessage(f"Unknown item: {name!r} - pick one from the list")
+            return
+        cost = None if self.sale_cost_unknown.isChecked() else float(self.sale_cost.value())
+        try:
+            self.db.add_sale(self.league, it.item_id, it.name, it.category, self.sale_qty.value(),
+                             float(self.sale_price.value()), cost, self.sale_notes.text().strip(),
+                             sold_at=int(self.sale_when.dateTime().toSecsSinceEpoch()))
+        except ValueError as exc:
+            self.statusBar().showMessage(str(exc))
+            return
+        self.sale_notes.clear()
+        self.refresh_ledger()
+        self.statusBar().showMessage(f"Logged sale: {self.sale_qty.value()}× {it.name}")
+
+    def _sale_delete_selected(self) -> None:
+        idx = self.ledger_view.selectionModel().selectedRows()
+        if not idx:
+            self.statusBar().showMessage("Select a sale first")
+            return
+        sale = self.ledger_view.model().data(idx[0], OBJ_ROLE) if hasattr(self.ledger_view, "model") else None
+        # RowModel stores the payload in _obj; SortProxy forwards OBJ_ROLE.
+        from poe2_market_ml.ui.widgets import OBJ_ROLE as _OBJ
+        rec = self.ledger_view.model().data(idx[0], _OBJ)
+        if rec:
+            self.db.delete_sale(rec.sale_id)
+            self.refresh_ledger()
+            self.statusBar().showMessage(f"Deleted sale: {rec.name}")
+
+    def refresh_ledger(self) -> None:
+        if not hasattr(self, "ledger_model"):
+            return
+        sales = self.db.get_sales(self.league)
+        summary = summarize_sales(sales)
+        self.k_profit.set(f"{fmt_ex(summary.profit_ex)} Ex",
+                          f"From {summary.profit_known_sales} sales with known cost")
+        self.k_revenue.set(f"{fmt_ex(summary.revenue_ex)} Ex")
+        self.k_sales.set(f"{summary.sales}")
+        note = f"Profit is from {summary.profit_known_sales} of {summary.sales} sales with a known cost."
+        if summary.unknown_cost_sales:
+            note += f" {summary.unknown_cost_sales} sale(s) have unknown cost — their revenue is counted, their profit is not guessed."
+        self.profit_note.setText(note)
+        rows = []
+        for s in sales:
+            it = self.by_id.get(s.item_id)
+            rows.append({"date": s.day, "name": s.name, "qty": s.qty, "price": s.price_each_ex,
+                         "cost": s.cost_each_ex, "revenue": s.revenue_ex, "profit": s.profit_ex,
+                         "notes": s.notes, "_icon": it.image_url if it else "", "_obj": s})
+        self.ledger_model.set_rows(rows)
+        by_cat = ", ".join(f"{c}: +{fmt_ex(v['profit'])} Ex" if v.get("profit_known") else f"{c}: profit unknown"
+                           for c, v in sorted(summary.by_category.items(), key=lambda kv: -kv[1]["revenue"])[:5])
+        self.profit_by_cat.setText(f"By category: {by_cat}" if by_cat else "")
+        recent = sorted(summary.by_day.items(), reverse=True)[:7]
+        by_day = ", ".join(f"{d}: +{fmt_ex(v['profit'])} Ex" for d, v in recent if v["profit"])
+        self.profit_by_day.setText(f"Recent days (profit, known-cost only): {by_day}" if by_day else
+                                   "Recent days: no known-cost profit yet.")
+        top = profit_per_item(sales)[:5]
+        per_item = ", ".join(f"{n}: +{fmt_ex(p)} Ex" if p is not None else f"{n}: profit unknown"
+                             for n, _r, p, _c in top)
+        self.profit_per_item.setText(f"Best items: {per_item}" if per_item else "")
+
+    def _export_ledger(self) -> None:
+        rows, fields = ledger_rows(self.db.get_sales(self.league))
+        self._export_file("Export profit ledger", "profit-ledger.csv", rows, fields)
+
+    def _log_sale_from_plan(self, step=None) -> None:
+        """Open the Profit tab with the sell-plan step pre-filled (one click).
+
+        Called from the Sell plan card; step defaults to the first plan step.
+        The user still confirms the price/qty — nothing is logged silently.
+        """
+        if not self.market:
+            return
+        plan = plan_sales(self.db.get_stash(self.league), self.by_id, self.forecaster, self._goal_ex())
+        if not plan.steps:
+            self.statusBar().showMessage("No sell plan steps to log yet")
+            return
+        s = step or plan.steps[0]
+        self.tabs.setCurrentIndex(6)
+        self.sale_item.setEditText(s.item.name)
+        self.sale_qty.setValue(s.qty)
+        self.sale_price.setValue(round(s.item.exalt_value, 2))
+        self.sale_cost_unknown.setChecked(True)
+        self.sale_when.setDateTime(datetime.datetime.now())
+        self.statusBar().showMessage(f"Sale pre-filled from plan: {s.qty}× {s.item.name} — check the price, then Log sale")
+
     # --------------------------------------------------------------- settings
     def _build_settings_tab(self) -> QWidget:
         w = QWidget()
@@ -1084,6 +1320,32 @@ class MainWindow(QMainWindow):
         form.addRow("", self.notif_on)
         l.addLayout(form)
 
+        l.addSpacing(10)
+        l.addWidget(section("Flip Finder thresholds"))
+        l.addWidget(subtle("A flip is only shown if it clears all of these — profit, spread, "
+                           "liquidity, and daily volume. Thin or stale flips are hidden, not shown as bargains."))
+        flip_form = QFormLayout()
+        flip_form.setVerticalSpacing(10)
+        self.flip_min_profit_s = QDoubleSpinBox()
+        self.flip_min_profit_s.setRange(0, 1000)
+        self.flip_min_profit_s.setSuffix(" Ex")
+        self.flip_min_profit_s.valueChanged.connect(self._save_flip_settings)
+        self.flip_min_roi_s = QDoubleSpinBox()
+        self.flip_min_roi_s.setRange(0, 500)
+        self.flip_min_roi_s.setSuffix(" %")
+        self.flip_min_roi_s.valueChanged.connect(self._save_flip_settings)
+        self.flip_min_liq_s = QSpinBox()
+        self.flip_min_liq_s.setRange(0, 100)
+        self.flip_min_liq_s.valueChanged.connect(self._save_flip_settings)
+        self.flip_min_vol_s = QDoubleSpinBox()
+        self.flip_min_vol_s.setRange(0, 100000)
+        self.flip_min_vol_s.setSuffix(" Divine/day")
+        self.flip_min_vol_s.valueChanged.connect(self._save_flip_settings)
+        flip_form.addRow("Min profit", self.flip_min_profit_s)
+        flip_form.addRow("Min spread (ROI)", self.flip_min_roi_s)
+        flip_form.addRow("Min liquidity", self.flip_min_liq_s)
+        flip_form.addRow("Min daily volume", self.flip_min_vol_s)
+        l.addLayout(flip_form)
         l.addSpacing(10)
         l.addWidget(section("Background collector"))
         l.addWidget(subtle("A systemd user timer saves a price snapshot every hour, even when the app is closed. "
@@ -1214,6 +1476,21 @@ class MainWindow(QMainWindow):
             if state is not None:
                 self.adv_split.restoreState(state)
         self.col_status.setText("Status: " + collector.status())
+        if hasattr(self, "flip_min_profit_s"):
+            # Block signals while loading: otherwise setValue fires
+            # _save_flip_settings, which would write the spinboxes' initial
+            # 0 values into QSettings and refresh flips before any market
+            # is loaded (that is how stale 0 thresholds got persisted).
+            for spin in (self.flip_min_profit_s, self.flip_min_roi_s,
+                         self.flip_min_liq_s, self.flip_min_vol_s):
+                spin.blockSignals(True)
+            self.flip_min_profit_s.setValue(float(s.value("flip_min_profit", FLIP_MIN_PROFIT_EX)))
+            self.flip_min_roi_s.setValue(float(s.value("flip_min_roi", FLIP_MIN_ROI_PCT)))
+            self.flip_min_liq_s.setValue(int(s.value("flip_min_liq", FLIP_MIN_LIQUIDITY)))
+            self.flip_min_vol_s.setValue(float(s.value("flip_min_vol", FLIP_MIN_VOLUME_DIVINE)))
+            for spin in (self.flip_min_profit_s, self.flip_min_roi_s,
+                         self.flip_min_liq_s, self.flip_min_vol_s):
+                spin.blockSignals(False)
 
     def _save_settings(self) -> None:
         s = self.settings
@@ -1447,7 +1724,7 @@ class MainWindow(QMainWindow):
         # when first visited); the visible tab is always built.
         self.refresh_advisor()
         for refresh in (self.refresh_stash, self.refresh_flips, self.refresh_buy,
-                        self.refresh_shopping, self.refresh_watchlist):
+                        self.refresh_shopping, self.refresh_watchlist, self.refresh_ledger):
             try:
                 refresh()
             except AttributeError:
@@ -1577,7 +1854,7 @@ class MainWindow(QMainWindow):
             return  # item set unchanged — rebuilding three completers is wasteful
         self._last_item_names = names
         combos = [c for c in (getattr(self, "stash_item", None), getattr(self, "watch_item", None),
-                              getattr(self, "shop_item", None)) if c is not None]
+                              getattr(self, "shop_item", None), getattr(self, "sale_item", None)) if c is not None]
         for combo in combos:
             current = combo.currentText()
             combo.blockSignals(True)
@@ -1596,15 +1873,25 @@ class MainWindow(QMainWindow):
         self.k_div.set(f"{r['exalts_per_divine']:.0f} Ex", f"{r['chaos_per_divine']:.1f} Chaos")
         self.k_chaos.set(f"{r['exalts_per_chaos']:.1f} Ex")
         rep = res.forecaster.report
+        # 0.4.0: ML is visibly secondary. The card says what the forecast
+        # is and is not — "info only, not a prediction" — and names the
+        # history behind it, instead of "Learning…" implying it will soon
+        # be trustworthy. Rankings never depend on a useful forecast.
+        days = rep.distinct_days
+        hist_note = (f"{days} day(s) of local history" if days else "no local history yet — sparklines only")
         if rep.useful:
-            self.k_model.set(f"+{rep.improvement_pct:.0f}% vs flat", rep.note, GREEN)
+            self.k_model.set(f"+{rep.improvement_pct:.0f}% vs flat (info only)",
+                             rep.note + f"\n{hist_note}. Forecasts nudge rankings at most ±20% and never decide them alone.", GREEN)
         elif rep.trained:
-            self.k_model.set("Learning…", rep.note + "\nCollect more history (Settings → Background collector).", MUTED)
+            self.k_model.set("Info only — not a prediction",
+                             rep.note + f"\n{hist_note}. The model has not beaten “price stays flat” yet; "
+                             "rankings use value × liquidity × drop realism instead.", MUTED)
         elif self._ml_training:
-            # Prices are loaded; only the forecasts are still training.
-            self.k_model.set("Learning…", "Training model in background — prices are already loaded.", MUTED)
+            self.k_model.set("Info only — training…",
+                             "Training model in background — prices are already loaded. "
+                             "Forecasts will be info only until the model proves itself.", MUTED)
         else:
-            self.k_model.set("Not enough data", rep.note, MUTED)
+            self.k_model.set("Info only — not a prediction", rep.note + f"\n{hist_note}.", MUTED)
         st = res.stats
         days = st["span_hours"] / 24
         self.k_hist.set(f"{st['pulls']} pull{'' if st['pulls'] == 1 else 's'} · {days:.1f} d", f"{st['rows']} rows in local database")
@@ -1661,6 +1948,16 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------- context changes
     def _on_context_changed(self, *_):
+        # 0.4.0: debounced — dragging the Level spinbox used to rebuild
+        # the Advisor table on every single step. Coalesce rapid changes
+        # into one refresh 250ms after the last one.
+        if not hasattr(self, "_ctx_timer"):
+            self._ctx_timer = QTimer(self)
+            self._ctx_timer.setSingleShot(True)
+            self._ctx_timer.timeout.connect(self._apply_context_change)
+        self._ctx_timer.start(250)
+
+    def _apply_context_change(self) -> None:
         self._refresh_goal_kpi()
         self.refresh_advisor()
         self.refresh_plan()
@@ -1691,19 +1988,36 @@ class MainWindow(QMainWindow):
                 "ex": it.exalt_value, "chaos": it.chaos_value, "spark": it.sparkline, "_spark_sort": it.total_change_7d,
                 "chg": it.total_change_7d, "fc": rec.forecast_pct, "liq": rec.liquidity, "units": rec.units_for_goal,
                 "_icon": it.image_url, "_obj": rec, "_bold": i <= 3,
-                "_tip": f"{it.category} · {rec.source_hint}",
+                # 0.4.0: the tooltip explains the rank in one line
+                # (value × liquidity × drop realism) and says where it drops.
+                "_tip": f"{it.category} · {rec.farm_line}\n{rec.where}",
             })
-        self.adv_model.set_rows(rows)
-        self.adv_view.sortByColumn(0, Qt.AscendingOrder)
+        # 0.4.0 smoothness: a refresh used to reset the whole model, so
+        # the table jumped to the top and lost the selection on every
+        # load. When the item set is unchanged, update in place; otherwise
+        # rebuild but restore the scroll position and the selected item.
+        bar = self.adv_view.verticalScrollBar()
+        scroll_pos = bar.value() if bar is not None else 0
+        selected_name = self.selected_item.name if self.selected_item else None
+        if not self.adv_model.update_rows(rows, key="name"):
+            self.adv_model.set_rows(rows)
+            self.adv_view.sortByColumn(0, Qt.AscendingOrder)
+        if bar is not None:
+            bar.setValue(scroll_pos)
         self._update_adv_hint()
-        if self.recs:
+        if selected_name:
+            for r, rec in enumerate(self.recs):
+                if rec.item.name == selected_name:
+                    self.adv_view.selectRow(r)
+                    break
+        elif self.recs:
             self.adv_view.selectRow(0)
 
     def _advisor_hint_text(self) -> str:
         useful = self.forecaster.report.useful
         text = (f"Best things to farm & sell at <b>{self.act_combo.currentText()}</b>, ranked by value × liquidity × "
-                f"how realistic they are to find at your level. "
-                + ("Forecasts are active." if useful else "Forecast column is informational until the model proves itself."))
+                f"how realistic they are to find at your level (hover a row for the breakdown). "
+                + ("Forecasts are active, info only." if useful else "Forecast column is info only, not a prediction — rankings do not use it."))
         section, order = self.adv_view.horizontalHeader().sortIndicatorSection(), self.adv_view.horizontalHeader().sortIndicatorOrder()
         if section != 0:
             title = self.adv_model.cols[section].title
@@ -1757,10 +2071,10 @@ class MainWindow(QMainWindow):
         f["Forecast 24h"].setText(f"<span style='color:{fc_color}'>{rec.forecast_pct:+.1f}%</span>{note}")
         f["7 days"].setText(f"<span style='color:{ch_color}'>{it.total_change_7d:+.1f}%</span>")
         f["Sell for goal"].setText(f"{rec.units_for_goal:.1f}× to reach {self._goal_ex():.0f} Ex")
-        # 0.3.3: act_mapper already appends "(estimate)" to the hint —
-        # appending it again here rendered "Drop (Act 2+) (estimate)
-        # (estimate)" after a refresh.
-        hint = rec.source_hint
+        # 0.4.0: per-act location — "Act 2 (Lv 17–32) · Drop (Act 2+)
+        # (estimate)" — from act_mapper.where_to_get, which already
+        # appends "(estimate)" and says Unknown when the source is unknown.
+        hint = rec.where or rec.source_hint
         f["Where to get"].setText(hint if hint.endswith("(estimate)") else hint + " (estimate)")
         self._show_detail_chart(it)
 
@@ -1823,6 +2137,8 @@ class MainWindow(QMainWindow):
         self.stash_table.horizontalHeader().setSortIndicator(self._stash_sort_col, self._stash_sort_order)
         self._stash_loading = True
         t = self.stash_table
+        _stash_bar = t.verticalScrollBar()
+        _stash_pos = _stash_bar.value() if _stash_bar is not None else 0
         t.setUpdatesEnabled(False)
         t.setRowCount(0)  # drop old cell widgets first so stale ones are never painted over row 0
         t.setRowCount(len(entries))
@@ -1866,6 +2182,8 @@ class MainWindow(QMainWindow):
             t.setCellWidget(r, 6, rm)
         self._stash_loading = False
         t.setUpdatesEnabled(True)
+        if _stash_bar is not None:
+            _stash_bar.setValue(_stash_pos)
         self.refresh_plan()
 
     def _stash_edit(self, item_id: str, name: str, qty_w: QSpinBox, keep_w: QSpinBox) -> None:
@@ -1941,12 +2259,12 @@ class MainWindow(QMainWindow):
         self._export_file("Export sell plan", "sell-plan.csv", rows, fields)
 
     def _export_flips(self) -> None:
-        rows, fields = flip_rows([f for f in self.flips if f.profit_ex >= self.flip_min.value()])
+        rows, fields = flip_rows(self.flips)
         self._export_file("Export flips", "flips.csv", rows, fields)
 
     def refresh_plan(self) -> None:
-        if not self.market:
-            return
+        if not self.market or not hasattr(self, "k_hold"):
+            return  # stash tab not built yet (lazy tab) — it refreshes on first visit
         goal = self._goal_ex()
         nw = compute_net_worth(self.db.get_stash(self.league), self.by_id)
         plan = plan_sales(self.db.get_stash(self.league), self.by_id, self.forecaster, goal)
@@ -1988,19 +2306,76 @@ class MainWindow(QMainWindow):
             msg += f"<br><span style='color:{MUTED}'>No price for: {', '.join(plan.unpriced)}</span>"
         self.plan_result.setText(msg)
 
+    def _flip_thresholds(self) -> tuple[float, float, float, float]:
+        """(min profit Ex, min ROI %, min liquidity, min volume Divine/day).
+
+        Settings tab values win when the tab exists; otherwise the
+        config defaults. The Flips tab's quick Min-profit box writes
+        through to the same setting, so the two never disagree.
+        """
+        s = self.settings
+        return (
+            float(s.value("flip_min_profit", FLIP_MIN_PROFIT_EX)),
+            float(s.value("flip_min_roi", FLIP_MIN_ROI_PCT)),
+            float(s.value("flip_min_liq", FLIP_MIN_LIQUIDITY)),
+            float(s.value("flip_min_vol", FLIP_MIN_VOLUME_DIVINE)),
+        )
+
+    def _save_flip_settings(self, *_):
+        if not hasattr(self, "flip_min_profit_s"):
+            return
+        s = self.settings
+        s.setValue("flip_min_profit", self.flip_min_profit_s.value())
+        s.setValue("flip_min_roi", self.flip_min_roi_s.value())
+        s.setValue("flip_min_liq", self.flip_min_liq_s.value())
+        s.setValue("flip_min_vol", self.flip_min_vol_s.value())
+        if hasattr(self, "flip_min"):
+            self.flip_min.blockSignals(True)
+            self.flip_min.setValue(self.flip_min_profit_s.value())
+            self.flip_min.blockSignals(False)
+        self.refresh_flips()
+
     # ------------------------------------------------------------------ flips
     def refresh_flips(self, *_):
-        mn = self.flip_min.value()
-        flips = [f for f in self.flips if f.profit_ex >= mn]
+        # 0.4.0: re-rank from live prices with the live Settings thresholds
+        # (and price ages, so stale flips are demoted) instead of filtering
+        # the worker's list by profit alone. The worker already did the
+        # same with defaults; this keeps the tab honest after the user
+        # changes a threshold without needing a fresh poe.ninja fetch.
+        if not self.market:
+            return
+        # The Flips tab's quick Min-profit box is the same setting.
+        if hasattr(self, "flip_min"):
+            self.settings.setValue("flip_min_profit", self.flip_min.value())
+        mn_profit, mn_roi, mn_liq, mn_vol = self._flip_thresholds()
+        flips = find_flips(self.market.items, min_profit_ex=mn_profit, min_roi=mn_roi,
+                           min_liquidity=mn_liq, min_volume_divine=mn_vol,
+                           category_ages=self.market.category_ages)
+        self.flips = flips
         rows = []
         for f in flips:
             first_input = f.inputs.split("× ", 1)[-1]
             it = self.by_name.get(first_input)
             rows.append({"kind": f.kind, "inputs": f.inputs, "output": f.output, "cost": f.cost_ex, "rev": f.revenue_ex,
-                         "profit": f.profit_ex, "roi": f.roi_pct, "gold": f.est_gold_fee, "liq": f.liquidity, "conf": f.confidence,
-                         "_icon": it.image_url if it else "", "_tip": f.recipe})
-        self.flip_model.set_rows(rows)
-        self.flip_empty.setText("" if rows else "No profitable conversions right now — the market is efficient at the moment.")
+                         "profit": f.profit_ex, "roi": f.roi_pct, "spread": f.spread_pct,
+                         "per_hr": f.per_hour_ex, "gold": f.est_gold_fee, "liq": f.liquidity, "conf": f.confidence,
+                         "_icon": it.image_url if it else "",
+                         "_tip": f"{f.recipe} · Gold fee is an estimate, not deducted from profit"})
+        self._set_flip_rows(rows)
+        self.flip_empty.setText(
+            "" if rows else
+            f"No flips clear your thresholds (profit ≥ {mn_profit:g} Ex, spread ≥ {mn_roi:g}%, "
+            f"liquidity ≥ {mn_liq:g}, volume ≥ {mn_vol:g} Divine/day) — the market is efficient at the moment, "
+            "or prices are stale. Lower a threshold in Settings to see more.")
+
+    def _set_flip_rows(self, rows: list[dict]) -> None:
+        """Set flip rows, preserving scroll position (see RowModel.update_rows)."""
+        bar = self.flip_view.verticalScrollBar()
+        pos = bar.value() if bar is not None else 0
+        if not self.flip_model.update_rows(rows, key="inputs"):
+            self.flip_model.set_rows(rows)
+        if bar is not None:
+            bar.setValue(pos)
 
     # -------------------------------------------------------------- watchlist
     def _prefill_watch_threshold(self, name: str) -> None:

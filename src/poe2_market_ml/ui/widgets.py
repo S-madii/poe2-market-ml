@@ -82,6 +82,28 @@ class RowModel(QAbstractTableModel):
         self.rows = rows
         self.endResetModel()
 
+    def update_rows(self, rows: list[dict], key: str = "name") -> bool:
+        """Update rows in place when the item set is unchanged (same keys,
+        same order) — values, icons and badges refresh without a model
+        reset, so the view keeps its scroll position and selection. Returns
+        True when the in-place update happened; False (caller falls back
+        to set_rows) when rows were added/removed/reordered.
+
+        0.4.0: refreshes used to reset every RowModel table on every load,
+        which is why the Advisor table jumped back to the top and lost the
+        selection on each refresh. Completers already used this pattern
+        (skip rebuilding when the item set is unchanged); tables now do
+        the same where the row identity is stable.
+        """
+        if len(rows) != len(self.rows):
+            return False
+        if any(r.get(key) != old.get(key) for r, old in zip(rows, self.rows)):
+            return False
+        self.rows = rows
+        if rows:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(rows) - 1, len(self.cols) - 1))
+        return True
+
     def _icon_ready(self, url: str) -> None:
         name_col = next((i for i, c in enumerate(self.cols) if c.kind == "name"), None)
         if name_col is None:

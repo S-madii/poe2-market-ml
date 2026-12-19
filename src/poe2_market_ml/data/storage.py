@@ -19,7 +19,7 @@ DB_PATH = APP_DIR / "market_history.db"
 CACHE_TTL_SECONDS = 20 * 60
 SNAPSHOT_MIN_INTERVAL = 10 * 60
 # Schema version. Bump when the schema changes and add a step in _migrate().
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SNAPSHOT_RETENTION_DAYS = 90
 
 
@@ -86,8 +86,12 @@ class MarketDatabase:
             return False
 
     def _migrate(self, conn: sqlite3.Connection) -> None:
-        """Tiny migration runner. v1 -> v2 adds alerts + net-worth history."""
+        """Tiny migration runner. v1 -> v2 adds alerts + net-worth history;
+        v2 -> v3 adds the realised-profit ledger (0.4.0). Each step runs
+        only if the DB is older than it, so existing DBs migrate in place
+        and new DBs get everything via _init_db + this runner."""
         version = conn.execute("PRAGMA user_version").fetchone()[0]
+        orig_version = version
         if version < 2:
             conn.executescript(
                 """
@@ -128,8 +132,32 @@ class MarketDatabase:
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_watchlist_unique"
                 " ON watchlist (league, item_id, direction)"
             )
+            version = 2
+        if version < 3:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS sales_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sold_at INTEGER NOT NULL,
+                    league TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT '',
+                    qty INTEGER NOT NULL,
+                    price_each_ex REAL NOT NULL,
+                    cost_each_ex REAL,  -- NULL = unknown cost (never 0 by accident)
+                    notes TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_sales_league_time
+                    ON sales_ledger (league, sold_at);
+                CREATE INDEX IF NOT EXISTS idx_sales_league_item
+                    ON sales_ledger (league, item_id);
+                """
+            )
+            version = 3
+        if version != orig_version:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            log.info("migrated database schema v%s -> v%s", version, SCHEMA_VERSION)
+            log.info("migrated database schema v%s -> v%s", orig_version, SCHEMA_VERSION)
 
     def prune_snapshots(self, retention_days: int = SNAPSHOT_RETENTION_DAYS) -> int:
         """Delete snapshots older than retention_days; returns rows removed."""
@@ -550,6 +578,41 @@ class MarketDatabase:
                 (league, limit),
             ).fetchall()
         return [(int(r[0]), float(r[1]), float(r[2]), float(r[3])) for r in rows]
+
+    # realised-profit ledger (new in 0.4.0)
+    def add_sale(self, league: str, item_id: str, name: str, category: str, qty: int,
+                 price_each_ex: float, cost_each_ex: float | None, notes: str = "",
+                 sold_at: int | None = None) -> int:
+        from poe2_market_ml.domain.ledger import SaleRecord, validate_sale
+
+        sale = SaleRecord(sold_at=sold_at or int(time.time()), league=league, item_id=item_id,
+                          name=name, category=category, qty=qty, price_each_ex=price_each_ex,
+                          cost_each_ex=cost_each_ex, notes=notes)
+        validate_sale(sale)
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO sales_ledger (sold_at, league, item_id, name, category, qty,"
+                " price_each_ex, cost_each_ex, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (sale.sold_at, league, item_id, name, category, qty, price_each_ex, cost_each_ex, notes),
+            )
+            return int(cur.lastrowid)
+
+    def get_sales(self, league: str, limit: int = 500) -> list:
+        from poe2_market_ml.domain.ledger import SaleRecord
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, sold_at, league, item_id, name, category, qty, price_each_ex,"
+                " cost_each_ex, notes FROM sales_ledger WHERE league = ?"
+                " ORDER BY sold_at DESC, id DESC LIMIT ?",
+                (league, limit),
+            ).fetchall()
+        return [SaleRecord(int(r[0]), int(r[1]), r[2], r[3], r[4], r[5], int(r[6]),
+                           float(r[7]), None if r[8] is None else float(r[8]), r[9]) for r in rows]
+
+    def delete_sale(self, sale_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM sales_ledger WHERE id = ?", (sale_id,))
 
     def delete_watch(self, watch_id: int) -> None:
         with self._connect() as conn:

@@ -57,13 +57,36 @@ def sell_plan_rows(plan) -> tuple[list[dict], list[str]]:
 
 def flip_rows(flips: Iterable) -> tuple[list[dict], list[str]]:
     fields = ["type", "inputs", "output", "cost_ex", "value_ex", "profit_ex",
-              "roi_pct", "gold_fee_estimate", "liquidity", "confidence"]
+              "roi_pct", "gold_fee_estimate", "liquidity", "confidence",
+              "spread_pct", "buy_ex", "sell_ex", "per_hour_ex_estimate", "stale"]
     rows = [
         {"type": f.kind, "inputs": f.inputs, "output": f.output,
          "cost_ex": round(f.cost_ex, 4), "value_ex": round(f.revenue_ex, 4),
          "profit_ex": round(f.profit_ex, 4), "roi_pct": round(f.roi_pct, 1),
          "gold_fee_estimate": f.est_gold_fee, "liquidity": f.liquidity,
-         "confidence": f.confidence}
+         "confidence": f.confidence,
+         "spread_pct": round(getattr(f, "spread_pct", f.roi_pct), 1),
+         "buy_ex": round(getattr(f, "buy_ex", f.cost_ex), 4),
+         "sell_ex": round(getattr(f, "sell_ex", f.revenue_ex), 4),
+         "per_hour_ex_estimate": (round(f.per_hour_ex, 4) if getattr(f, "per_hour_ex", None) is not None else ""),
+         "stale": bool(getattr(f, "stale", False))}
         for f in flips
     ]
+    return rows, fields
+
+
+def ledger_rows(sales: Iterable) -> tuple[list[dict], list[str]]:
+    """Realised sales: profit is blank (not 0) when the cost is unknown."""
+    fields = ["date", "item", "category", "qty", "price_each_ex", "cost_each_ex",
+              "revenue_ex", "profit_ex", "notes"]
+    rows = []
+    for s in sales:
+        rows.append({
+            "date": s.day, "item": s.name, "category": s.category, "qty": s.qty,
+            "price_each_ex": round(s.price_each_ex, 4),
+            "cost_each_ex": ("" if s.cost_each_ex is None else round(s.cost_each_ex, 4)),
+            "revenue_ex": round(s.revenue_ex, 4),
+            "profit_ex": ("" if s.profit_ex is None else round(s.profit_ex, 4)),
+            "notes": s.notes,
+        })
     return rows, fields

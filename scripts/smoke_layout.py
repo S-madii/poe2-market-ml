@@ -110,11 +110,12 @@ def main() -> int:
         if (width, height) == (1366, 768):
             win.grab().save(str(SHOTS / "advisor-1366x768.png"))
     # Settings tab must scroll too (its content is ~780px tall).
-    win.tabs.setCurrentIndex(6)
+    # 0.4.0: Profit tab is 6, Settings is 7.
+    win.tabs.setCurrentIndex(7)
     QApplication.processEvents()
     win.resize(1366, 768)
     QApplication.processEvents()
-    st = win.tabs.widget(6)
+    st = win.tabs.widget(7)
     check("settings tab scrolls at 1366x768",
           st.verticalScrollBar().maximum() > 0,
           f"scroll_max={st.verticalScrollBar().maximum()}")
@@ -242,6 +243,66 @@ def main() -> int:
         for iid, _name, _qty, _keep in seed:
             win.db.delete_stash(league, iid)
         win.refresh_stash()
+
+    # --- Profit ledger (0.4.0) -------------------------------------------
+    win.tabs.setCurrentIndex(6)
+    QApplication.processEvents()
+    check("profit tab exists", win.tabs.tabText(6) == "Profit", win.tabs.tabText(6))
+    league = win.league
+    try:
+        win.db.add_sale(league, "chaos", "Chaos Orb", "Currency", 10, 14.0, 12.0, sold_at=1700000000)
+        win.db.add_sale(league, "chaos", "Chaos Orb", "Currency", 5, 14.0, None, sold_at=1700003600)
+        win.refresh_ledger()
+        QApplication.processEvents()
+        check("ledger profit counts known-cost sales only",
+              "20.00" in win.k_profit.value.text() or "20" in win.k_profit.value.text(),
+              f"profit KPI={win.k_profit.value.text()!r}")
+        check("ledger revenue counts all sales",
+              "210" in win.k_revenue.value.text(), f"revenue KPI={win.k_revenue.value.text()!r}")
+        check("ledger table shows both sales", win.ledger_model.rowCount() == 2,
+              f"rows={win.ledger_model.rowCount()}")
+        # Unknown-cost sale: profit cell must be blank, never 0.
+        profit_cells = [win.ledger_model.data(win.ledger_model.index(r, 6)) or ""
+                        for r in range(win.ledger_model.rowCount())]
+        check("unknown-cost sale profit is blank", "" in profit_cells, str(profit_cells))
+    finally:
+        for sale in win.db.get_sales(league):
+            win.db.delete_sale(sale.sale_id)
+        win.refresh_ledger()
+
+    # --- Flip Finder (0.4.0) ----------------------------------------------
+    win.tabs.setCurrentIndex(2)
+    QApplication.processEvents()
+    win.refresh_flips()
+    QApplication.processEvents()
+    flip_cols = [c.title for c in win.flip_model.cols]
+    check("flip table has Spread and Per hour columns",
+          "Spread" in flip_cols and "Per hour (est)" in flip_cols, str(flip_cols))
+    check("flip rows carry spread/per-hour data",
+          all(win.flip_model.rows and True for _ in [0]) and
+          (not win.flip_model.rows or
+           all("spread" in r and "per_hr" in r for r in win.flip_model.rows)),
+          f"rows={len(win.flip_model.rows)}")
+    # Stale demotion: with 2h-old price ages, every shown flip must be stale-flagged.
+    from poe2_market_ml.domain.planner import find_flips as _ff
+    import time as _time
+    stale = _ff(win.market.items, min_liquidity=0.0, min_volume_divine=0.0,
+                category_ages={c: int(_time.time() - 7200)
+                               for c in win.market.category_ages},
+                now=_time.time())
+    check("stale prices demote flips", len(stale) > 0 and all(f.stale for f in stale),
+          f"stale={len(stale)} total")
+
+    # --- Advisor farm explanation (0.4.0) ----------------------------------
+    win.tabs.setCurrentIndex(0)
+    QApplication.processEvents()
+    win.refresh_advisor()
+    QApplication.processEvents()
+    check("advisor rows explain their rank",
+          bool(win.recs) and all(r.farm_line and r.where for r in win.recs[:5]),
+          f"recs={len(win.recs)} first={win.recs[0].farm_line if win.recs else ''}")
+    check("ML KPI says info only, not a prediction",
+          "Info only" in win.k_model.value.text(), win.k_model.value.text())
 
     print()
     print("FAILURES:" if failures else "ALL CHECKS PASSED", failures or "")
