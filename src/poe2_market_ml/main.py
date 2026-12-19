@@ -69,6 +69,7 @@ from poe2_market_ml.ui.widgets import (
     fmt_pct,
     liq_color,
     pct_color,
+    set_empty_hint,
 )
 
 
@@ -330,8 +331,7 @@ class MainWindow(QMainWindow):
                 tooltip="How many you need to sell to reach your goal"),
         ], self.icons)
         self.adv_view, self.adv_proxy = make_view(self.adv_model, spark_cols=(6,), badge_cols=(3,))
-        self.adv_view.horizontalHeader().setSectionResizeMode(1, QHeaderView.Interactive)
-        self.adv_view.setColumnWidth(1, 240)
+        set_empty_hint(self.adv_view, "Loading prices from poe.ninja…")
         self.adv_view.selectionModel().selectionChanged.connect(self._on_adv_selected)
         self.adv_view.doubleClicked.connect(lambda _: self._add_selected_to_stash())
 
@@ -436,6 +436,9 @@ class MainWindow(QMainWindow):
         sh = self.stash_table.horizontalHeader()
         sh.setSectionResizeMode(QHeaderView.ResizeToContents)
         sh.setSectionResizeMode(0, QHeaderView.Stretch)
+        sh.setSectionResizeMode(6, QHeaderView.Fixed)  # room for the ✕ button
+        self.stash_table.setColumnWidth(6, 46)
+        set_empty_hint(self.stash_table, "Your stash is empty.\nAdd items above, or Ctrl+C them in-game.")
         l.addWidget(self.stash_table, stretch=1)
         lay.addWidget(left, stretch=3)
 
@@ -458,6 +461,7 @@ class MainWindow(QMainWindow):
             Col("why", "Why this order"),
         ], self.icons)
         self.plan_view, _ = make_view(self.plan_model, stretch_col=4, sortable=False)
+        set_empty_hint(self.plan_view, "Add sellable items to your stash to get a sell plan.")
         r.addWidget(self.plan_view, stretch=1)
         self.plan_result = QLabel("")
         self.plan_result.setWordWrap(True)
@@ -475,8 +479,8 @@ class MainWindow(QMainWindow):
         bar.addWidget(subtle(
             "Profitable conversions found in current prices. Shards: 10 auto-combine into an orb. "
             "Runes: 3 → next tier at the Reforging Bench. Essences / Soul Cores are gambles (median outcome). "
-            "Currency Exchange Gold fees are NOT included."))
-        bar.addStretch()
+            "Currency Exchange Gold fees are NOT included."), stretch=1)
+        bar.addSpacing(12)
         bar.addWidget(subtle("Min profit", wrap=False))
         self.flip_min = QDoubleSpinBox()
         self.flip_min.setRange(0, 1000)
@@ -499,6 +503,7 @@ class MainWindow(QMainWindow):
         ], self.icons)
         self.flip_view, _ = make_view(self.flip_model, badge_cols=(9,), stretch_col=2)
         self.flip_view.setColumnWidth(9, 190)
+        set_empty_hint(self.flip_view, "No profitable conversions right now.")
         lay.addWidget(self.flip_view, stretch=1)
         self.flip_empty = subtle("")
         lay.addWidget(self.flip_empty)
@@ -545,6 +550,9 @@ class MainWindow(QMainWindow):
         wh = self.watch_table.horizontalHeader()
         wh.setSectionResizeMode(QHeaderView.ResizeToContents)
         wh.setSectionResizeMode(0, QHeaderView.Stretch)
+        wh.setSectionResizeMode(5, QHeaderView.Fixed)  # room for the ✕ button
+        self.watch_table.setColumnWidth(5, 46)
+        set_empty_hint(self.watch_table, "No price alerts yet.\nPick an item above and set a threshold.")
         lay.addWidget(self.watch_table, stretch=1)
         return w
 
@@ -582,6 +590,7 @@ class MainWindow(QMainWindow):
             Col("liq", "Liq", "num", lambda v: f"{v:.0f}", liq_color),
         ], self.icons)
         self.buy_view, self.buy_proxy = make_view(self.buy_model, badge_cols=(1,), stretch_col=0)
+        set_empty_hint(self.buy_view, "No liquid items are trading below their 7-day median.")
         self.buy_view.sortByColumn(4, Qt.AscendingOrder)
         self.buy_view.doubleClicked.connect(self._buy_double_clicked)
         l.addWidget(self.buy_view, stretch=1)
@@ -615,6 +624,9 @@ class MainWindow(QMainWindow):
         sh = self.shop_table.horizontalHeader()
         sh.setSectionResizeMode(QHeaderView.ResizeToContents)
         sh.setSectionResizeMode(0, QHeaderView.Stretch)
+        sh.setSectionResizeMode(5, QHeaderView.Fixed)  # room for the ✕ button
+        self.shop_table.setColumnWidth(5, 46)
+        set_empty_hint(self.shop_table, "Your shopping list is empty.\nDouble-click a dip on the left to add it.")
         sh.setSectionResizeMode(1, QHeaderView.Fixed)
         self.shop_table.setColumnWidth(1, 76)
         r.addWidget(self.shop_table, stretch=1)
@@ -681,6 +693,7 @@ class MainWindow(QMainWindow):
         entries = self.db.get_shopping_list(self.league)
         summary, rows = summarize_shopping_list(entries, self.by_id, self.forecaster)
         t = self.shop_table
+        t.setUpdatesEnabled(False)
         t.clearContents()
         t.setRowCount(0)
         t.setRowCount(len(rows))
@@ -695,7 +708,7 @@ class MainWindow(QMainWindow):
             qty_w.setRange(1, 10000)
             qty_w.setFixedWidth(70)
             qty_w.setValue(e.qty)
-            qty_w.valueChanged.connect(lambda val, iid=e.item_id, nm=e.name: (self.db.upsert_shopping(self.league, iid, nm, val), self.refresh_shopping()))
+            qty_w.valueChanged.connect(lambda val, iid=e.item_id, nm=e.name, w=qty_w: self._shop_qty_changed(iid, nm, val, w))
             t.setCellWidget(r, 1, qty_w)
             tot = QTableWidgetItem(fmt_ex(opp.item.exalt_value * e.qty) if opp else "—")
             tot.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -714,11 +727,28 @@ class MainWindow(QMainWindow):
             rm.setFixedWidth(32)
             rm.clicked.connect(lambda _=False, iid=e.item_id: (self.db.delete_shopping(self.league, iid), self.refresh_shopping()))
             t.setCellWidget(r, 5, rm)
+        t.setUpdatesEnabled(True)
+        self._set_shop_summary(summary, len(entries))
+
+    def _set_shop_summary(self, summary, n_entries: int) -> None:
         self._last_shop_total_ex = summary.total_ex
         self.k_shop_ex.set(f"{fmt_ex(summary.total_ex)} Ex")
         self.k_shop_ch.set(f"{fmt_ex(summary.total_chaos)} Ch")
-        self.k_shop_dips.set(f"{summary.dip_count} / {len(entries)}", color=GREEN if summary.dip_count else None)
+        self.k_shop_dips.set(f"{summary.dip_count} / {n_entries}", color=GREEN if summary.dip_count else None)
         self.shop_send_btn.setEnabled(summary.total_ex > 0)
+
+    def _shop_qty_changed(self, item_id: str, name: str, qty: int, qty_w: QSpinBox) -> None:
+        """Persist and update the row + totals in place (rebuilding would destroy the spin box being clicked)."""
+        self.db.upsert_shopping(self.league, item_id, name, qty)
+        it = self.by_id.get(item_id)
+        t = self.shop_table
+        for r in range(t.rowCount()):
+            if t.cellWidget(r, 1) is qty_w and it and t.item(r, 2):
+                t.item(r, 2).setText(fmt_ex(it.exalt_value * qty))
+                break
+        entries = self.db.get_shopping_list(self.league)
+        summary, _ = summarize_shopping_list(entries, self.by_id, self.forecaster)
+        self._set_shop_summary(summary, len(entries))
 
     def _shop_send_to_goal(self) -> None:
         total = getattr(self, "_last_shop_total_ex", 0.0)
@@ -753,6 +783,7 @@ class MainWindow(QMainWindow):
         res = QHBoxLayout()
         self.pc_icon = QLabel()
         self.pc_icon.setFixedSize(64, 64)
+        self.pc_icon.hide()  # shown once there is an item to display
         names = QVBoxLayout()
         self.pc_name = QLabel("Nothing checked yet")
         self.pc_name.setObjectName("Section")
@@ -799,6 +830,7 @@ class MainWindow(QMainWindow):
         ], self.icons)
         self.pc_hist_rows: list[dict] = []
         v, _ = make_view(self.pc_hist_model, sortable=False)
+        set_empty_hint(v, "Items you Ctrl+C in-game show up here.")
         r.addWidget(v, stretch=1)
         lay.addWidget(right, stretch=3)
         return w
@@ -1040,7 +1072,7 @@ class MainWindow(QMainWindow):
             self.k_model.set("Not enough data", rep.note, MUTED)
         st = res.stats
         days = st["span_hours"] / 24
-        self.k_hist.set(f"{st['pulls']} pulls · {days:.1f} d", f"{st['rows']} rows in local database")
+        self.k_hist.set(f"{st['pulls']} pull{'' if st['pulls'] == 1 else 's'} · {days:.1f} d", f"{st['rows']} rows in local database")
         if res.last_fetch:
             age = int((time.time() - res.last_fetch) / 60)
             self.k_sync.set(f"{age} min ago" if age else "just now",
@@ -1075,7 +1107,7 @@ class MainWindow(QMainWindow):
             f"<tr><td style='color:{MUTED}'>Flat-baseline error</td><td>{rep.mae_naive*100:.2f}% per day</td></tr>"
             f"<tr><td style='color:{MUTED}'>Direction accuracy</td><td>{rep.direction_acc*100:.0f}% (moves &gt; 2%)</td></tr>"
             f"<tr><td style='color:{MUTED}'>Items using your own history</td><td>{rep.local_history_items} (need ≥ 8 days each)</td></tr>"
-            f"<tr><td style='color:{MUTED}'>Local snapshots</td><td>{st['pulls']} pulls over {st['span_hours']/24:.1f} days</td></tr>"
+            f"<tr><td style='color:{MUTED}'>Local snapshots</td><td>{st['pulls']} pull{'' if st['pulls'] == 1 else 's'} over {st['span_hours']/24:.1f} days</td></tr>"
             f"</table>"
             f"<p style='color:{MUTED}'>How it works: a gradient-boosted model learns next-day returns from the last 3 daily "
             f"returns, volatility, trade volume and price level. It is validated walk-forward on the last few days "
@@ -1099,6 +1131,7 @@ class MainWindow(QMainWindow):
     def refresh_advisor(self, *_):
         if not self.market:
             return
+        self.adv_view._empty_hint.set_text("No items match your stage, category or search.")
         recs = rank_for_stage(
             self.market.items, self.forecaster, self.act_combo.currentText(), self.level_spin.value(),
             self.goal_curr.currentText(), self.goal_spin.value(), self.market.rates,
@@ -1147,7 +1180,7 @@ class MainWindow(QMainWindow):
         f = self.det_fields
         f["Chaos"].setText(fmt_ex(it.chaos_value))
         f["Signal"].setText(rec.action)
-        f["24h volume"].setText(f"{it.volume_divine:.2f} Divine traded")
+        f["24h volume"].setText((f"{it.volume_divine:,.0f}" if it.volume_divine >= 100 else f"{it.volume_divine:.2f}") + " Divine traded")
         f["Liquidity"].setText(f"{rec.liquidity:.0f} / 100")
         note = "" if self.forecaster.report.useful else "  (info only)"
         f["Forecast 24h"].setText(f"<span style='color:{fc_color}'>{rec.forecast_pct:+.1f}%</span>{note}")
@@ -1181,6 +1214,8 @@ class MainWindow(QMainWindow):
         entries = self.db.get_stash(self.league)
         self._stash_loading = True
         t = self.stash_table
+        t.setUpdatesEnabled(False)
+        t.setRowCount(0)  # drop old cell widgets first so stale ones are never painted over row 0
         t.setRowCount(len(entries))
         for r, e in enumerate(entries):
             it = self.by_id.get(e.item_id)
@@ -1220,8 +1255,7 @@ class MainWindow(QMainWindow):
             rm.clicked.connect(lambda _=False, iid=e.item_id: (self.db.delete_stash(self.league, iid), self.refresh_stash()))
             t.setCellWidget(r, 6, rm)
         self._stash_loading = False
-        if not entries:
-            t.setRowCount(0)
+        t.setUpdatesEnabled(True)
         self.refresh_plan()
 
     def _stash_edit(self, item_id: str, name: str, qty_w: QSpinBox, keep_w: QSpinBox) -> None:
@@ -1328,6 +1362,8 @@ class MainWindow(QMainWindow):
     def refresh_watchlist(self) -> None:
         watches = self.db.get_watchlist(self.league)
         t = self.watch_table
+        t.setUpdatesEnabled(False)
+        t.setRowCount(0)
         t.setRowCount(len(watches))
         for r, w in enumerate(watches):
             it = self.by_id.get(w.item_id)
@@ -1365,6 +1401,7 @@ class MainWindow(QMainWindow):
             rm.setFixedWidth(34)
             rm.clicked.connect(lambda _=False, wid=w.watch_id: (self.db.delete_watch(wid), self.refresh_watchlist()))
             t.setCellWidget(r, 5, rm)
+        t.setUpdatesEnabled(True)
 
     # ------------------------------------------------------------ price check
     def _on_pc_toggled(self, on: bool) -> None:
@@ -1385,6 +1422,7 @@ class MainWindow(QMainWindow):
             self.pc_name.setText(parsed.lookup_names[0])
             self.pc_price.setText("No exchange price")
             self.pc_icon.clear()
+            self.pc_icon.hide()
             self.pc_details.setText(
                 f"<span style='color:{MUTED}'>Rarity: {parsed.rarity or '?'} · {parsed.item_class or ''}<br>"
                 f"Only Currency-Exchange items (currency, gems, runes, cores, essences, omens…) have prices here. "
@@ -1396,6 +1434,7 @@ class MainWindow(QMainWindow):
         total = it.exalt_value * qty
         icon = self.icons.get(it.image_url)
         self.pc_icon.setPixmap(icon.pixmap(64, 64) if icon else self.windowIcon().pixmap(64, 64))
+        self.pc_icon.show()
         self.pc_name.setText(it.name + (f"  ×{qty}" if qty > 1 else ""))
         self.pc_price.setText(f"{fmt_ex(total)} Ex" if qty > 1 else f"{fmt_ex(it.exalt_value)} Ex")
         max_log_vol = max((math.log1p(max(0.0, i.volume_divine)) for i in self.market.items), default=1.0)

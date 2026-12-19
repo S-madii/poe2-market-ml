@@ -16,3 +16,6 @@ poe2-market-advisor = "poe2_market_ml.main:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+poe2_market_ml = ["domain/*.json", "ui/assets/*.svg"]
