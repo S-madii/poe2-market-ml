@@ -2,22 +2,22 @@
 
 ## Overview
 
-`poe2-market-ml` is a local-first desktop application built around a strict separation between **data ingestion/persistence**, **domain logic (drop estimation, ML forecasting, sell planning)**, and **Qt presentation**.
+`poe2-market-ml` is a local-first desktop application structured under `src/poe2_market_ml/` with a strict separation between **data ingestion/persistence (`data/`)**, **domain logic (`domain/`)**, **OS/platform adapters (`platform/`)**, and **Qt presentation (`ui/`, `main.py`)**.
 
-```
-poe.ninja API ─▶ fetcher.py ─▶ storage.py (SQLite: cache, snapshots, stash, watchlist)
-                                    │
-         ┌──────────────────────────┼──────────────────────────┐
-         ▼                          ▼                          ▼
-   act_mapper.py              ml_engine.py                planner.py
- (Stage filtering)     (Walk-forward HGB + ranking)   (Sell plan, flips, alerts)
-         └──────────────────────────┼──────────────────────────┘
-                                    ▼
-                        app.py + ui_widgets.py (PySide6)
-                     ┌──────────────┴──────────────┐
-                     ▼                             ▼
-           clipboard_watch.py                collector.py
-         (KDE Klipper / Qt Ctrl+C)      (systemd --user hourly)
+```text
+poe.ninja API ─▶ data/fetcher.py ─▶ data/storage.py (SQLite WAL: cache, snapshots, stash, watchlist, shopping_list)
+                                           │
+      ┌────────────────────┬───────────────┼───────────────┬────────────────────┐
+      ▼                    ▼               ▼               ▼                    ▼
+domain/act_mapper.py  domain/ml_engine.py  domain/planner.py  domain/buy_advisor.py  data/icons.py
+(+ drop_rules.json)   (Walk-forward HGB)   (Sell plan/flips)  (BUY DIP / shopping)   (Async .webp)
+      └────────────────────┴───────────────┼───────────────┴────────────────────┘
+                                           ▼
+                            main.py + ui/widgets.py (PySide6)
+                          ┌────────────────┴────────────────┐
+                          ▼                                 ▼
+            platform/clipboard_watch.py            scripts/collector.py
+          (KDE Klipper D-Bus / Qt polling)      (systemd --user hourly timer)
 ```
 
 ---
@@ -26,16 +26,17 @@ poe.ninja API ─▶ fetcher.py ─▶ storage.py (SQLite: cache, snapshots, sta
 
 | Module | Responsibility |
 |---|---|
-| `storage.py` | SQLite (`WAL` mode) persistence for `api_cache` (`20 min` TTL), `snapshots` (`10 min` min interval), `stash`, and `watchlist`. |
-| `fetcher.py` | `PoeNinjaFetcher` queries 12 PoE 2 Currency Exchange categories, normalizes `primaryValue` (Divines) into Exalts & Chaos, and supports `cache_only=True` for instant startup. |
-| `act_mapper.py` | Maps `Act 1`–`Endgame Maps` and character level (`1–100`) to realistic farm weights and rarity caps (`STAGE_VALUE_CAP`). |
-| `ml_engine.py` | `PriceForecaster` trains `HistGradientBoostingRegressor` on 3-day return windows, runs walk-forward validation across recent unseen days, selects optimal shrinkage (`0.25–1.0×`), and gates signals behind `USEFUL_MEAN_GAIN` (`+3%`) and `USEFUL_WORST_FOLD` (`-1%`). |
-| `planner.py` | `plan_sales` orders sellable stash items (respecting `keep_qty`), `find_flips` evaluates Shard/Rune/Essence/Soul Core conversions, and `check_watchlist` enforces `6h` alert cooldowns. |
-| `clipboard_watch.py` | Parses PoE 2 `Ctrl+C` item text (`parse_item_text`) and polls `org.kde.klipper` over D-Bus on Wayland so in-game copying works without window focus. |
-| `icons.py` | `IconCache` asynchronously downloads `.webp` item icons via `QNetworkAccessManager` and caches them in `cache/icons/`. |
-| `collector.py` | CLI & `systemd --user` timer (`poe2-market-collector.timer`) for headless hourly snapshots and `notify-send` alerts. |
-| `desktop_integration.py` | Generates freedesktop `.desktop` entries for application menu and `--tray` login autostart. |
-| `ui_widgets.py` & `app.py` | PySide6 dark theme, `RowModel`/`SortProxy`, `SparklineDelegate`, `BadgeDelegate`, `PriceChart` (`QtCharts`), and `MainWindow` with `DataWorker` (`QThread`). |
+| `data/storage.py` | SQLite (`WAL` mode) persistence for `api_cache` (`20 min` TTL), `snapshots` (`10 min` min interval), `stash`, `watchlist`, and `shopping_list`. |
+| `data/fetcher.py` | `PoeNinjaFetcher` queries 12 PoE 2 Currency Exchange categories, normalizes `primaryValue` (Divines) into Exalts & Chaos, and supports `cache_only=True` for instant startup. |
+| `data/icons.py` | `IconCache` asynchronously downloads `.webp` item icons via `QNetworkAccessManager` and caches them in `cache/icons/`. |
+| `domain/act_mapper.py` & `drop_rules.json` | Maps `Act 1`–`Endgame Maps` and character level (`1–100`) to realistic farm weights and rarity caps (`STAGE_VALUE_CAP`) using externalized JSON rules. |
+| `domain/ml_engine.py` | `PriceForecaster` trains `HistGradientBoostingRegressor` on 3-day return windows, runs walk-forward validation across recent unseen days, selects optimal shrinkage (`0.25–1.0×`), and gates active signals behind `USEFUL_MEAN_GAIN` (`+3%`) and `USEFUL_WORST_FOLD` (`-1%`). |
+| `domain/planner.py` | `plan_sales` orders sellable stash items (respecting `keep_qty`), `find_flips` evaluates Shard/Rune/Essence/Soul Core conversions with `~Gold` fee estimates, and `check_watchlist` enforces `6h` alert cooldowns. |
+| `domain/buy_advisor.py` | Reconstructs 7-day Exalt price curves from sparklines, flags liquid discounts (`STRONG DIP` / `DIP`), and totals `shopping_list` items for 1-click transfer into Goal & Sell Plan. |
+| `platform/clipboard_watch.py` | Parses PoE 2 `Ctrl+C` item text (`parse_item_text`), polling `org.kde.klipper` over D-Bus on KDE Wayland and Qt clipboard polling on X11/Windows/macOS. |
+| `platform/desktop_integration.py` | Generates freedesktop `.desktop` entries for application menu and `--tray` login autostart. |
+| `ui/widgets.py` & `main.py` | PySide6 dark theme, `RowModel`/`SortProxy`, `SparklineDelegate`, `BadgeDelegate`, `PriceChart` (`QtCharts`), and `MainWindow` (7 tabs) driven by `DataWorker` (`QThread`). |
+| `scripts/collector.py` | CLI & `systemd --user` timer (`poe2-market-collector.timer`) for headless hourly snapshots and `notify-send` alerts. |
 
 ---
 

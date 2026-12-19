@@ -43,13 +43,14 @@ def _systemctl(*args: str) -> subprocess.CompletedProcess:
 
 
 def install(league: str) -> str:
+    safe_league = "".join(ch for ch in league if ch not in '"\\\n\r')
     UNIT_DIR.mkdir(parents=True, exist_ok=True)
     py = Path(sys.executable)
     (UNIT_DIR / f"{UNIT}.service").write_text(
         "[Unit]\nDescription=PoE 2 market price snapshot (poe.ninja)\n"
         "After=network-online.target\n\n[Service]\nType=oneshot\n"
         f"WorkingDirectory={APP_DIR}\n"
-        f'ExecStart={py} {APP_DIR / "scripts" / "collector.py"} --league "{league}"\n'
+        f'ExecStart={py} {APP_DIR / "scripts" / "collector.py"} --league "{safe_league}"\n'
     )
     (UNIT_DIR / f"{UNIT}.timer").write_text(
         "[Unit]\nDescription=Hourly PoE 2 market snapshot\n\n[Timer]\n"
