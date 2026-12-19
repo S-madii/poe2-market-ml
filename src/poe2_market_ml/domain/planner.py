@@ -106,6 +106,7 @@ class Flip:
     revenue_ex: float
     liquidity: float
     confidence: str
+    est_gold_fee: int = 0
 
     @property
     def profit_ex(self) -> float:
@@ -114,6 +115,16 @@ class Flip:
     @property
     def roi_pct(self) -> float:
         return (self.profit_ex / self.cost_ex * 100.0) if self.cost_ex > 0 else 0.0
+
+    @property
+    def gold_per_ex_profit(self) -> float:
+        return (self.est_gold_fee / self.profit_ex) if self.profit_ex > 0 else float("inf")
+
+
+def _estimate_gold_fee(input_qty: int, cost_ex: float, kind: str) -> int:
+    """Rough Currency Exchange Gold fee estimate (poe.ninja does not expose exact GGG fees)."""
+    base_per_unit = 150 if "Shard" in kind else 400
+    return int(round(input_qty * base_per_unit + cost_ex * 120))
 
 
 SHARD_RECIPES = {
@@ -183,6 +194,10 @@ def find_flips(items: list[MarketItem], min_profit_ex: float = 0.5, min_roi: flo
                               3 * c.exalt_value, ev, liq(c), "Low - EV estimate"))
 
     for f in flips:
+        if f.est_gold_fee == 0:
+            m = re.match(r"^(\d+)×", f.inputs)
+            qty = int(m.group(1)) if m else 1
+            f.est_gold_fee = _estimate_gold_fee(qty, f.cost_ex, f.kind)
         if f.roi_pct > SUSPICIOUS_ROI:
             f.confidence = "Suspicious - verify recipe in-game"
     good = [f for f in flips if f.profit_ex >= min_profit_ex and f.roi_pct >= min_roi]

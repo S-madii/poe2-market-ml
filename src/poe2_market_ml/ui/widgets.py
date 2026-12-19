@@ -32,6 +32,10 @@ BADGE_COLORS = {
     "TRIGGERED": ("#5a1f1f", "#ff9b9b"),
     "WATCHING": ("#24303f", "#a9c1dd"),
     "OFF": ("#2c2c2c", "#9a9a9a"),
+    "STRONG DIP": ("#154d2b", "#7bf5a8"),
+    "DIP": ("#1f4a31", "#8ff0b5"),
+    "FAIR": ("#24303f", "#a9c1dd"),
+    "HIGH": ("#5a1f1f", "#ff9b9b"),
 }
 
 THEME = f"""

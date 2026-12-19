@@ -9,56 +9,22 @@ Two signals are combined:
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 from poe2_market_ml.data.fetcher import MarketItem
 
-ACTS: dict[str, tuple[int, int]] = {
-    "Act 1 (Lv 1–16)": (1, 16),
-    "Act 2 (Lv 17–32)": (17, 32),
-    "Act 3 (Lv 33–45)": (33, 45),
-    "Act 4 (Lv 46–54)": (46, 54),
-    "Interludes (Lv 55–64)": (55, 64),
-    "Early Maps (Lv 65–74)": (65, 74),
-    "Endgame Maps (Lv 75+)": (75, 100),
-}
+_RULES_PATH = Path(__file__).with_name("drop_rules.json")
+_RULES = json.loads(_RULES_PATH.read_text(encoding="utf-8"))
 
-# Rough "typical valuable drop" ceiling (in Exalts) per stage, used for the rarity proxy
-STAGE_VALUE_CAP = {
-    "Act 1 (Lv 1–16)": 4.0,
-    "Act 2 (Lv 17–32)": 8.0,
-    "Act 3 (Lv 33–45)": 15.0,
-    "Act 4 (Lv 46–54)": 30.0,
-    "Interludes (Lv 55–64)": 60.0,
-    "Early Maps (Lv 65–74)": 250.0,
-    "Endgame Maps (Lv 75+)": 1e9,
+ACTS: dict[str, tuple[int, int]] = {k: (int(v[0]), int(v[1])) for k, v in _RULES["acts"].items()}
+STAGE_VALUE_CAP: dict[str, float] = {k: float(v) for k, v in _RULES["stage_value_cap"].items()}
+CAMPAIGN_CURRENCY: dict[str, tuple[int, float, str]] = {
+    k: (int(v[0]), float(v[1]), str(v[2])) for k, v in _RULES["campaign_currency"].items()
 }
-
-CAMPAIGN_CURRENCY = {
-    # name fragment: (min level, weight, hint)
-    "scroll of wisdom": (1, 1.0, "Everywhere"),
-    "transmutation": (1, 1.25, "Common drop / shards"),
-    "augmentation": (1, 1.2, "Common drop"),
-    "armourer's scrap": (1, 1.2, "Common drop / salvage armour with quality"),
-    "blacksmith's whetstone": (1, 1.2, "Common drop / salvage weapons with quality"),
-    "artificer's": (1, 1.15, "Drop / salvage socketed items"),
-    "glassblower's bauble": (5, 1.0, "Drop / salvage flasks with quality"),
-    "orb of alchemy": (8, 1.1, "Drop (Act 1+)"),
-    "regal": (8, 1.05, "Drop / Regal shards"),
-    "chance": (8, 1.0, "Chance shards from disenchanting uniques"),
-    "lesser jeweller's orb": (10, 1.0, "Drop (Act 1+)"),
-    "exalted orb": (12, 1.1, "Drop (Act 1+)"),
-    "vaal orb": (15, 1.0, "Drop (Act 2+)"),
-    "gemcutter's prism": (15, 0.95, "Drop / salvage gems with quality"),
-    "arcanist's etcher": (15, 0.95, "Drop / salvage with quality"),
-    "chaos orb": (20, 1.05, "Drop (Act 2+)"),
-    "greater jeweller's orb": (40, 0.6, "Rare drop (Act 3+)"),
-    "divine orb": (45, 0.2, "Rare drop (Act 3+)"),
-    "orb of annulment": (40, 0.35, "Rare drop (Act 3+)"),
-}
-
-ENDGAME_ESSENCES = ("hysteria", "horror", "delirium", "insanity", "abyss")
+ENDGAME_ESSENCES: tuple[str, ...] = tuple(_RULES["endgame_essences"])
 STANDARD_RUNE = re.compile(r"^(Lesser |Greater |Perfect )?[A-Z][a-z]+ Rune$")
 
 
