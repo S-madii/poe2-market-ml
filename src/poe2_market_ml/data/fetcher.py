@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any
-from urllib.parse import urlencode
+from functools import cached_property
+from typing import Any, Callable
 
 import httpx
 
@@ -28,6 +29,18 @@ EXCHANGE_CATEGORIES = [
     "Expedition",
     "LineageSupportGems",
 ]
+
+# Network tuning: a few parallel requests keeps a full refresh fast while staying polite to poe.ninja.
+MAX_WORKERS = 4
+MAX_ATTEMPTS = 3
+BACKOFF_BASE_SECONDS = 0.75
+MAX_RETRY_AFTER_SECONDS = 10.0
+RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+REQUEST_TIMEOUT = httpx.Timeout(12.0, connect=6.0)
+
+# Fallback divine-denominated rates used when the Currency category is unavailable.
+FALLBACK_EXALT_DIV = 0.004
+FALLBACK_CHAOS_DIV = 0.048
 
 
 @dataclass
@@ -53,96 +66,158 @@ class MarketData:
     from_network: bool
     errors: list[str]
 
-    @property
+    @cached_property
     def by_id(self) -> dict[str, MarketItem]:
+        """Built once and reused (callers look items up by id very frequently)."""
         return {it.item_id: it for it in self.items}
 
 
-class PoeNinjaFetcher:
-    def __init__(self, db: MarketDatabase) -> None:
-        self.db = db
+def _to_float(value: Any) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
-    def _fetch_category(self, client: httpx.Client, league: str, category: str, force: bool,
-                        cache_only: bool = False) -> tuple[dict[str, Any] | None, bool, str | None]:
-        """Returns (payload, came_from_network, error)."""
-        if cache_only:
-            stale = self.db.get_cached(league, category, max_age_seconds=10**9)
-            if stale is not None:
-                return stale, False, None
-        if not force:
-            cached = self.db.get_cached(league, category)
-            if cached is not None:
-                return cached, False, None
-        url = f"{BASE_URL}?{urlencode({'league': league, 'type': category})}"
-        try:
-            resp = client.get(url)
-            if resp.status_code == 200:
-                data = resp.json()
-                self.db.save_cache(league, category, data)
-                return data, True, None
-            err = f"{category}: HTTP {resp.status_code}"
-        except Exception as exc:  # network down, DNS, timeout ...
-            err = f"{category}: {type(exc).__name__}"
-        stale = self.db.get_cached(league, category, max_age_seconds=10**9)
-        return stale, False, err
+
+def _retry_delay(attempt: int, resp: httpx.Response | None) -> float:
+    if resp is not None:
+        retry_after = resp.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return min(MAX_RETRY_AFTER_SECONDS, max(0.0, float(retry_after)))
+            except ValueError:
+                pass
+    return BACKOFF_BASE_SECONDS * (2 ** attempt)
+
+
+def compute_rates(currency_payload: dict[str, Any] | None) -> dict[str, float]:
+    exalt_div, chaos_div = FALLBACK_EXALT_DIV, FALLBACK_CHAOS_DIV
+    for line in (currency_payload or {}).get("lines", []):
+        pv = _to_float(line.get("primaryValue"))
+        if pv <= 0:
+            continue
+        if line.get("id") == "exalted":
+            exalt_div = pv
+        elif line.get("id") == "chaos":
+            chaos_div = pv
+    return {
+        "exalt_div": exalt_div,
+        "chaos_div": chaos_div,
+        "exalts_per_divine": 1.0 / exalt_div,
+        "chaos_per_divine": 1.0 / chaos_div,
+        "exalts_per_chaos": chaos_div / exalt_div,
+    }
+
+
+def parse_items(raw: dict[str, dict[str, Any]], rates: dict[str, float]) -> list[MarketItem]:
+    exalt_div, chaos_div = rates["exalt_div"], rates["chaos_div"]
+    items: list[MarketItem] = []
+    for cat, payload in raw.items():
+        meta = {m["id"]: m for m in payload.get("items", []) if isinstance(m, dict) and "id" in m}
+        for line in payload.get("lines", []):
+            iid = line.get("id")
+            pv = _to_float(line.get("primaryValue"))
+            if not iid or pv <= 0:
+                continue
+            spark = line.get("sparkline") or {}
+            m = meta.get(iid, {})
+            items.append(
+                MarketItem(
+                    item_id=iid,
+                    name=m.get("name") or iid.replace("-", " ").title(),
+                    category=cat,
+                    primary_value_divine=pv,
+                    exalt_value=pv / exalt_div,
+                    chaos_value=pv / chaos_div,
+                    volume_divine=_to_float(line.get("volumePrimaryValue")),
+                    max_volume_currency=str(line.get("maxVolumeCurrency") or ""),
+                    max_volume_rate=_to_float(line.get("maxVolumeRate")),
+                    total_change_7d=_to_float(spark.get("totalChange")),
+                    sparkline=[float(x) for x in (spark.get("data") or []) if x is not None],
+                    image_url=str(m.get("image") or ""),
+                )
+            )
+    return items
+
+
+class PoeNinjaFetcher:
+    def __init__(
+        self,
+        db: MarketDatabase,
+        transport: httpx.BaseTransport | None = None,
+        max_workers: int = MAX_WORKERS,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.db = db
+        self._transport = transport
+        self._max_workers = max(1, max_workers)
+        self._sleep = sleep
+
+    def _request(self, client: httpx.Client, league: str, category: str) -> tuple[dict[str, Any] | None, str | None]:
+        """GET one category with retry + exponential backoff on transient failures. Returns (payload, error)."""
+        params = {"league": league, "type": category}
+        err = f"{category}: unknown error"
+        for attempt in range(MAX_ATTEMPTS):
+            resp: httpx.Response | None = None
+            try:
+                resp = client.get(BASE_URL, params=params)
+                if resp.status_code == 200:
+                    return resp.json(), None
+                err = f"{category}: HTTP {resp.status_code}"
+                if resp.status_code not in RETRYABLE_STATUS:
+                    return None, err
+            except ValueError:  # bad JSON - retrying will not help
+                return None, f"{category}: invalid JSON"
+            except httpx.HTTPError as exc:  # network down, DNS, timeout ...
+                err = f"{category}: {type(exc).__name__}"
+            if attempt < MAX_ATTEMPTS - 1:
+                self._sleep(_retry_delay(attempt, resp))
+        return None, err
 
     def fetch_all(self, league: str = DEFAULT_LEAGUE, force_refresh: bool = False, cache_only: bool = False) -> MarketData:
         """cache_only=True: return whatever is cached (any age) instantly; only hits the network if nothing is cached."""
+        # One DB round-trip for every category, with its age.
+        cached = self.db.get_cached_many(league, EXCHANGE_CATEGORIES)
+        now = time.time()
         raw: dict[str, dict[str, Any]] = {}
+        to_fetch: list[str] = []
+        for cat in EXCHANGE_CATEGORIES:
+            entry = cached.get(cat)
+            if entry is not None and (cache_only or (not force_refresh and now - entry[0] <= self.db.cache_ttl)):
+                raw[cat] = entry[1]
+            else:
+                to_fetch.append(cat)
+
         errors: list[str] = []
         any_network = False
-        with httpx.Client(timeout=12.0, headers={"User-Agent": USER_AGENT}) as client:
-            for cat in EXCHANGE_CATEGORIES:
-                payload, net, err = self._fetch_category(client, league, cat, force_refresh, cache_only)
-                if err:
-                    errors.append(err)
-                if payload and payload.get("lines"):
+        if to_fetch:
+            with httpx.Client(timeout=REQUEST_TIMEOUT, headers={"User-Agent": USER_AGENT},
+                              transport=self._transport, follow_redirects=True) as client:
+                workers = min(self._max_workers, len(to_fetch))
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="poe-ninja") as pool:
+                    results = list(pool.map(lambda c: (c, *self._request(client, league, c)), to_fetch))
+            fresh: dict[str, dict[str, Any]] = {}
+            for cat, payload, err in results:
+                if payload is not None:
+                    fresh[cat] = payload
                     raw[cat] = payload
-                if net:
                     any_network = True
-                    time.sleep(0.2)  # be gentle with poe.ninja
+                else:
+                    if err:
+                        errors.append(err)
+                    stale = cached.get(cat)  # fall back to stale cache of any age
+                    if stale is not None:
+                        raw[cat] = stale[1]
+            if fresh:
+                self.db.save_cache_many(league, fresh)
 
-        exalt_div, chaos_div = 0.004, 0.048
-        for line in raw.get("Currency", {}).get("lines", []):
-            pv = float(line.get("primaryValue") or 0)
-            if line.get("id") == "exalted" and pv > 0:
-                exalt_div = pv
-            elif line.get("id") == "chaos" and pv > 0:
-                chaos_div = pv
-        rates = {
-            "exalt_div": exalt_div,
-            "chaos_div": chaos_div,
-            "exalts_per_divine": 1.0 / exalt_div,
-            "chaos_per_divine": 1.0 / chaos_div,
-            "exalts_per_chaos": chaos_div / exalt_div,
+        # Keep a stable category order regardless of which categories came from cache vs network.
+        raw = {
+            cat: raw[cat] for cat in EXCHANGE_CATEGORIES
+            if isinstance(raw.get(cat), dict) and raw[cat].get("lines")
         }
-
-        items: list[MarketItem] = []
-        for cat, payload in raw.items():
-            meta = {m["id"]: m for m in payload.get("items", []) if "id" in m}
-            for line in payload.get("lines", []):
-                iid = line.get("id")
-                pv = float(line.get("primaryValue") or 0)
-                if not iid or pv <= 0:
-                    continue
-                spark = line.get("sparkline") or {}
-                m = meta.get(iid, {})
-                items.append(
-                    MarketItem(
-                        item_id=iid,
-                        name=m.get("name", iid.replace("-", " ").title()),
-                        category=cat,
-                        primary_value_divine=pv,
-                        exalt_value=pv / exalt_div,
-                        chaos_value=pv / chaos_div,
-                        volume_divine=float(line.get("volumePrimaryValue") or 0),
-                        max_volume_currency=str(line.get("maxVolumeCurrency") or ""),
-                        max_volume_rate=float(line.get("maxVolumeRate") or 0),
-                        total_change_7d=float(spark.get("totalChange") or 0),
-                        sparkline=[float(x) for x in (spark.get("data") or []) if x is not None],
-                        image_url=str(m.get("image") or ""),
-                    )
-                )
+        rates = compute_rates(raw.get("Currency"))
+        items = parse_items(raw, rates)
 
         if items and (any_network or self.db.last_snapshot_time(league) is None):
             self.db.save_snapshots(

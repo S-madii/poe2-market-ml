@@ -88,16 +88,22 @@ def closes_returns(closes: list[float]) -> list[float]:
     return [(b / a - 1.0) if a > 0 else 0.0 for a, b in zip(closes[:-1], closes[1:])]
 
 
+def _feature_matrix(windows: np.ndarray, item: MarketItem) -> np.ndarray:
+    """Vectorised features for many rolling windows of one item. ``windows`` has shape (n, WINDOW)."""
+    w = np.clip(np.asarray(windows, dtype=float), -TARGET_CLIP, TARGET_CLIP)
+    n = w.shape[0]
+    return np.column_stack([
+        w,                                                         # last WINDOW returns (oldest -> newest)
+        w.mean(axis=1),
+        w.std(axis=1),
+        np.sign(w).sum(axis=1),                                    # streak direction
+        np.full(n, math.log1p(max(0.0, item.volume_divine))),      # liquidity
+        np.full(n, math.log10(max(1e-6, item.exalt_value))),       # price level
+    ])
+
+
 def _features(window: list[float], item: MarketItem) -> list[float]:
-    w = np.clip(np.array(window, dtype=float), -TARGET_CLIP, TARGET_CLIP)
-    return [
-        *w.tolist(),                              # last WINDOW returns (oldest -> newest)
-        float(w.mean()),
-        float(w.std()),
-        float(np.sign(w).sum()),                  # streak direction
-        math.log1p(max(0.0, item.volume_divine)), # liquidity
-        math.log10(max(1e-6, item.exalt_value)),  # price level
-    ]
+    return _feature_matrix(np.asarray(window, dtype=float).reshape(1, -1), item)[0].tolist()
 
 
 class PriceForecaster:
@@ -133,22 +139,26 @@ class PriceForecaster:
         series = self._series(items, local_closes)
         by_id = {it.item_id: it for it in items}
 
-        # Build every sample once, tagged with its age (0 = most recent day of that series)
-        X, y, w, age = [], [], [], []
+        # Build every sample once (vectorised per item), tagged with its age (0 = most recent day of that series)
+        X_parts, y_parts, w_parts, age_parts = [], [], [], []
         for iid, rets in series.items():
-            it = by_id[iid]
             n = len(rets)
-            weight = 0.3 + math.log1p(max(0.0, it.volume_divine))  # trust liquid markets more
-            for t in range(WINDOW, n):
-                X.append(_features(rets[t - WINDOW:t], it))
-                y.append(float(np.clip(rets[t], -TARGET_CLIP, TARGET_CLIP)))
-                w.append(weight)
-                age.append(n - 1 - t)
+            if n <= WINDOW:
+                continue
+            it = by_id[iid]
+            arr = np.asarray(rets, dtype=float)
+            windows = np.lib.stride_tricks.sliding_window_view(arr[:-1], WINDOW)  # rows t-WINDOW..t-1
+            X_parts.append(_feature_matrix(windows, it))
+            y_parts.append(np.clip(arr[WINDOW:], -TARGET_CLIP, TARGET_CLIP))
+            w_parts.append(np.full(n - WINDOW, 0.3 + math.log1p(max(0.0, it.volume_divine))))  # trust liquid markets more
+            age_parts.append(np.arange(n - 1 - WINDOW, -1, -1))
+        y = np.concatenate(y_parts) if y_parts else np.empty(0)
         self.report.samples = len(y)
         if len(y) < MIN_TRAIN_SAMPLES + 30:
             self.report.note = f"Not enough history ({len(y)} samples) - forecasts disabled"
             return self.report
-        X_a, y_a, w_a, age_a = np.array(X), np.array(y), np.array(w), np.array(age)
+        X_a, y_a = np.vstack(X_parts), y
+        w_a, age_a = np.concatenate(w_parts), np.concatenate(age_parts)
 
         # ---- walk-forward validation: fold k tests on age == k, trains only on age > k
         fold_preds: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
@@ -172,8 +182,9 @@ class PriceForecaster:
             return out
 
         # choose the shrink with the best worst-case fold (conservative), tie-break on mean
-        best = max(SHRINKS, key=lambda s: (round(min(gains(s)), 2), float(np.mean(gains(s)))))
-        g = gains(best)
+        gains_by_shrink = {s: gains(s) for s in SHRINKS}
+        best = max(SHRINKS, key=lambda s: (round(min(gains_by_shrink[s]), 2), float(np.mean(gains_by_shrink[s]))))
+        g = gains_by_shrink[best]
         self.report.shrink = best
         self.report.fold_gains = [round(float(x), 2) for x in g]
         p0, y0, w0 = fold_preds[0]
@@ -189,13 +200,10 @@ class PriceForecaster:
         self.model = self._new_model()
         self.model.fit(X_a, y_a, sample_weight=w_a)
         self.report.trained = True
-        ids, feats = [], []
-        for iid, rets in series.items():
-            if len(rets) >= WINDOW:
-                ids.append(iid)
-                feats.append(_features(rets[-WINDOW:], by_id[iid]))
-        if feats:
-            preds = np.clip(self.model.predict(np.array(feats)) * best, -0.35, 0.35)
+        ids = [iid for iid, rets in series.items() if len(rets) >= WINDOW]
+        if ids:
+            feats = np.vstack([_feature_matrix(np.asarray(series[i][-WINDOW:]).reshape(1, -1), by_id[i]) for i in ids])
+            preds = np.clip(self.model.predict(feats) * best, -0.35, 0.35)
             self.forecasts = {i: float(p) for i, p in zip(ids, preds)}
 
         folds_txt = " / ".join(f"{x:+.1f}%" for x in g)

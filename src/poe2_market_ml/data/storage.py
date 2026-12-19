@@ -5,15 +5,16 @@ import json
 import sqlite3
 import time
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator, Mapping
 
 APP_DIR = Path(__file__).resolve().parents[3]
 DB_PATH = APP_DIR / "market_history.db"
 
-CACHE_TTL_SECONDS = 20 * 60          
-SNAPSHOT_MIN_INTERVAL = 10 * 60      
+CACHE_TTL_SECONDS = 20 * 60
+SNAPSHOT_MIN_INTERVAL = 10 * 60
 
 
 @dataclass
@@ -29,7 +30,7 @@ class WatchEntry:
     watch_id: int
     item_id: str
     name: str
-    direction: str          
+    direction: str
     threshold_ex: float
     enabled: bool
     last_triggered_at: int | None
@@ -43,17 +44,29 @@ class ShoppingEntry:
 
 
 class MarketDatabase:
-    def __init__(self, db_path: Path = DB_PATH) -> None:
+    def __init__(self, db_path: Path = DB_PATH, cache_ttl: int = CACHE_TTL_SECONDS) -> None:
         self.db_path = db_path
+        self.cache_ttl = cache_ttl
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Short-lived connection that commits on success, rolls back on error and is always closed.
+
+        (``with sqlite3.connect(...)`` alone only manages the transaction and leaks the handle until GC.)
+        Connections are per call so the DB can be used safely from the UI thread and worker threads.
+        """
         conn = sqlite3.connect(self.db_path, timeout=15)
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+        try:
+            conn.execute("PRAGMA synchronous=NORMAL")  # safe with WAL, far fewer fsyncs
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")  # persistent DB setting - only needs to be set once
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS api_cache (
@@ -79,6 +92,8 @@ class MarketDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_snapshots_item
                     ON snapshots (league, item_id, fetched_at);
+                CREATE INDEX IF NOT EXISTS idx_snapshots_league_time
+                    ON snapshots (league, fetched_at);
                 CREATE TABLE IF NOT EXISTS stash (
                     league TEXT NOT NULL,
                     item_id TEXT NOT NULL,
@@ -108,7 +123,8 @@ class MarketDatabase:
             )
 
     # cache
-    def get_cached(self, league: str, category: str, max_age_seconds: int = CACHE_TTL_SECONDS) -> dict[str, Any] | None:
+    def get_cached(self, league: str, category: str, max_age_seconds: int | None = None) -> dict[str, Any] | None:
+        max_age_seconds = self.cache_ttl if max_age_seconds is None else max_age_seconds
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT fetched_at, payload_json FROM api_cache WHERE league = ? AND category = ?",
@@ -131,7 +147,42 @@ class MarketDatabase:
                     fetched_at = excluded.fetched_at,
                     payload_json = excluded.payload_json
                 """,
-                (league, category, int(time.time()), json.dumps(payload)),
+                (league, category, int(time.time()), json.dumps(payload, separators=(",", ":"))),
+            )
+
+    def get_cached_many(self, league: str, categories: Iterable[str]) -> dict[str, tuple[int, dict[str, Any]]]:
+        """All cached payloads (any age) for the given categories in one query: {category: (fetched_at, payload)}."""
+        cats = list(categories)
+        if not cats:
+            return {}
+        marks = ",".join("?" * len(cats))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT category, fetched_at, payload_json FROM api_cache WHERE league = ? AND category IN ({marks})",
+                (league, *cats),
+            ).fetchall()
+        out: dict[str, tuple[int, dict[str, Any]]] = {}
+        for cat, fetched_at, payload_json in rows:
+            try:
+                out[cat] = (int(fetched_at), json.loads(payload_json))
+            except json.JSONDecodeError:
+                continue  # corrupt row - treat as not cached
+        return out
+
+    def save_cache_many(self, league: str, payloads: Mapping[str, dict[str, Any]]) -> None:
+        if not payloads:
+            return
+        now = int(time.time())
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO api_cache (league, category, fetched_at, payload_json)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(league, category) DO UPDATE SET
+                    fetched_at = excluded.fetched_at,
+                    payload_json = excluded.payload_json
+                """,
+                [(league, cat, now, json.dumps(p, separators=(",", ":"))) for cat, p in payloads.items()],
             )
 
     def get_last_fetch_time(self, league: str) -> int | None:
@@ -152,7 +203,7 @@ class MarketDatabase:
         if last and now - last < SNAPSHOT_MIN_INTERVAL:
             return False
         payload = [
-            (now, league, cat, iid, name, pv, ev, cv, vol, ch, json.dumps(sp))
+            (now, league, cat, iid, name, pv, ev, cv, vol, ch, json.dumps(sp, separators=(",", ":")))
             for (cat, iid, name, pv, ev, cv, vol, ch, sp) in rows
         ]
         if not payload:
@@ -188,19 +239,31 @@ class MarketDatabase:
         return [(int(t), float(v)) for t, v in rows]
 
     def get_daily_closes(self, league: str) -> dict[str, list[float]]:
-        """Last primary (divine) value per item per calendar day, ordered oldest -> newest."""
+        """Last primary (divine) value per item per calendar day, ordered oldest -> newest.
+
+        The "last row of each day" reduction runs inside SQLite so we only pull one row per item-day
+        instead of every hourly snapshot.
+        """
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT item_id, date(fetched_at, 'unixepoch') AS d, primary_value, fetched_at
-                FROM snapshots WHERE league = ? ORDER BY item_id, fetched_at
+                SELECT s.item_id, date(s.fetched_at, 'unixepoch') AS d, s.primary_value
+                FROM snapshots AS s
+                JOIN (
+                    SELECT item_id, MAX(fetched_at) AS last_at
+                    FROM snapshots
+                    WHERE league = ?
+                    GROUP BY item_id, date(fetched_at, 'unixepoch')
+                ) AS last ON s.item_id = last.item_id AND s.fetched_at = last.last_at
+                WHERE s.league = ?
+                ORDER BY s.item_id, s.fetched_at, s.id
                 """,
-                (league,),
+                (league, league),
             ).fetchall()
         per_item: dict[str, dict[str, float]] = defaultdict(dict)
-        for item_id, day, pv, _ in rows:
-            per_item[item_id][day] = float(pv)  # later rows overwrite -> close of day
-        return {iid: [days[d] for d in sorted(days)] for iid, days in per_item.items()}
+        for item_id, day, pv in rows:
+            per_item[item_id][day] = float(pv)  # dict keeps insertion (chronological) order
+        return {iid: list(days.values()) for iid, days in per_item.items()}
 
     # stash
     def get_stash(self, league: str) -> list[StashEntry]:
@@ -226,10 +289,33 @@ class MarketDatabase:
             )
 
     def add_to_stash(self, league: str, item_id: str, name: str, add_qty: int) -> None:
+        """Atomically add (or subtract) units; never drops below 0 and keeps the existing keep_qty."""
         with self._connect() as conn:
-            row = conn.execute("SELECT qty FROM stash WHERE league = ? AND item_id = ?", (league, item_id)).fetchone()
-        current = int(row[0]) if row else 0
-        self.upsert_stash(league, item_id, name, current + add_qty)
+            conn.execute(
+                """
+                INSERT INTO stash (league, item_id, name, qty, keep_qty) VALUES (?, ?, ?, MAX(0, ?), 0)
+                ON CONFLICT(league, item_id) DO UPDATE SET name = excluded.name,
+                    qty = MAX(0, stash.qty + ?)
+                """,
+                (league, item_id, name, add_qty, add_qty),
+            )
+
+    def set_keep_many(self, league: str, keep_by_item: Mapping[str, int]) -> int:
+        """Bulk-update keep_qty (clamped to 0..qty) in a single transaction. Returns rows changed."""
+        if not keep_by_item:
+            return 0
+        with self._connect() as conn:
+            cur = conn.executemany(
+                "UPDATE stash SET keep_qty = MAX(0, MIN(qty, ?)) WHERE league = ? AND item_id = ?",
+                [(int(k), league, iid) for iid, k in keep_by_item.items()],
+            )
+            return cur.rowcount
+
+    def reset_keep(self, league: str) -> int:
+        with self._connect() as conn:
+            return conn.execute(
+                "UPDATE stash SET keep_qty = 0 WHERE league = ? AND keep_qty != 0", (league,)
+            ).rowcount
 
     def delete_stash(self, league: str, item_id: str) -> None:
         with self._connect() as conn:
@@ -280,6 +366,18 @@ class MarketDatabase:
                 ON CONFLICT(league, item_id) DO UPDATE SET name = excluded.name, qty = excluded.qty
                 """,
                 (league, item_id, name, max(1, qty)),
+            )
+
+    def add_to_shopping(self, league: str, item_id: str, name: str, add_qty: int = 1) -> None:
+        """Atomically increment a shopping-list entry (created with qty >= 1)."""
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO shopping_list (league, item_id, name, qty) VALUES (?, ?, ?, MAX(1, ?))
+                ON CONFLICT(league, item_id) DO UPDATE SET name = excluded.name,
+                    qty = MAX(1, shopping_list.qty + ?)
+                """,
+                (league, item_id, name, add_qty, add_qty),
             )
 
     def delete_shopping(self, league: str, item_id: str) -> None:

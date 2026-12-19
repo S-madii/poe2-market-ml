@@ -26,8 +26,8 @@ domain/act_mapper.py  domain/ml_engine.py  domain/planner.py  domain/buy_advisor
 
 | Module | Responsibility |
 |---|---|
-| `data/storage.py` | SQLite (`WAL` mode) persistence for `api_cache` (`20 min` TTL), `snapshots` (`10 min` min interval), `stash`, `watchlist`, and `shopping_list`. |
-| `data/fetcher.py` | `PoeNinjaFetcher` queries 12 PoE 2 Currency Exchange categories, normalizes `primaryValue` (Divines) into Exalts & Chaos, and supports `cache_only=True` for instant startup. |
+| `data/storage.py` | SQLite (`WAL` mode, `synchronous=NORMAL`) persistence for `api_cache` (`20 min` TTL), `snapshots` (`10 min` min interval), `stash`, `watchlist`, and `shopping_list`. Short-lived, always-closed connections per call (thread-safe); batched cache reads/writes; atomic stash/shopping increments; daily closes reduced inside SQLite. |
+| `data/fetcher.py` | `PoeNinjaFetcher` queries 12 PoE 2 Currency Exchange categories, normalizes `primaryValue` (Divines) into Exalts & Chaos, and supports `cache_only=True` for instant startup. Cache is read in one query; only stale/missing categories hit the network, fetched in parallel (`4` workers) with retry + exponential backoff on `429`/`5xx`/timeouts (honours `Retry-After`), falling back to stale cache on failure. |
 | `data/icons.py` | `IconCache` asynchronously downloads `.webp` item icons via `QNetworkAccessManager` and caches them in `cache/icons/`. |
 | `domain/act_mapper.py` & `drop_rules.json` | Maps `Act 1`–`Endgame Maps` and character level (`1–100`) to realistic farm weights and rarity caps (`STAGE_VALUE_CAP`) using externalized JSON rules. |
 | `domain/ml_engine.py` | `PriceForecaster` trains `HistGradientBoostingRegressor` on 3-day return windows, runs walk-forward validation across recent unseen days, selects optimal shrinkage (`0.25–1.0×`), and gates active signals behind `USEFUL_MEAN_GAIN` (`+3%`) and `USEFUL_WORST_FOLD` (`-1%`). |
@@ -43,5 +43,5 @@ domain/act_mapper.py  domain/ml_engine.py  domain/planner.py  domain/buy_advisor
 ## Threading & Responsiveness
 
 - **Startup:** `MainWindow` immediately loads `cache_only=True` on `DataWorker` so the UI populates in `< 1s`, then triggers a background refresh if cached data is older than `20 min`.
-- **Network & ML:** All HTTP calls (`httpx`) and `scikit-learn` training run inside `DataWorker` (`QThread`); the UI thread never blocks.
+- **Network & ML:** All HTTP calls (`httpx`) and `scikit-learn` training run inside `DataWorker` (`QThread`); the UI thread never blocks. Category requests run on a small thread pool inside the worker, and ML features are built with vectorised NumPy sliding windows.
 - **Shutdown:** `MainWindow.closeEvent` saves `QSettings` and either hides to `QSystemTrayIcon` or waits cleanly for `DataWorker` before exiting.

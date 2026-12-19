@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import math
 import shutil
 import subprocess
 import sys
@@ -661,8 +662,7 @@ class MainWindow(QMainWindow):
         opp: BuyOpportunity | None = self.buy_proxy.data(proxy_idx, OBJ_ROLE)
         if not opp:
             return
-        existing = {e.item_id: e.qty for e in self.db.get_shopping_list(self.league)}
-        self.db.upsert_shopping(self.league, opp.item.item_id, opp.item.name, existing.get(opp.item.item_id, 0) + 1)
+        self.db.add_to_shopping(self.league, opp.item.item_id, opp.item.name, 1)
         self.refresh_shopping()
         self.statusBar().showMessage(f"Added 1× {opp.item.name} to Shopping List")
 
@@ -672,8 +672,7 @@ class MainWindow(QMainWindow):
         if not it:
             self.statusBar().showMessage(f"Unknown item: {name!r} - pick one from the list")
             return
-        existing = {e.item_id: e.qty for e in self.db.get_shopping_list(self.league)}
-        self.db.upsert_shopping(self.league, it.item_id, it.name, existing.get(it.item_id, 0) + self.shop_qty.value())
+        self.db.add_to_shopping(self.league, it.item_id, it.name, self.shop_qty.value())
         self.shop_item.setEditText("")
         self.shop_qty.setValue(1)
         self.refresh_shopping()
@@ -1249,20 +1248,13 @@ class MainWindow(QMainWindow):
             "Vaal Orb": 2,
             "Greater Jeweller's Orb": 1,
         }
-        updated = 0
-        for e in self.db.get_stash(self.league):
-            target = reserves.get(e.name)
-            if target:
-                keep = min(e.qty, target)
-                self.db.upsert_stash(self.league, e.item_id, e.name, e.qty, keep)
-                updated += 1
+        keep_by_item = {e.item_id: reserves[e.name] for e in self.db.get_stash(self.league) if reserves.get(e.name)}
+        updated = self.db.set_keep_many(self.league, keep_by_item)
         self.refresh_stash()
         self.statusBar().showMessage(f"Applied suggested Keep reserves to {updated} crafting items")
 
     def _reset_keep(self) -> None:
-        for e in self.db.get_stash(self.league):
-            if e.keep_qty != 0:
-                self.db.upsert_stash(self.league, e.item_id, e.name, e.qty, 0)
+        self.db.reset_keep(self.league)
         self.refresh_stash()
         self.statusBar().showMessage("Reset all Keep amounts to 0")
 
@@ -1406,7 +1398,7 @@ class MainWindow(QMainWindow):
         self.pc_icon.setPixmap(icon.pixmap(64, 64) if icon else self.windowIcon().pixmap(64, 64))
         self.pc_name.setText(it.name + (f"  ×{qty}" if qty > 1 else ""))
         self.pc_price.setText(f"{fmt_ex(total)} Ex" if qty > 1 else f"{fmt_ex(it.exalt_value)} Ex")
-        max_log_vol = max((__import__('math').log1p(max(0.0, i.volume_divine)) for i in self.market.items), default=1.0)
+        max_log_vol = max((math.log1p(max(0.0, i.volume_divine)) for i in self.market.items), default=1.0)
         liq = liquidity_score(it, max_log_vol)
         fc = self.forecaster.forecast_pct(it.item_id)
         self.pc_details.setText(
