@@ -12,7 +12,7 @@ import logging.handlers
 import re
 from pathlib import Path
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
 
 KNOWN_LEAGUES = [
     "Conquerors of Wraeclast",
@@ -45,6 +45,11 @@ SNAPSHOT_MIN_INTERVAL_SECONDS = 10 * 60
 SNAPSHOT_RETENTION_DAYS = 90
 ALERT_COOLDOWN_SECONDS = 6 * 3600
 MIN_FORCED_REFRESH_INTERVAL_SECONDS = 60
+# UI-side watchdog: if a background load has not reported back in this long,
+# the UI says so instead of staying on "Loading…" forever. The worker thread
+# itself is never killed (unsafe); Retry may start a fresh load once the old
+# one is confirmed finished (see MainWindow.load_market).
+WORKER_TIMEOUT_SECONDS = 60
 MAX_ICON_BYTES = 512 * 1024
 ICON_CACHE_MAX_BYTES = 200 * 1024 * 1024
 ICON_ALLOWED_HOSTS = {"assets.poe.ninja", "web.poecdn.com"}

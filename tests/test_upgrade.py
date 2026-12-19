@@ -14,9 +14,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from poe2_market_ml.config import is_known_league, validate_league
+from poe2_market_ml.config import WORKER_TIMEOUT_SECONDS, is_known_league, validate_league
 from poe2_market_ml.data.fetcher import (
+    MarketData,
     MarketItem,
+    PoeNinjaFetcher,
     compute_rates,
     parse_items,
     validate_payload,
@@ -259,6 +261,138 @@ class DropRulesTests(unittest.TestCase):
         del bad2["campaign_currency"]
         with self.assertRaises(ValueError):
             validate_drop_rules(bad2)
+
+
+class StuckLoadingTests(unittest.TestCase):
+    """0.3.1 stuck-loading fix: worker stage logging, cached fallback,
+    empty fresh fetch must not overwrite good cache, watchdog timeout."""
+
+    def _currency_payload(self):
+        lines = [
+            {"id": "exalted", "primaryValue": 0.004, "volumePrimaryValue": 100.0,
+             "maxVolumeCurrency": "exalted", "maxVolumeRate": 1.0,
+             "sparkline": {"data": [0.0, 1.0, 2.0], "totalChange": 2.0}},
+            {"id": "chaos", "primaryValue": 0.048, "volumePrimaryValue": 500.0,
+             "maxVolumeCurrency": "chaos", "maxVolumeRate": 1.0,
+             "sparkline": {"data": [0.0, -1.0, 1.0], "totalChange": 1.0}},
+        ]
+        items = [
+            {"id": "exalted", "name": "Exalted Orb", "image": ""},
+            {"id": "chaos", "name": "Chaos Orb", "image": ""},
+        ]
+        return {"lines": lines, "items": items}
+
+    def _seed_cache(self, db, league="L"):
+        db.save_cache_many(league, {"Currency": self._currency_payload()})
+
+    def _qt_app(self):
+        from PySide6.QtCore import QCoreApplication
+        app = QCoreApplication.instance()
+        return app or QCoreApplication([])
+
+    def test_cached_fallback_returns_items_without_network(self):
+        from poe2_market_ml.worker import load_cached_market
+        db = _db()
+        self._seed_cache(db)
+        market = load_cached_market(db, "L")
+        self.assertIsNotNone(market)
+        self.assertEqual(len(market.items), 2)
+        self.assertFalse(market.from_network)
+        self.assertTrue(market.rates_live)
+        self.assertIn("cached", market.errors[0].lower())
+
+    def test_cached_fallback_returns_none_when_cache_empty(self):
+        from poe2_market_ml.worker import load_cached_market
+        self.assertIsNone(load_cached_market(_db(), "L"))
+
+    def test_worker_emits_failed_not_hangs_on_zero_items_with_no_cache(self):
+        from poe2_market_ml.worker import DataWorker
+        from unittest import mock
+        self._qt_app()
+        db = _db()
+        empty = MarketData(items=[], rates={"exalt_div": 0.004, "chaos_div": 0.048,
+                                           "exalts_per_divine": 250.0, "chaos_per_divine": 20.8,
+                                           "exalts_per_chaos": 12.0},
+                           from_network=True, errors=["Currency: HTTP 404"])
+        fake = mock.Mock()
+        fake.fetch_all.return_value = empty
+        done, failed = [], []
+        with mock.patch("poe2_market_ml.worker.PoeNinjaFetcher", return_value=fake):
+            worker = DataWorker("L", force=True, seq=1)
+            worker.done.connect(done.append)
+            worker.failed.connect(failed.append)
+            worker.run()  # run() directly: synchronous, no event loop needed
+        self.assertEqual(done, [])
+        self.assertEqual(len(failed), 1)
+        self.assertIn("No data returned", failed[0])
+
+    def test_worker_uses_cached_fallback_when_fresh_fetch_is_empty(self):
+        from poe2_market_ml.worker import DataWorker
+        from unittest import mock
+        self._qt_app()
+        db = _db()
+        self._seed_cache(db)
+        empty = MarketData(items=[], rates={"exalt_div": 0.004, "chaos_div": 0.048,
+                                           "exalts_per_divine": 250.0, "chaos_per_divine": 20.8,
+                                           "exalts_per_chaos": 12.0},
+                           from_network=True, errors=["Currency: HTTP 404"])
+        fake = mock.Mock()
+        fake.fetch_all.return_value = empty
+        done, failed = [], []
+        # DataWorker creates its own MarketDatabase(); point it at the seeded
+        # DB by patching the worker module's MarketDatabase too.
+        with mock.patch("poe2_market_ml.worker.PoeNinjaFetcher", return_value=fake), \
+                mock.patch("poe2_market_ml.worker.MarketDatabase", return_value=db):
+            worker = DataWorker("L", force=True, seq=2)
+            worker.done.connect(done.append)
+            worker.failed.connect(failed.append)
+            worker.run()
+        self.assertEqual(failed, [])
+        self.assertEqual(len(done), 1)
+        self.assertEqual(len(done[0].market.items), 2)
+        self.assertFalse(done[0].market.from_network)
+
+    def test_worker_logs_each_stage(self):
+        from poe2_market_ml.worker import DataWorker
+        from unittest import mock
+        self._qt_app()
+        db = _db()
+        self._seed_cache(db)
+        rates, _fb, _live = compute_rates(self._currency_payload())
+        market = MarketData(items=[_item("exalted", "Exalted Orb", "Currency", 250.0),
+                                   _item("chaos", "Chaos Orb", "Currency", 12.0)],
+                            rates=rates, from_network=False, errors=[])
+        fake = mock.Mock()
+        fake.fetch_all.return_value = market
+        done = []
+        with mock.patch("poe2_market_ml.worker.PoeNinjaFetcher", return_value=fake), \
+                mock.patch("poe2_market_ml.worker.MarketDatabase", return_value=db), \
+                self.assertLogs("poe2_market_ml.worker", level="INFO") as logs:
+            worker = DataWorker("L", force=False, cache_only=True, seq=3)
+            worker.done.connect(done.append)
+            worker.run()
+        self.assertEqual(len(done), 1)
+        text = "\n".join(logs.output)
+        for stage in ("worker #3 started", "fetch finished", "train finished", "emitting done"):
+            self.assertIn(stage, text)
+
+    def test_fetcher_does_not_overwrite_good_cache_with_empty_lines(self):
+        import httpx
+        db = _db()
+        self._seed_cache(db, league="Test League")
+
+        def handler(request):
+            return httpx.Response(200, json={"lines": [], "items": []})
+
+        fetcher = PoeNinjaFetcher(db, transport=httpx.MockTransport(handler))
+        market = fetcher.fetch_all("Test League", force_refresh=True)
+        # Stale cache survived the empty blip instead of being overwritten.
+        self.assertEqual(len(market.items), 2)
+        cached = db.get_cached_many("Test League", ["Currency"])
+        self.assertEqual(len(cached["Currency"][1]["lines"]), 2)
+
+    def test_watchdog_timeout_is_sixty_seconds(self):
+        self.assertEqual(WORKER_TIMEOUT_SECONDS, 60)
 
 
 if __name__ == "__main__":
