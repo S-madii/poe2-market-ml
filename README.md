@@ -14,7 +14,7 @@ A standalone **Path of Exile 2** desktop companion (no in-game overlay, does not
 - **Walk-Forward ML Price Forecaster:** Trains a `HistGradientBoostingRegressor` (`scikit-learn`) on daily returns and validates it walk-forward against a flat baseline with automatic shrinkage. Forecast badges (`SELL NOW` / `HOLD`) only activate when the model beats the baseline on unseen days.
 - **Flip Finder (with `~Gold` Fee Estimates):** Scans live prices for profitable `10 → 1` Shard-to-Orb conversions, `3 → 1` Reforging Bench Rune upgrades, and Essence / Soul Core reroll EVs alongside estimated Currency Exchange Gold fees.
 - **Watchlist & Desktop Alerts:** Set price thresholds (`rises above` / `drops below`) with desktop notifications (`6h` cooldown).
-- **`Ctrl+C` In-Game Price Check:** Hover any Currency-Exchange item in PoE 2 and press `Ctrl+C` to see its Exalt/Chaos value, 7d trend, and 1-click **Add to stash** (uses KDE Klipper over D-Bus on Wayland, plus cross-platform Qt clipboard polling on X11/Windows/macOS).
+- **`Ctrl+C` In-Game Price Check:** Hover any Currency-Exchange item in PoE 2 and press `Ctrl+C` to see its Exalt/Chaos value, 7d trend, and 1-click **Add to stash** (uses KDE Klipper over D-Bus on Wayland, plus cross-platform Qt clipboard polling on X11/Windows/macOS). **New** : Now items can be automatically added to your stash.
 - **Hourly Background Collector:** Optional `systemd --user` timer (`scripts/collector.py`) that logs hourly snapshots for long-term charts and fires watchlist alerts while the app is closed.
 
 ---
