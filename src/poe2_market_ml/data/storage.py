@@ -12,8 +12,8 @@ from typing import Any, Iterable
 APP_DIR = Path(__file__).resolve().parents[3]
 DB_PATH = APP_DIR / "market_history.db"
 
-CACHE_TTL_SECONDS = 20 * 60          # never hit poe.ninja more than every 20 min per category
-SNAPSHOT_MIN_INTERVAL = 10 * 60      # do not store duplicate snapshots closer than 10 min
+CACHE_TTL_SECONDS = 20 * 60          
+SNAPSHOT_MIN_INTERVAL = 10 * 60      
 
 
 @dataclass
@@ -29,7 +29,7 @@ class WatchEntry:
     watch_id: int
     item_id: str
     name: str
-    direction: str          # "above" | "below"
+    direction: str          
     threshold_ex: float
     enabled: bool
     last_triggered_at: int | None
@@ -40,7 +40,6 @@ class MarketDatabase:
         self.db_path = db_path
         self._init_db()
 
-    # ------------------------------------------------------------------ setup
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=15)
         conn.execute("PRAGMA journal_mode=WAL")
@@ -94,7 +93,7 @@ class MarketDatabase:
                 """
             )
 
-    # ------------------------------------------------------------------ cache
+    # cache
     def get_cached(self, league: str, category: str, max_age_seconds: int = CACHE_TTL_SECONDS) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
@@ -126,7 +125,7 @@ class MarketDatabase:
             row = conn.execute("SELECT MAX(fetched_at) FROM api_cache WHERE league = ?", (league,)).fetchone()
         return int(row[0]) if row and row[0] else None
 
-    # -------------------------------------------------------------- snapshots
+    # snapshots
     def last_snapshot_time(self, league: str) -> int | None:
         with self._connect() as conn:
             row = conn.execute("SELECT MAX(fetched_at) FROM snapshots WHERE league = ?", (league,)).fetchone()
@@ -189,7 +188,7 @@ class MarketDatabase:
             per_item[item_id][day] = float(pv)  # later rows overwrite -> close of day
         return {iid: [days[d] for d in sorted(days)] for iid, days in per_item.items()}
 
-    # ------------------------------------------------------------------ stash
+    # stash
     def get_stash(self, league: str) -> list[StashEntry]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -222,7 +221,7 @@ class MarketDatabase:
         with self._connect() as conn:
             conn.execute("DELETE FROM stash WHERE league = ? AND item_id = ?", (league, item_id))
 
-    # -------------------------------------------------------------- watchlist
+    # watchlist
     def get_watchlist(self, league: str) -> list[WatchEntry]:
         with self._connect() as conn:
             rows = conn.execute(
