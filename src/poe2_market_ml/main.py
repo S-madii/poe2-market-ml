@@ -44,8 +44,10 @@ from poe2_market_ml.config import (
     DEFAULT_LEAGUE,
     KNOWN_LEAGUES,
     MIN_FORCED_REFRESH_INTERVAL_SECONDS,
+    ML_TRAIN_TIMEOUT_SECONDS,
     WORKER_TIMEOUT_SECONDS,
     is_known_league,
+    ml_enabled,
     setup_logging,
     validate_league,
 )
@@ -74,13 +76,47 @@ from poe2_market_ml.ui.widgets import (
     liq_color,
     pct_color,
 )
-from poe2_market_ml.worker import DataWorker, LoadResult
+from poe2_market_ml.worker import DataWorker, LoadResult, MLWorker
 
 import sys as _sys
 _sys.path.insert(0, str(APP_DIR / "scripts"))
 import collector
 
 log = setup_logging()
+
+# Stash table columns (must match _build_stash_tab header order):
+# 0 Item / 1 Qty / 2 Keep / 3 Each (Ex) / 4 Total (Ex) / 5 Forecast / 6 remove.
+STASH_SORT_COLUMNS = ("Item", "Qty", "Keep", "Each (Ex)", "Total (Ex)", "Forecast")
+
+
+def sort_stash_entries(entries, prices: dict, forecasts: dict, col: int, order) -> list:
+    """Sort stash entries for display — the table is re-rendered from the
+    sorted entries, never by QTableWidget.sortItems() moving cell widgets
+    around (that would detach the Qty/Keep spinboxes from their rows).
+
+    prices: item_id -> Exalt value; forecasts: item_id -> forecast %.
+    order is a Qt.SortOrder; numeric columns sort descending on a first
+    click is handled by the caller (_on_stash_sort), this function just
+    applies the given order.
+    """
+    from PySide6.QtCore import Qt as _Qt
+
+    def key(e):
+        if col == 0:
+            return e.name.lower()
+        if col == 1:
+            return e.qty
+        if col == 2:
+            return e.keep_qty
+        if col == 3:
+            return prices.get(e.item_id, 0.0)
+        if col == 4:
+            return prices.get(e.item_id, 0.0) * e.qty
+        if col == 5:
+            return forecasts.get(e.item_id, 0.0)
+        return e.name.lower()
+
+    return sorted(entries, key=key, reverse=(order == _Qt.DescendingOrder))
 
 
 # ================================================================= main window
@@ -119,11 +155,29 @@ class MainWindow(QMainWindow):
         self._load_watchdog = QTimer(self)
         self._load_watchdog.setSingleShot(True)
         self._load_watchdog.timeout.connect(self._on_load_timeout)
+        # ML training (0.3.2): runs after the data load, on its own thread.
+        # Prices must never wait for it, so it has its own worker, timeout
+        # and "pending retrain" flag instead of sharing the load watchdog.
+        self._ml_worker: MLWorker | None = None
+        self._ml_training = False
+        self._ml_pending = False
+        self._ml_pending_items: list = []
+        self._ml_seq = 0
+        self._last_load_res: LoadResult | None = None
+        self._ml_timeout = QTimer(self)
+        self._ml_timeout.setSingleShot(True)
+        self._ml_timeout.timeout.connect(self._on_ml_timeout)
         self.selected_item: MarketItem | None = None
         self.last_parsed: ParsedItem | None = None
         self.last_parsed_item: MarketItem | None = None
         self._really_quit = False
         self._stash_loading = False
+        # Stash sort (0.3.2): get_stash() returns name order, so the default
+        # sort is Item ascending. Clicking a header sorts the underlying
+        # entries and re-renders; see sort_stash_entries().
+        from PySide6.QtCore import Qt as _Qt
+        self._stash_sort_col = 0
+        self._stash_sort_order = _Qt.AscendingOrder
 
         self._build_ui()
         self._build_tray()
@@ -307,10 +361,15 @@ class MainWindow(QMainWindow):
         self.adv_search.setClearButtonEnabled(True)
         self.adv_liquid = QCheckBox("Hide illiquid")
         self.adv_liquid.setChecked(True)
+        self.adv_details = QCheckBox("Details")
+        self.adv_details.setChecked(True)
+        self.adv_details.setToolTip("Show or hide the item detail panel — hiding it gives the table the full width")
+        self.adv_details.toggled.connect(self._toggle_adv_details)
         bar.addWidget(subtle("Category", wrap=False))
         bar.addWidget(self.adv_cat)
         bar.addWidget(self.adv_search, stretch=1)
         bar.addWidget(self.adv_liquid)
+        bar.addWidget(self.adv_details)
         lay.addLayout(bar)
         self.adv_hint = subtle("")
         lay.addWidget(self.adv_hint)
@@ -319,7 +378,7 @@ class MainWindow(QMainWindow):
         # squeezed the Item column to ~55px and names rendered blank. The
         # category is in the filter above and in each row's tooltip.
         self.adv_model = RowModel([
-            Col("rank", "#", "num"),
+            Col("rank", "#", "num", tooltip="Position in the current sort — 1 is the top row shown"),
             Col("name", "Item", "name"),
             Col("action", "Signal", "badge", tooltip="SELL NOW / HOLD only appear when the ML model beats the baseline"),
             Col("ex", "Ex", "num", fmt_ex),
@@ -331,14 +390,24 @@ class MainWindow(QMainWindow):
             Col("units", "Goal", "num", lambda v: f"{v:.1f}×" if v < 1e6 else "—",
                 tooltip="How many you need to sell to reach your goal"),
         ], self.icons)
-        self.adv_view, self.adv_proxy = make_view(self.adv_model, spark_cols=(5,), badge_cols=(2,))
+        # Fixed widths for every compact column (0.3.2): ResizeToContents
+        # let the numeric columns grow with their widest value and squeeze
+        # the Item column until names elided ("Soul Core of Qu…") at
+        # ordinary window widths. Fixed caps leave the rest to Item.
+        # Columns: 0 # / 1 Item (stretch) / 2 Signal / 3 Ex / 4 Ch /
+        # 5 7d spark / 6 7d % / 7 24h / 8 Liq / 9 Goal. Fixed total ≈ 580px,
+        # so Item gets ~280px at 1280px window width and ~440px at 1600px.
+        self.adv_view, self.adv_proxy = make_view(
+            self.adv_model, spark_cols=(5,), badge_cols=(2,), rank_col=0,
+            fixed_widths={0: 40, 2: 92, 3: 64, 4: 64, 6: 68, 7: 68, 8: 52, 9: 68})
         set_empty_hint(self.adv_view, "Loading prices from poe.ninja…")
         self.adv_view.selectionModel().selectionChanged.connect(self._on_adv_selected)
         self.adv_view.doubleClicked.connect(lambda _: self._add_selected_to_stash())
+        self.adv_view.horizontalHeader().sortIndicatorChanged.connect(self._on_adv_sort_changed)
 
         # detail panel
         detail, d = card(margins=(16, 14, 16, 14))
-        detail.setMinimumWidth(360)
+        detail.setMinimumWidth(280)
         top = QHBoxLayout()
         self.det_icon = QLabel()
         self.det_icon.setFixedSize(52, 52)
@@ -384,12 +453,20 @@ class MainWindow(QMainWindow):
             btns.addWidget(b)
         d.addLayout(btns)
 
+        # The detail panel used to be fixed at 360px minimum with a
+        # 1030/380 split, squeezing the table with no way to reclaim room.
+        # It is now in a collapsible splitter the user can drag, plus the
+        # "Details" checkbox in the bar above hides it entirely.
+        self.adv_detail = detail
         split = QSplitter(Qt.Horizontal)
         split.addWidget(self.adv_view)
         split.addWidget(detail)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 1)
-        split.setSizes([1030, 380])
+        split.setHandleWidth(6)
+        split.setCollapsible(1, True)
+        split.setSizes([900, 340])
+        self.adv_split = split
         lay.addWidget(split, stretch=1)
 
         self.adv_cat.currentTextChanged.connect(self.refresh_advisor)
@@ -452,6 +529,12 @@ class MainWindow(QMainWindow):
         sh.setSectionResizeMode(0, QHeaderView.Stretch)
         sh.setSectionResizeMode(6, QHeaderView.Fixed)  # room for the ✕ button
         self.stash_table.setColumnWidth(6, 46)
+        # Sorting (0.3.2): the Advisor/Flip/Buy lists sort, the stash list
+        # did not — clicking a header did nothing. Sort the entries and
+        # re-render; never QTableWidget.sortItems(), which moves cell
+        # widgets (Qty/Keep spinboxes) away from their rows.
+        sh.setSortIndicatorShown(True)
+        sh.sectionClicked.connect(self._on_stash_sort)
         set_empty_hint(self.stash_table, "Your stash is empty.\nAdd items above, or Ctrl+C them in-game.")
         l.addWidget(self.stash_table, stretch=1)
         lay.addWidget(left, stretch=3)
@@ -1052,6 +1135,15 @@ class MainWindow(QMainWindow):
         geo = s.value("geometry")
         if geo is not None:
             self.restoreGeometry(geo)
+        if hasattr(self, "adv_details"):
+            self.adv_details.setChecked(s.value("show_details", True, type=bool))
+        self._stash_sort_col = max(0, min(5, int(s.value("stash_sort_col", 0))))
+        self._stash_sort_order = (Qt.DescendingOrder if int(s.value("stash_sort_desc", 0))
+                                  else Qt.AscendingOrder)
+        if hasattr(self, "adv_split"):
+            state = s.value("adv_split_state")
+            if state is not None:
+                self.adv_split.restoreState(state)
         self.col_status.setText("Status: " + collector.status())
 
     def _save_settings(self) -> None:
@@ -1067,6 +1159,12 @@ class MainWindow(QMainWindow):
         s.setValue("notif_on", self.notif_on.isChecked())
         s.setValue("clipboard_on", self.pc_toggle.isChecked())
         s.setValue("geometry", self.saveGeometry())
+        if hasattr(self, "adv_details"):
+            s.setValue("show_details", self.adv_details.isChecked())
+        s.setValue("stash_sort_col", self._stash_sort_col)
+        s.setValue("stash_sort_desc", 1 if self._stash_sort_order == Qt.DescendingOrder else 0)
+        if hasattr(self, "adv_split"):
+            s.setValue("adv_split_state", self.adv_split.saveState())
 
     def _apply_refresh_interval(self) -> None:
         if not hasattr(self, "refresh_timer"):
@@ -1088,6 +1186,9 @@ class MainWindow(QMainWindow):
             return
         if self.worker and self.worker.isRunning():
             self.worker.wait(3000)
+        if self._ml_worker and self._ml_worker.isRunning():
+            # Training is background-only; do not hold up quitting for it.
+            self._ml_worker.wait(1000)
         self.tray.hide()
         event.accept()
         QApplication.quit()
@@ -1151,7 +1252,7 @@ class MainWindow(QMainWindow):
         self.refresh_btn.setEnabled(False)
         self.refresh_btn.setText("Loading…")
         self.statusBar().showMessage("Loading cached prices…" if cache_only else
-                                     "Fetching poe.ninja exchange data and training model…")
+                                     "Fetching poe.ninja exchange data…")
         log.info("load #%d started: league=%r force=%s cache_only=%s",
                  self._load_seq, league, force, cache_only)
         self.worker = DataWorker(league, force, cache_only, seq=self._load_seq)
@@ -1180,8 +1281,9 @@ class MainWindow(QMainWindow):
             return  # finished just as the timer fired — nothing to do
         elapsed = time.monotonic() - self._load_started_at
         log.warning("load #%d timed out after %.0fs with no result — worker may be stuck "
-                    "(fetch / SQLite lock / model training); check the last 'worker #' "
-                    "lines in cache/logs/poe2-market-ml.log", self._load_seq, elapsed)
+                    "(fetch / SQLite lock); model training runs separately now and cannot "
+                    "block a load. Check the last 'worker #' lines in cache/logs/poe2-market-ml.log",
+                    self._load_seq, elapsed)
         self._load_timed_out = True
         self.refresh_btn.setEnabled(True)
         self.refresh_btn.setText("Refresh")
@@ -1243,6 +1345,7 @@ class MainWindow(QMainWindow):
         self.by_id = res.market.by_id
         self.by_name = {it.name: it for it in res.market.items}
         self.forecaster = res.forecaster
+        self._last_load_res = res
         self.flips = res.flips
         # Suppress forecast-driven advice while rates are fallback estimates:
         # SELL NOW / HOLD on mispriced data would be worse than no advice.
@@ -1294,6 +1397,90 @@ class MainWindow(QMainWindow):
         if res.cache_only and (not res.last_fetch or time.time() - res.last_fetch > CACHE_TTL_SECONDS):
             self.statusBar().showMessage(f"Showing cached prices from {self.k_sync.value.text()} · fetching fresh prices…")
             QTimer.singleShot(200, lambda: self.load_market(force=False))
+        # 0.3.2: prices are shown already — train the model afterwards, on
+        # its own thread. Training can no longer block or delay the load.
+        self._start_ml_training(res.market.items, self.league)
+
+    # ------------------------------------------------------------ ML training
+    def _start_ml_training(self, items: list, league: str) -> None:
+        """Start (or queue) background ML training for the loaded items."""
+        if not ml_enabled():
+            log.info("ML training disabled (POE2_ML=off) — forecasts stay info-only")
+            self.forecaster.report.note = "ML training disabled (POE2_ML=off) — forecasts are info only"
+            self._refresh_kpis(self._last_load_res) if self._last_load_res else None
+            return
+        if self._ml_worker and self._ml_worker.isRunning():
+            # A training run is already going; queue a retrain on the newest
+            # items instead of running two trainings at once.
+            self._ml_pending = True
+            self._ml_pending_items = list(items)
+            log.info("ML training already running — retrain queued for %d items", len(items))
+            return
+        self._ml_seq += 1
+        self._ml_training = True
+        self._ml_pending = False
+        self._ml_worker = MLWorker(league, list(items), seq=self._ml_seq)
+        self._ml_worker.trained.connect(self._on_model_trained)
+        self._ml_worker.failed.connect(self._on_model_failed)
+        self._ml_worker.start()
+        self._ml_timeout.start(ML_TRAIN_TIMEOUT_SECONDS * 1000)
+        log.info("ML training #%d started for %d items", self._ml_seq, len(items))
+
+    def _on_ml_timeout(self) -> None:
+        """Training has not reported back in ML_TRAIN_TIMEOUT_SECONDS.
+
+        Prices are already loaded and the UI is usable; only forecasts stay
+        info-only. The training thread is never killed (unsafe) — its late
+        result is still accepted if it arrives.
+        """
+        if not self._ml_worker or not self._ml_worker.isRunning():
+            return
+        log.warning("ML training #%d timed out after %ds — forecasts stay info-only; "
+                    "prices are already loaded", self._ml_seq, ML_TRAIN_TIMEOUT_SECONDS)
+        self.statusBar().showMessage("Model training is taking a while — forecasts stay info-only for now.")
+
+    def _on_model_trained(self, fc) -> None:
+        self._ml_timeout.stop()
+        if self.sender() is not None and self.sender() is not self._ml_worker:
+            log.info("ignoring forecasts from a stale ML worker")
+            return
+        self._ml_training = False
+        # Suppress forecast-driven advice while rates are fallback estimates.
+        if self.market and self.market.rates_from_fallback:
+            fc.report.useful = False
+            fc.report.note = "Fallback Ex/Chaos rates — forecasts are info only until live rates return"
+        self.forecaster = fc
+        if self._last_load_res is not None:
+            self._last_load_res.forecaster = fc
+            self._refresh_kpis(self._last_load_res)
+            self._refresh_diagnostics(self._last_load_res)
+        try:
+            self.refresh_advisor()
+        except Exception:
+            log.exception("refreshing advisor with new forecasts failed")
+        log.info("ML training #%d applied: trained=%s useful=%s samples=%d",
+                 self._ml_seq, fc.report.trained, fc.report.useful, fc.report.samples)
+        if self._ml_pending:
+            items = self._ml_pending_items
+            self._ml_pending = False
+            self._ml_pending_items = []
+            self._start_ml_training(items, self.league)
+
+    def _on_model_failed(self, msg: str) -> None:
+        self._ml_timeout.stop()
+        if self.sender() is not None and self.sender() is not self._ml_worker:
+            log.info("ignoring failure from a stale ML worker")
+            return
+        self._ml_training = False
+        # A training failure must never take the prices down with it.
+        self._ml_pending = False
+        self._ml_pending_items = []
+        log.warning("ML training #%d failed — forecasts stay info-only: %s", self._ml_seq, msg.split("\n")[0])
+        self.forecaster.report.note = "Model training failed — forecasts are info only"
+        if self._last_load_res is not None:
+            self._refresh_kpis(self._last_load_res)
+            self._refresh_diagnostics(self._last_load_res)
+        self.statusBar().showMessage("Model training failed — forecasts are info only. Prices are loaded.")
 
     def _update_completers(self) -> None:
         names = sorted(self.by_name)
@@ -1324,6 +1511,9 @@ class MainWindow(QMainWindow):
             self.k_model.set(f"+{rep.improvement_pct:.0f}% vs flat", rep.note, GREEN)
         elif rep.trained:
             self.k_model.set("Learning…", rep.note + "\nCollect more history (Settings → Background collector).", MUTED)
+        elif self._ml_training:
+            # Prices are loaded; only the forecasts are still training.
+            self.k_model.set("Learning…", "Training model in background — prices are already loaded.", MUTED)
         else:
             self.k_model.set("Not enough data", rep.note, MUTED)
         st = res.stats
@@ -1416,14 +1606,39 @@ class MainWindow(QMainWindow):
             })
         self.adv_model.set_rows(rows)
         self.adv_view.sortByColumn(0, Qt.AscendingOrder)
-        useful = self.forecaster.report.useful
-        self.adv_hint.setText(
-            f"Best things to farm & sell at <b>{self.act_combo.currentText()}</b>, ranked by value × liquidity × "
-            f"how realistic they are to find at your level. "
-            + ("Forecasts are active." if useful else "Forecast column is informational until the model proves itself.")
-        )
+        self._update_adv_hint()
         if self.recs:
             self.adv_view.selectRow(0)
+
+    def _advisor_hint_text(self) -> str:
+        useful = self.forecaster.report.useful
+        text = (f"Best things to farm & sell at <b>{self.act_combo.currentText()}</b>, ranked by value × liquidity × "
+                f"how realistic they are to find at your level. "
+                + ("Forecasts are active." if useful else "Forecast column is informational until the model proves itself."))
+        section, order = self.adv_view.horizontalHeader().sortIndicatorSection(), self.adv_view.horizontalHeader().sortIndicatorOrder()
+        if section != 0:
+            title = self.adv_model.cols[section].title
+            text += (f" Sorted by {title} — # is the position in this sort, "
+                     f"not the overall rank (overall rank is by value × liquidity).")
+        return text
+
+    def _update_adv_hint(self) -> None:
+        if hasattr(self, "adv_hint") and self.market:
+            self.adv_hint.setText(self._advisor_hint_text())
+
+    def _on_adv_sort_changed(self, *_args) -> None:
+        # Sorting by Signal used to leave ranks reading 11, 12, 13, 23, 27 …
+        # with no explanation. # now shows position in the current sort
+        # (RankDelegate) and the hint says so.
+        self._update_adv_hint()
+
+    def _toggle_adv_details(self, show: bool) -> None:
+        self.adv_detail.setVisible(show)
+        if show and hasattr(self, "adv_split"):
+            # Reopen at a sensible width instead of the collapsed minimum.
+            sizes = self.adv_split.sizes()
+            if sizes and sizes[1] < 280:
+                self.adv_split.setSizes([sizes[0] + sizes[1] - 340, 340])
 
     def _on_adv_selected(self, *_):
         idx = self.adv_view.selectionModel().selectedRows()
@@ -1484,8 +1699,33 @@ class MainWindow(QMainWindow):
         self.stash_qty.setValue(1)
         self.refresh_stash()
 
+    def _on_stash_sort(self, col: int) -> None:
+        """Header click: sort by that column, click again to reverse.
+
+        Column 6 is the ✕ button — not sortable. Numeric columns sort
+        descending on first click (highest Total / Qty first is what a
+        seller wants); Item sorts A–Z first. The sell plan is untouched:
+        its order is the plan, not a sort.
+        """
+        if col == 6:
+            return
+        if col == self._stash_sort_col:
+            self._stash_sort_order = (Qt.DescendingOrder if self._stash_sort_order == Qt.AscendingOrder
+                                      else Qt.AscendingOrder)
+        elif col == 0:
+            self._stash_sort_col, self._stash_sort_order = col, Qt.AscendingOrder
+        else:
+            self._stash_sort_col, self._stash_sort_order = col, Qt.DescendingOrder
+        self.refresh_stash()
+
     def refresh_stash(self) -> None:
         entries = self.db.get_stash(self.league)
+        prices = {iid: (it.exalt_value if it else 0.0) for iid, it in self.by_id.items()}
+        forecasts = {iid: self.forecaster.forecast_pct(iid) for iid in self.by_id}
+        entries = sort_stash_entries(entries, prices, forecasts,
+                                     self._stash_sort_col, self._stash_sort_order)
+        self._stash_entries = entries
+        self.stash_table.horizontalHeader().setSortIndicator(self._stash_sort_col, self._stash_sort_order)
         self._stash_loading = True
         t = self.stash_table
         t.setUpdatesEnabled(False)

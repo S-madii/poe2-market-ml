@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import os
 import re
 from pathlib import Path
 
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.3.2"
 
 KNOWN_LEAGUES = [
     "Conquerors of Wraeclast",
@@ -50,6 +51,23 @@ MIN_FORCED_REFRESH_INTERVAL_SECONDS = 60
 # itself is never killed (unsafe); Retry may start a fresh load once the old
 # one is confirmed finished (see MainWindow.load_market).
 WORKER_TIMEOUT_SECONDS = 60
+# ML training runs in its own worker (0.3.2): the data load must never wait
+# for it. If training has not reported back in this long, the UI says so
+# and keeps forecasts info-only; the training thread is never killed.
+ML_TRAIN_TIMEOUT_SECONDS = 120
+# Local daily closes older than this are dropped before training: a very
+# long local history cannot make training unbounded, and prices from two
+# leagues ago say nothing about tomorrow.
+ML_MAX_LOCAL_DAYS = 60
+
+
+def ml_enabled() -> bool:
+    """True unless the user opted out with POE2_ML=off (or 0/false/no).
+
+    Escape hatch for a machine where sklearn training hangs: prices still
+    load and the app stays usable, forecasts are just info-only.
+    """
+    return os.environ.get("POE2_ML", "").strip().lower() not in {"off", "0", "false", "no"}
 MAX_ICON_BYTES = 512 * 1024
 ICON_CACHE_MAX_BYTES = 200 * 1024 * 1024
 ICON_ALLOWED_HOSTS = {"assets.poe.ninja", "web.poecdn.com"}

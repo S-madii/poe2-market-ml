@@ -1,5 +1,84 @@
 # Changelog
 
+## 0.3.2 — 2026-12-20 (unreleased, branch `fix/ml-train-hang`)
+
+Fixes the pinpointed cause of the stuck-loading report: the user's log
+stopped at `worker #1 training model on 612 items` — fetch finished in
+0.0s, training took 40s+ on their machine (vs ~2s here), so the whole
+load looked stuck even though the UI thread was alive and prices were
+already in hand. It does eventually load; this makes it load at once.
+
+### Reliability — prices never wait for the model
+- `DataWorker` no longer trains: it fetches and emits done with an
+  untrained forecaster, so the 612 cached/live prices show immediately.
+  `MLWorker` (new, `worker.py`) trains afterwards on its own thread and
+  swaps forecasts in via a second signal when/if it finishes.
+- Training is logged in separable stages — `ml #N … daily closes finished
+  (items, points, elapsed)` and per-step `train:` lines in
+  `ml_engine.py` (series built, samples, each walk-forward fold fit,
+  final fit) — so closes vs. training can never again share one log line.
+- `get_daily_closes()` logs its own timing/count, and the snapshots table
+  gained an expression index `idx_snapshots_daily` on
+  `(league, item_id, date(fetched_at))`, which its GROUP BY previously
+  could not use (full scan + sort).
+- Training is bounded: local closes are truncated to the most recent 60
+  days (`ML_MAX_LOCAL_DAYS`), and sklearn runs single-threaded inside
+  the worker (`threadpoolctl`, now a declared dependency) — the usual
+  suspect for OpenMP stalls inside a QThread.
+- If training fails or is still running after 120s
+  (`ML_TRAIN_TIMEOUT_SECONDS`), the UI stays usable with forecasts
+  marked info-only; a late result is still accepted. A training failure
+  can never take the prices down with it.
+- Escape hatch: `POE2_ML=off` disables ML training entirely (prices load,
+  forecasts stay info-only). Default is on.
+
+### UI/UX — Advisor layout (from the user's screenshot)
+- Item names no longer elide at ordinary widths: every compact Advisor
+  column now has a fixed width (total ≈576px) and the Item column takes
+  the rest — "Soul Core of Quipolatl" and "Uncut Spirit Gem (Level 14)"
+  fit at 1280px and 1600px window widths (verified offscreen, see below).
+- The detail panel is no longer fixed at 360px: it is in a collapsible
+  `QSplitter` (drag the handle, or use the new "Details" checkbox in the
+  Advisor bar to hide it entirely); splitter state is saved/restored.
+- Sorting by Signal no longer leaves ranks reading 11, 12, 13, 23 …
+  unexplained: `#` now shows the row's position in the current sort
+  (`RankDelegate`) and the hint under the bar says so when sorted by a
+  column other than #.
+
+### Functionality — stash sorting
+- The "What you own" stash list is now sortable like Advisor/Flip/Buy:
+  click a header to sort (Item A–Z, Qty, Keep, Each, Total, Forecast),
+  click again to reverse, with a visible sort indicator (persisted).
+  Numeric columns sort descending on first click. Sorting sorts the
+  underlying entries and re-renders — never `QTableWidget.sortItems()`,
+  so Qty/Keep spinbox values cannot be mixed up between rows. The
+  Filter box keeps working with the sorted order, and the Sell plan
+  stays in sell order (not sortable — its order is the plan).
+
+### Tests
+- 54 tests, all passing (was 42): new `MlTrainSplitTests` (data worker
+  emits done untrained, ML worker trains/emits, training failure does
+  not block the data load, `POE2_ML` flag, closes counts + daily index,
+  60-day truncation), `AdvisorLayoutTests` (Item stretches, compact
+  columns fixed, rank delegate shows visual position), and
+  `StashSortTests` (Total desc, Item A–Z, Qty/Forecast, entries not
+  mutated or mixed).
+- `scripts/smoke_layout.py` (offscreen): all checks pass — market loads
+  (612 items, ML trained in ~0.8s here), names fit at 1280x800 (Item
+  col 286px) and 1600x900 (518px), sort-by-Signal hint, Details toggle,
+  stash Total desc / Item A–Z / Qty edit after sorting updates the
+  right Total, sell plan non-sortable. Screenshots:
+  `docs/screenshots/advisor-1280.png`, `docs/screenshots/advisor-1600.png`
+  (README screenshot refreshed from the 1280px run).
+
+### How to verify (on the reporter's machine)
+- `git checkout fix/ml-train-hang`, then `./run.sh`. Prices should appear
+  immediately; the ML forecast KPI shows "Learning…" while training runs
+  in the background, then updates.
+- If training still hangs there, the log will show exactly where
+  (`ml #N … daily closes finished` vs. `train: fold …`), and
+  `POE2_ML=off ./run.sh` loads the app with no training at all.
+
 ## 0.3.1 — 2026-12-20 (unreleased, branch `fix/worker-stuck-loading`)
 
 Fixes a real stuck-loading report on 0.3.0: cache held all 12 poe.ninja

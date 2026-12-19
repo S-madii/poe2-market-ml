@@ -373,8 +373,12 @@ class StuckLoadingTests(unittest.TestCase):
             worker.run()
         self.assertEqual(len(done), 1)
         text = "\n".join(logs.output)
-        for stage in ("worker #3 started", "fetch finished", "train finished", "emitting done"):
+        for stage in ("worker #3 started", "fetch finished", "emitting done"):
             self.assertIn(stage, text)
+        # 0.3.2: the data worker no longer trains — prices are emitted with
+        # an untrained forecaster and MLWorker trains afterwards.
+        self.assertFalse(done[0].forecaster.report.trained)
+        self.assertNotIn("train finished", text)
 
     def test_fetcher_does_not_overwrite_good_cache_with_empty_lines(self):
         import httpx
@@ -393,6 +397,247 @@ class StuckLoadingTests(unittest.TestCase):
 
     def test_watchdog_timeout_is_sixty_seconds(self):
         self.assertEqual(WORKER_TIMEOUT_SECONDS, 60)
+
+
+class MlTrainSplitTests(unittest.TestCase):
+    """0.3.2: prices must load even when ML training is slow or fails.
+
+    The user's log stopped at "training model on 612 items" (fetch took
+    0.0s, training 40s+ on their machine), so DataWorker no longer trains:
+    it emits done with an untrained forecaster and MLWorker trains after.
+    """
+
+    def _qt_app(self):
+        from PySide6.QtCore import QCoreApplication
+        app = QCoreApplication.instance()
+        return app or QCoreApplication([])
+
+    def _spark_items(self, n=60):
+        # Long sparklines so the synthetic history clears MIN_TRAIN_SAMPLES.
+        return [_item(f"i{i}", f"Item {i}", "Currency", 1.0 + i, vol=5.0 + i,
+                      spark=[float(x) for x in range(10)]) for i in range(n)]
+
+    def test_data_worker_emits_done_with_untrained_forecaster(self):
+        from poe2_market_ml.worker import DataWorker
+        from unittest import mock
+        self._qt_app()
+        db = _db()
+        rates, _fb, _live = compute_rates({
+            "lines": [{"id": "exalted", "primaryValue": 0.004},
+                      {"id": "chaos", "primaryValue": 0.048}], "items": []})
+        market = MarketData(items=self._spark_items(3), rates=rates,
+                            from_network=False, errors=[])
+        fake = mock.Mock()
+        fake.fetch_all.return_value = market
+        done = []
+        with mock.patch("poe2_market_ml.worker.PoeNinjaFetcher", return_value=fake), \
+                mock.patch("poe2_market_ml.worker.MarketDatabase", return_value=db):
+            worker = DataWorker("L", force=False, cache_only=True, seq=9)
+            worker.done.connect(done.append)
+            worker.run()
+        self.assertEqual(len(done), 1)
+        self.assertEqual(len(done[0].market.items), 3)
+        self.assertFalse(done[0].forecaster.report.trained)
+        self.assertIn("background", done[0].forecaster.report.note.lower())
+
+    def test_ml_worker_trains_and_emits_trained(self):
+        from poe2_market_ml.worker import MLWorker
+        from unittest import mock
+        self._qt_app()
+        db = _db()
+        trained, failed = [], []
+        with mock.patch("poe2_market_ml.worker.MarketDatabase", return_value=db), \
+                self.assertLogs("poe2_market_ml.worker", level="INFO") as logs:
+            worker = MLWorker("L", self._spark_items(), seq=10)
+            worker.trained.connect(trained.append)
+            worker.failed.connect(failed.append)
+            worker.run()
+        self.assertEqual(failed, [])
+        self.assertEqual(len(trained), 1)
+        self.assertTrue(trained[0].report.trained)
+        self.assertGreater(trained[0].report.samples, 200)
+        text = "\n".join(logs.output)
+        for stage in ("ml #10 started", "daily closes finished", "training model", "train finished"):
+            self.assertIn(stage, text)
+
+    def test_ml_worker_failure_does_not_block_data_load(self):
+        from poe2_market_ml.worker import DataWorker, MLWorker
+        from unittest import mock
+        self._qt_app()
+        db = _db()
+        rates, _fb, _live = compute_rates({
+            "lines": [{"id": "exalted", "primaryValue": 0.004},
+                      {"id": "chaos", "primaryValue": 0.048}], "items": []})
+        market = MarketData(items=self._spark_items(3), rates=rates,
+                            from_network=False, errors=[])
+        fake = mock.Mock()
+        fake.fetch_all.return_value = market
+        done = []
+        with mock.patch("poe2_market_ml.worker.PoeNinjaFetcher", return_value=fake), \
+                mock.patch("poe2_market_ml.worker.MarketDatabase", return_value=db):
+            worker = DataWorker("L", force=False, cache_only=True, seq=11)
+            worker.done.connect(done.append)
+            worker.run()
+        # Data load succeeded even though training is about to fail.
+        self.assertEqual(len(done), 1)
+        self.assertEqual(len(done[0].market.items), 3)
+        # Training itself fails loudly on its own signal, not via the load.
+        broken = mock.Mock()
+        broken.train.side_effect = RuntimeError("sklearn exploded")
+        trained, failed = [], []
+        with mock.patch("poe2_market_ml.worker.MarketDatabase", return_value=db), \
+                mock.patch("poe2_market_ml.worker.PriceForecaster", return_value=broken):
+            ml = MLWorker("L", self._spark_items(3), seq=12)
+            ml.trained.connect(trained.append)
+            ml.failed.connect(failed.append)
+            ml.run()
+        self.assertEqual(trained, [])
+        self.assertEqual(len(failed), 1)
+        self.assertIn("RuntimeError", failed[0])
+
+    def test_ml_enabled_env_flag(self):
+        import os
+        from unittest import mock
+        from poe2_market_ml.config import ML_TRAIN_TIMEOUT_SECONDS, ml_enabled
+        self.assertEqual(ML_TRAIN_TIMEOUT_SECONDS, 120)
+        with mock.patch.dict(os.environ, {"POE2_ML": "off"}):
+            self.assertFalse(ml_enabled())
+        with mock.patch.dict(os.environ, {"POE2_ML": "0"}):
+            self.assertFalse(ml_enabled())
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("POE2_ML", None)
+            self.assertTrue(ml_enabled())
+
+    def test_get_daily_closes_counts_and_daily_index_exists(self):
+        db = _db()
+        day = 86400
+        base = 1_700_000_000 - (1_700_000_000 % day)
+        with db._connect() as conn:
+            conn.executemany(
+                "INSERT INTO snapshots (fetched_at, league, category, item_id, name, primary_value, exalt_value,"
+                " chaos_value, volume_divine, total_change_7d, sparkline_json) VALUES (?, ?, 'C', ?, ?, ?, 0, 0, 0, 0, '[]')",
+                [(base + 100, "L", "a", "a", 1.0), (base + 5000, "L", "a", "a", 2.0),
+                 (base + day + 10, "L", "a", "a", 3.0),
+                 (base + 50, "L", "b", "b", 9.0)],
+            )
+            idx = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_snapshots_daily'"
+            ).fetchone()
+        self.assertIsNotNone(idx)
+        self.assertEqual(db.get_daily_closes("L"), {"a": [2.0, 3.0], "b": [9.0]})
+
+    def test_train_truncates_long_local_history(self):
+        fc = PriceForecaster()
+        items = [_item("a", "A", "Currency", 3.0)]
+        closes = {"a": [1.0 + 0.01 * i for i in range(100)]}
+        series = fc._series(items, closes)
+        # 60 closes kept -> 59 daily returns, not 99.
+        self.assertEqual(len(series["a"]), 59)
+
+
+class StashSortTests(unittest.TestCase):
+    """0.3.2: the stash list had no sorting, unlike Advisor/Flip/Buy.
+    Sorting is on the underlying entries (re-rendered), never
+    QTableWidget.sortItems() moving the Qty/Keep spinboxes around."""
+
+    def _entries(self):
+        from poe2_market_ml.data.storage import StashEntry
+        return [
+            StashEntry("chaos", "Chaos Orb", 10, 0),
+            StashEntry("exalted", "Exalted Orb", 1, 0),
+            StashEntry("divine", "Divine Orb", 2, 1),
+        ]
+
+    def test_sort_by_total_descending_highest_first(self):
+        from PySide6.QtCore import Qt
+        from poe2_market_ml.main import sort_stash_entries
+        prices = {"chaos": 14.0, "exalted": 1.0, "divine": 308.0}
+        out = sort_stash_entries(self._entries(), prices, {}, 4, Qt.DescendingOrder)
+        self.assertEqual([e.item_id for e in out], ["divine", "chaos", "exalted"])
+
+    def test_sort_by_item_ascending_is_alphabetical(self):
+        from PySide6.QtCore import Qt
+        from poe2_market_ml.main import sort_stash_entries
+        out = sort_stash_entries(self._entries(), {}, {}, 0, Qt.AscendingOrder)
+        self.assertEqual([e.name for e in out], ["Chaos Orb", "Divine Orb", "Exalted Orb"])
+
+    def test_sort_by_qty_and_forecast(self):
+        from PySide6.QtCore import Qt
+        from poe2_market_ml.main import sort_stash_entries
+        out = sort_stash_entries(self._entries(), {}, {"chaos": 5.0, "exalted": -3.0, "divine": 1.0},
+                                 5, Qt.DescendingOrder)
+        self.assertEqual([e.item_id for e in out], ["chaos", "divine", "exalted"])
+        out = sort_stash_entries(self._entries(), {}, {}, 1, Qt.AscendingOrder)
+        self.assertEqual([e.item_id for e in out], ["exalted", "divine", "chaos"])
+
+    def test_sort_does_not_mutate_or_mix_entries(self):
+        from PySide6.QtCore import Qt
+        from poe2_market_ml.main import sort_stash_entries
+        entries = self._entries()
+        out = sort_stash_entries(entries, {"chaos": 14.0, "exalted": 1.0, "divine": 308.0},
+                                 {}, 4, Qt.DescendingOrder)
+        # Original list untouched, and qty/keep travel with their item.
+        self.assertEqual([e.item_id for e in entries], ["chaos", "exalted", "divine"])
+        by_id = {e.item_id: e for e in out}
+        self.assertEqual((by_id["divine"].qty, by_id["divine"].keep_qty), (2, 1))
+        self.assertEqual((by_id["chaos"].qty, by_id["chaos"].keep_qty), (10, 0))
+
+
+class AdvisorLayoutTests(unittest.TestCase):
+    """0.3.2 layout fix: item names elided ("Soul Core of Qu…") because
+    ResizeToContents numeric columns squeezed the stretch column, the
+    detail panel was fixed at 360px, and sorting by Signal left ranks
+    reading 11, 12, 13, 23 … with no explanation."""
+
+    def _qt_app(self):
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance()
+        return app or QApplication([])
+
+    def _advisor_view(self):
+        from PySide6.QtWidgets import QHeaderView
+        from poe2_market_ml.ui.tabs import make_view
+        from poe2_market_ml.ui.widgets import Col, RowModel
+        self._qt_app()
+        cols = [Col("rank", "#", "num"), Col("name", "Item", "name"),
+                Col("action", "Signal", "badge"), Col("ex", "Ex", "num"),
+                Col("chaos", "Ch", "num"), Col("spark", "7d", "spark"),
+                Col("chg", "7d %", "num"), Col("fc", "24h", "num"),
+                Col("liq", "Liq", "num"), Col("units", "Goal", "num")]
+        model = RowModel(cols)
+        view, _proxy = make_view(
+            model, spark_cols=(5,), badge_cols=(2,), rank_col=0,
+            fixed_widths={0: 40, 2: 92, 3: 64, 4: 64, 6: 68, 7: 68, 8: 52, 9: 68})
+        return view, model
+
+    def test_item_column_stretches_and_compact_columns_are_fixed(self):
+        from PySide6.QtWidgets import QHeaderView
+        view, _model = self._advisor_view()
+        hdr = view.horizontalHeader()
+        self.assertEqual(hdr.sectionResizeMode(1), QHeaderView.Stretch)
+        for col, width in {0: 40, 3: 64, 6: 68, 8: 52, 9: 68}.items():
+            self.assertEqual(hdr.sectionResizeMode(col), QHeaderView.Fixed)
+            self.assertEqual(view.columnWidth(col), width)
+        # Fixed columns total 576px, so at a 1280px window the stretch
+        # Item column gets ~280px — enough for "Uncut Spirit Gem (Level 14)".
+        fixed_total = sum(view.columnWidth(c) for c in (0, 2, 3, 4, 5, 6, 7, 8, 9))
+        self.assertLessEqual(fixed_total, 600)
+
+    def test_rank_delegate_shows_position_in_current_sort(self):
+        from poe2_market_ml.ui.widgets import RankDelegate
+        view, model = self._advisor_view()
+        model.set_rows([
+            {"rank": 11, "name": "A", "action": "FAST SELL", "ex": 1.0, "chaos": 1.0,
+             "spark": [], "chg": 0.0, "fc": 0.0, "liq": 50, "units": 1.0},
+            {"rank": 2, "name": "B", "action": "STEADY", "ex": 1.0, "chaos": 1.0,
+             "spark": [], "chg": 0.0, "fc": 0.0, "liq": 50, "units": 1.0},
+        ])
+        delegate = view.itemDelegateForColumn(0)
+        self.assertIsInstance(delegate, RankDelegate)
+        proxy = view.model()
+        # Visual row 0 shows "1" even though its stored rank is 11.
+        self.assertEqual(delegate.display_text(proxy.index(0, 0)), "1")
+        self.assertEqual(delegate.display_text(proxy.index(1, 0)), "2")
 
 
 if __name__ == "__main__":

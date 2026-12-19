@@ -1,6 +1,6 @@
 [project]
 name = "poe2-market-ml"
-version = "0.3.1"
+version = "0.3.2"
 description = "Standalone PoE 2 Currency Exchange advisor, stash sell planner, flip finder, and ML price forecaster powered by poe.ninja."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -8,6 +8,7 @@ dependencies = [
     "httpx>=0.27.0",
     "numpy>=1.26.0",
     "scikit-learn>=1.5.0",
+    "threadpoolctl>=3.0",
     "PySide6>=6.7.0",
 ]
 

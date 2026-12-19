@@ -181,6 +181,12 @@ class MarketDatabase:
                     ON snapshots (league, item_id, fetched_at);
                 CREATE INDEX IF NOT EXISTS idx_snapshots_league_time
                     ON snapshots (league, fetched_at);
+                -- Expression index for get_daily_closes(): its GROUP BY is
+                -- on (item_id, date(fetched_at)), which neither index above
+                -- can serve, so on a large snapshots table it fell back to
+                -- a full scan + sort. Added in 0.3.2.
+                CREATE INDEX IF NOT EXISTS idx_snapshots_daily
+                    ON snapshots (league, item_id, date(fetched_at, 'unixepoch'));
                 CREATE TABLE IF NOT EXISTS stash (
                     league TEXT NOT NULL,
                     item_id TEXT NOT NULL,
@@ -338,6 +344,7 @@ class MarketDatabase:
         The "last row of each day" reduction runs inside SQLite so we only pull one row per item-day
         instead of every hourly snapshot.
         """
+        started = time.monotonic()
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -357,7 +364,11 @@ class MarketDatabase:
         per_item: dict[str, dict[str, float]] = defaultdict(dict)
         for item_id, day, pv in rows:
             per_item[item_id][day] = float(pv)  # dict keeps insertion (chronological) order
-        return {iid: list(days.values()) for iid, days in per_item.items()}
+        out = {iid: list(days.values()) for iid, days in per_item.items()}
+        log.info("get_daily_closes(%r): %d rows -> %d items, %d points in %.2fs",
+                 league, len(rows), len(out), sum(len(v) for v in out.values()),
+                 time.monotonic() - started)
+        return out
 
     # stash
     def get_stash(self, league: str) -> list[StashEntry]:

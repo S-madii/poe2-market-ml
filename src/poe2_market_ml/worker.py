@@ -10,6 +10,17 @@ instead of leaving only the "migrated database schema" line. A fresh fetch
 that returns 0 items falls back to usable cached data instead of failing
 with an empty UI, and the worker never emits nothing: it emits done or
 failed on every path through run().
+
+ML-training split (0.3.2): the user's log stopped at "training model on
+612 items" — fetch took 0.0s, training took 40s+ on their machine (vs
+~2s here), so the whole load looked stuck. DataWorker now only fetches
+and emits done with an *untrained* forecaster, so prices show immediately;
+MLWorker trains afterwards on its own thread and reports via a second
+signal. A training failure or slowness can never block the data load
+again. Training is also bounded: local closes are truncated to 60 days
+(see ml_engine), and sklearn is limited to one thread inside the worker
+(threadpoolctl), which is the usual suspect for OpenMP stalls inside a
+QThread.
 """
 from __future__ import annotations
 
@@ -112,18 +123,65 @@ class DataWorker(QThread):
                     log.warning("worker #%d load failed after %.1fs: %s", self.seq, time.monotonic() - started, msg)
                     self.failed.emit(msg)
                     return
-            t_train = time.monotonic()
-            log.info("worker #%d training model on %d items", self.seq, len(market.items))
+            # 0.3.2: do NOT train here. Training used to run before done was
+            # emitted, so a slow train (40s+ on the user's machine) left the
+            # UI on "Loading…" with prices already in hand. Emit now with an
+            # untrained forecaster; MLWorker trains afterwards (see below).
             fc = PriceForecaster()
-            fc.train(market.items, db.get_daily_closes(self.league))
-            log.info("worker #%d train finished in %.1fs: trained=%s useful=%s samples=%d",
-                     self.seq, time.monotonic() - t_train, fc.report.trained,
-                     fc.report.useful, fc.report.samples)
+            fc.report.note = "Training model in background…"
             result = LoadResult(market, fc, find_flips(market.items), db.snapshot_stats(self.league),
                                 db.get_last_fetch_time(self.league), self.cache_only, seq=self.seq)
-            log.info("worker #%d emitting done after %.1fs: %d items",
+            log.info("worker #%d emitting done after %.1fs: %d items (forecaster untrained — ML trains next)",
                      self.seq, time.monotonic() - started, len(market.items))
             self.done.emit(result)
         except Exception as exc:  # keep the UI alive no matter what
             log.exception("worker #%d failed after %.1fs", self.seq, time.monotonic() - started)
+            self.failed.emit(f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=3)}")
+
+
+class MLWorker(QThread):
+    """Trains the price forecaster on its own thread, after the data load.
+
+    The data load never waits for this: MainWindow shows prices from
+    DataWorker.done first, then starts MLWorker. Its trained/failed
+    signals only swap in forecasts; if it fails or is slow, the UI stays
+    usable with forecasts marked info-only.
+    """
+
+    trained = Signal(object)  # PriceForecaster
+    failed = Signal(str)
+
+    def __init__(self, league: str, items: list, seq: int = 0) -> None:
+        super().__init__()
+        self.league, self.items, self.seq = league, list(items), seq
+
+    def run(self) -> None:
+        started = time.monotonic()
+        log.info("ml #%d started: league=%r items=%d", self.seq, self.league, len(self.items))
+        try:
+            db = MarketDatabase()
+            t_closes = time.monotonic()
+            log.info("ml #%d fetching daily closes", self.seq)
+            closes = db.get_daily_closes(self.league)
+            log.info("ml #%d daily closes finished in %.1fs: %d items, %d points",
+                     self.seq, time.monotonic() - t_closes, len(closes),
+                     sum(len(v) for v in closes.values()))
+            fc = PriceForecaster()
+            log.info("ml #%d training model on %d items", self.seq, len(self.items))
+            try:
+                # sklearn's OpenMP pool is a prime suspect for stalls inside
+                # a QThread; one thread is plenty for 150-iteration HGB fits
+                # and removes that failure mode entirely.
+                from threadpoolctl import threadpool_limits
+                with threadpool_limits(1):
+                    fc.train(self.items, closes)
+            except ImportError:
+                log.info("ml #%d threadpoolctl unavailable — training without a thread limit", self.seq)
+                fc.train(self.items, closes)
+            log.info("ml #%d train finished in %.1fs: trained=%s useful=%s samples=%d",
+                     self.seq, time.monotonic() - started, fc.report.trained,
+                     fc.report.useful, fc.report.samples)
+            self.trained.emit(fc)
+        except Exception as exc:
+            log.exception("ml #%d failed after %.1fs", self.seq, time.monotonic() - started)
             self.failed.emit(f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=3)}")
