@@ -41,6 +41,17 @@ Rules:
 """
 from __future__ import annotations
 
+from pathlib import Path
+
+# Chevron images for spin-box / combo-box arrows. QSS url() paths are
+# resolved against the working directory, not this file, so they must
+# be absolute. The SVGs ship in the package (pyproject package-data
+# and the PyInstaller spec both include ui/assets), so __file__ finds
+# them in a source checkout and in the packaged bundle alike.
+_ASSETS = Path(__file__).resolve().parent / "assets"
+_CHEVRON_UP = (_ASSETS / "chevron-up-gold.svg").as_posix()
+_CHEVRON_DOWN = (_ASSETS / "chevron-down-gold.svg").as_posix()
+
 # Palette — dark warm brown, gold accent.
 BG = "#14100c"          # page ground
 SURFACE = "#1b1510"     # tab pane / table ground
@@ -94,7 +105,22 @@ QSpinBox::up-button, QDoubleSpinBox::up-button {{ subcontrol-position: top right
 QSpinBox::down-button, QDoubleSpinBox::down-button {{ subcontrol-position: bottom right; border-bottom-right-radius: 6px; }}
 QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
 QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{ background: #3a2f22; }}
+QSpinBox::up-button:pressed, QDoubleSpinBox::up-button:pressed,
+QSpinBox::down-button:pressed, QDoubleSpinBox::down-button:pressed {{ background: #4a3d28; }}
+/* The arrows themselves. Styling ::up-button/::down-button without
+   an ::up-arrow/::down-arrow image removes the native arrows, which
+   left blank dark bars in the stash Qty/Keep columns (0.7.1). The
+   chevron SVGs existed in ui/assets but nothing referenced them. */
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+    image: url("{_CHEVRON_UP}"); width: 10px; height: 8px;
+}}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+    image: url("{_CHEVRON_DOWN}"); width: 10px; height: 8px;
+}}
+QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled,
+QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled {{ opacity: 0.35; }}
 QComboBox::drop-down {{ border: none; width: 24px; }}
+QComboBox::down-arrow {{ image: url("{_CHEVRON_DOWN}"); width: 10px; height: 8px; }}
 QComboBox QAbstractItemView {{
     background-color: {FIELD}; border: 1px solid {FIELD_EDGE}; selection-background-color: #6b5418; outline: 0;
 }}

@@ -226,6 +226,10 @@ class MainWindow(QMainWindow):
         self.forecaster = PriceForecaster()
         self.flips: list[Flip] = []
         self.recs: list[Recommendation] = []
+        # Item explicitly opened from the Market Map: always gets an
+        # Advisor row (see rank_for_stage include_item_id). Cleared
+        # when the user changes an Advisor filter by hand.
+        self._adv_include_item_id: str | None = None
         self.worker: DataWorker | None = None
         # Load watchdog (0.3.1): a load that never reports back used to leave
         # the UI on "Loading…" forever with nothing in the log. The timer
@@ -474,6 +478,7 @@ class MainWindow(QMainWindow):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        self.adv_scroll = scroll
         body = QWidget()
         lay = QVBoxLayout(body)
         lay.setContentsMargins(10, 10, 10, 10)
@@ -707,10 +712,10 @@ class MainWindow(QMainWindow):
         m.addLayout(grid)
         lay.addWidget(movers)
 
-        self.adv_cat.currentTextChanged.connect(self.refresh_advisor)
-        self.adv_search.textChanged.connect(self.refresh_advisor)
-        self.adv_liquid.toggled.connect(self.refresh_advisor)
-        self.adv_keep_only.toggled.connect(self.refresh_advisor)
+        self.adv_cat.currentTextChanged.connect(self._on_adv_filter_changed)
+        self.adv_search.textChanged.connect(self._on_adv_filter_changed)
+        self.adv_liquid.toggled.connect(self._on_adv_filter_changed)
+        self.adv_keep_only.toggled.connect(self._on_adv_filter_changed)
         return w
 
     # ------------------------------------------------------------------ stash
@@ -1849,16 +1854,98 @@ class MainWindow(QMainWindow):
             self._set_icon_label(self.movers_trend_icon,
                                  rising[0] if rising else None, size=20)
 
+    def _select_advisor_item(self, item_id: str) -> bool:
+        """Select an item's row in the Advisor table, scroll it into
+        view and fill the detail panel. Returns False when the item is
+        not in the current (filtered, capped) recommendation list.
+
+        The view sits behind a sort proxy, so the source row must be
+        mapped through the proxy — selectRow(source_row) selected the
+        wrong row whenever the user had sorted by another column, and
+        nothing scrolled the row into view."""
+        for r, rec in enumerate(self.recs):
+            if rec.item.item_id != item_id:
+                continue
+            proxy_index = self.adv_proxy.mapFromSource(self.adv_model.index(r, 0))
+            if not proxy_index.isValid():
+                return False
+            if not self.adv_details.isChecked():
+                self.adv_details.setChecked(True)
+            self.adv_view.setCurrentIndex(proxy_index)
+            self.adv_view.selectRow(proxy_index.row())
+            self.adv_view.scrollTo(proxy_index, QAbstractItemView.PositionAtCenter)
+            self._ensure_advisor_row_visible(proxy_index)
+            # Again once layout settles after the tab switch.
+            QTimer.singleShot(0, lambda idx=proxy_index: self._ensure_advisor_row_visible(idx))
+            # Explicit: if the row was already selected, selectionChanged
+            # does not fire again and the detail panel would stay stale.
+            self._show_detail(rec)
+            return True
+        return False
+
+    def _ensure_advisor_row_visible(self, proxy_index) -> None:
+        """Scroll the Advisor tab itself so the selected row is inside
+        the window. The table sits in a scroll area and its last rows
+        can be below the fold even after the table scrolls to them."""
+        if not hasattr(self, "adv_scroll") or not proxy_index.isValid():
+            return
+        rect = self.adv_view.visualRect(proxy_index)
+        if rect.isEmpty():
+            return
+        viewport = self.adv_scroll.viewport()
+        bottom = self.adv_view.viewport().mapTo(viewport, rect.bottomLeft()).y()
+        top = self.adv_view.viewport().mapTo(viewport, rect.topLeft()).y()
+        bar = self.adv_scroll.verticalScrollBar()
+        if bottom > viewport.height():
+            bar.setValue(bar.value() + bottom - viewport.height() + 8)
+        elif top < 0:
+            bar.setValue(bar.value() + top - 8)
+
     def _open_marketmap_item(self, item_id: str) -> None:
+        """Market Map tile click: open the item in the Advisor.
+
+        0.7.1 only switched tabs and tried selectRow on the filtered
+        list, so an item hidden by the category/search/illiquid/
+        keep-worthy filters (or past the 200-row cap) never got
+        selected — the click appeared to do nothing but change tab.
+        Now the filters that hide the item are cleared in stages,
+        least intrusive first, until the row exists."""
         it = self.by_id.get(item_id)
         if not it:
             return
         self.tabs.setCurrentIndex(0)
+        self._adv_include_item_id = item_id
+        # Stage 1: clear the search, show the item's own category.
+        # Filter widgets are signal-blocked while adjusted so each
+        # stage refreshes the table once, not once per widget.
+        for w in (self.adv_search, self.adv_cat, self.adv_liquid, self.adv_keep_only):
+            w.blockSignals(True)
+        try:
+            self.adv_search.clear()
+            self.adv_cat.setCurrentText(it.category)
+        finally:
+            for w in (self.adv_search, self.adv_cat, self.adv_liquid, self.adv_keep_only):
+                w.blockSignals(False)
         self.refresh_advisor()
-        for r, rec in enumerate(self.recs):
-            if rec.item.item_id == item_id:
-                self.adv_view.selectRow(r)
-                break
+        if self._select_advisor_item(item_id):
+            return
+        # Stage 2: the hide-illiquid / keep-worthy filters hid it.
+        for w in (self.adv_liquid, self.adv_keep_only):
+            w.blockSignals(True)
+            w.setChecked(False)
+            w.blockSignals(False)
+        self.refresh_advisor()
+        if self._select_advisor_item(item_id):
+            return
+        # Stage 3: past the 200-row cap — searching the exact name
+        # narrows the ranking to (almost) just this item.
+        self.adv_search.blockSignals(True)
+        self.adv_search.setText(it.name)
+        self.adv_search.blockSignals(False)
+        self.refresh_advisor()
+        if self._select_advisor_item(item_id):
+            return
+        self.statusBar().showMessage(f"{it.name} has no Advisor row at your current stage")
 
     # -------------------------------------------------------------- portfolio
     def _build_portfolio_tab(self) -> QWidget:
@@ -2765,6 +2852,12 @@ class MainWindow(QMainWindow):
         self.adv_search.selectAll()
 
     # ---------------------------------------------------------------- advisor
+    def _on_adv_filter_changed(self, *_):
+        # A hand-changed filter ends the Market Map force-include:
+        # the table goes back to showing exactly what the filters say.
+        self._adv_include_item_id = None
+        self.refresh_advisor()
+
     def refresh_advisor(self, *_):
         if not self.market:
             return
@@ -2778,12 +2871,20 @@ class MainWindow(QMainWindow):
             self.goal_curr.currentText(), self.goal_spin.value(), self.market.rates,
             self.adv_cat.currentText(), self.adv_search.text(),
             keep_by_item=keep_by_item,
+            include_item_id=self._adv_include_item_id,
         )
         if self.adv_liquid.isChecked():
             recs = [r for r in recs if r.liquidity >= 12]
         if self.adv_keep_only.isChecked():
             recs = [r for r in recs if r.keep_note]
         self.recs = recs[:200]
+        if self._adv_include_item_id and all(
+                r.item.item_id != self._adv_include_item_id for r in self.recs):
+            # Explicitly opened item ranked past the 200-row cap
+            # (score 0 when it cannot drop at this stage yet): keep
+            # its row anyway, at the end.
+            forced = [r for r in recs if r.item.item_id == self._adv_include_item_id]
+            self.recs = self.recs + forced[:1]
         rows = []
         for i, rec in enumerate(self.recs, 1):
             it = rec.item

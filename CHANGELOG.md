@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.2 — 2026-12-20 (branch `fix/0.7.2-map-click-stash-spinbox`)
+
+- Market Map tile click now opens the item in the Advisor: it clears the search, shows the item's category, unchecks the hide-illiquid / keep-worthy filters if they hid the item, then selects the row, scrolls it into view and fills the detail panel. Before, clicking a tile only switched tabs when the item was filtered out or past the 200-row cap.
+- Spin-box step arrows are visible again. The theme styled the up/down buttons but never gave the arrows an image, so the stash Qty/Keep columns showed blank dark bars. The gold chevrons in `ui/assets` are now referenced by the theme (spin boxes and combo boxes).
+- Price fetch failures log the real exception detail (type, message, cause chain) instead of a bare "ConnectError", and a connect failure retries once over forced IPv4. poe.ninja can resolve to IPv6-only answers on a machine with a broken IPv6 route; curl masks that with happy-eyeballs, the app did not.
+
 ## 0.7.1 — 2026-12-20 (branch `fix/0.7.1-user-data-dir`)
 
 - Data now lives in the home folder, not next to the binary: the database is `~/.local/share/poe2-market-ml/market_history.db`, logs are `~/.cache/poe2-market-ml/logs/`, icons are `~/.cache/poe2-market-ml/icons/`. Before this, a packaged install in `/opt` (root-owned, from `sudo cp -r`) crashed on startup for a normal user, because the app tried to create `cache/logs` in the install folder. Installing to `/opt` root-owned is now fine and needs no `chown` step. On first run, an existing database next to the binary (the release folder or the repo folder) is copied to the new location — copied, never moved or deleted — and the home copy is the one used from then on. Stash, sales ledger, watchlist and portfolio history come with it.
