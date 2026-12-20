@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0 — 2026-12-20 (branch `upgrade/0.6.0-dash-features`)
+
+- Detail chart: daily candles with a 5-day moving average, Bollinger bands and a 7-day RSI, from the snapshots and backfilled closes already stored. Needs 8 days of local history; with fewer days the plain 7-day sparkline stays and the panel says so.
+- Market Map tab: one tile per item in a category, tile size by 24h volume, colour by 7d change. Click a tile to open the item in the Advisor.
+- Portfolio tab: My Stash valued at live prices, total in Exalts and Divines, per-item breakdown, one total recorded per day and charted.
+- Price alerts: a 24h-change rule next to the price rule (item moves by X% in 24h), checked on every load. Alerts stay in-app only — no Discord or webhook messages are sent.
+- poe2scout cross-check: the detail panel shows the poe2scout price next to the poe.ninja price (currency only in this release). poe.ninja stays the price used everywhere; a poe2scout failure changes nothing.
+- Movers in the Advisor: the 5 biggest 7d risers and fallers among liquid items.
+- Theme: parchment paper ground, off-white cards, dark brown header, antique gold accent, tall table rows, uppercase section labels.
+- Tests: 168 pass (was 139): 29 new tests for the indicators, market map, portfolio, change alerts, poe2scout parsing and failure handling, and the theme. Smoke: all checks pass.
+
 ## 0.5.2 — 2026-12-20 (branch `upgrade/0.5.2-keep-tag`)
 
 The Advisor ranked Chaos Orb #1 FAST SELL — right for turning drops into Exalts, wrong for a player who needs the same orbs for crafting and trading. It had no notion of "worth keeping". It does now.

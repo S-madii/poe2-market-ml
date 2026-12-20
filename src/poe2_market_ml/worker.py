@@ -212,6 +212,39 @@ class SnapshotSyncWorker(QThread):
             self.failed.emit(f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=3)}")
 
 
+class ScoutWorker(QThread):
+    """poe2scout cross-check prices on their own thread (0.6.0).
+
+    Runs after the data load, like MLWorker: poe.ninja prices are
+    already shown, and a poe2scout failure only reports via failed —
+    it never touches the load result.
+    """
+
+    done = Signal(object)  # dict[str, float]: item name -> price in Ex
+    failed = Signal(str)
+
+    def __init__(self, league: str, seq: int = 0) -> None:
+        super().__init__()
+        self.league, self.seq = league, seq
+
+    def run(self) -> None:
+        from poe2_market_ml.data.scout import Poe2ScoutClient
+
+        started = time.monotonic()
+        log.info("scout #%d started: league=%r", self.seq, self.league)
+        try:
+            db = MarketDatabase()
+            prices = Poe2ScoutClient(db).fetch_currency(self.league)
+            log.info("scout #%d finished in %.1fs: %d prices", self.seq, time.monotonic() - started, len(prices))
+            if prices:
+                self.done.emit(prices)
+            else:
+                self.failed.emit("poe2scout returned no prices")
+        except Exception as exc:  # keep the UI alive no matter what
+            log.exception("scout #%d failed after %.1fs", self.seq, time.monotonic() - started)
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
 class MLWorker(QThread):
     """Trains the price forecaster on its own thread, after the data load.
 

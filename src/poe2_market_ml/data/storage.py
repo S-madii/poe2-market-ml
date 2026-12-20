@@ -19,7 +19,7 @@ DB_PATH = APP_DIR / "market_history.db"
 CACHE_TTL_SECONDS = 20 * 60
 SNAPSHOT_MIN_INTERVAL = 10 * 60
 # Schema version. Bump when the schema changes and add a step in _migrate().
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SNAPSHOT_RETENTION_DAYS = 90
 
 
@@ -40,6 +40,8 @@ class WatchEntry:
     threshold_ex: float
     enabled: bool
     last_triggered_at: int | None
+    kind: str = "price"  # "price": cross threshold_ex; "change": move pct % in 24h
+    pct: float | None = None
 
 
 @dataclass
@@ -87,9 +89,11 @@ class MarketDatabase:
 
     def _migrate(self, conn: sqlite3.Connection) -> None:
         """Tiny migration runner. v1 -> v2 adds alerts + net-worth history;
-        v2 -> v3 adds the realised-profit ledger (0.4.0). Each step runs
-        only if the DB is older than it, so existing DBs migrate in place
-        and new DBs get everything via _init_db + this runner."""
+        v2 -> v3 adds the realised-profit ledger (0.4.0); v3 -> v4 adds
+        the portfolio history and the 24h-change alert kind (0.6.0).
+        Each step runs only if the DB is older than it, so existing DBs
+        migrate in place and new DBs get everything via _init_db + this
+        runner."""
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         orig_version = version
         if version < 2:
@@ -155,6 +159,30 @@ class MarketDatabase:
                 """
             )
             version = 3
+        if version < 4:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS portfolio_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    recorded_at INTEGER NOT NULL,
+                    league TEXT NOT NULL,
+                    total_ex REAL NOT NULL,
+                    total_divine REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_portfolio_league_time
+                    ON portfolio_history (league, recorded_at);
+                """
+            )
+            for table, col, ddl in (
+                ("watchlist", "kind", "TEXT NOT NULL DEFAULT 'price'"),
+                ("watchlist", "pct", "REAL"),
+                ("alerts", "kind", "TEXT NOT NULL DEFAULT 'price'"),
+                ("alerts", "pct", "REAL"),
+            ):
+                existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                if col not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+            version = 4
         if version != orig_version:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             log.info("migrated database schema v%s -> v%s", orig_version, SCHEMA_VERSION)
@@ -613,23 +641,28 @@ class MarketDatabase:
     def get_watchlist(self, league: str) -> list[WatchEntry]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, item_id, name, direction, threshold_ex, enabled, last_triggered_at FROM watchlist WHERE league = ? ORDER BY name",
+                "SELECT id, item_id, name, direction, threshold_ex, enabled, last_triggered_at, kind, pct"
+                " FROM watchlist WHERE league = ? ORDER BY name",
                 (league,),
             ).fetchall()
-        return [WatchEntry(int(r[0]), r[1], r[2], r[3], float(r[4]), bool(r[5]), r[6]) for r in rows]
+        return [WatchEntry(int(r[0]), r[1], r[2], r[3], float(r[4]), bool(r[5]), r[6],
+                         r[7] or "price", None if r[8] is None else float(r[8])) for r in rows]
 
-    def add_watch(self, league: str, item_id: str, name: str, direction: str, threshold_ex: float) -> bool:
+    def add_watch(self, league: str, item_id: str, name: str, direction: str, threshold_ex: float,
+                  kind: str = "price", pct: float | None = None) -> bool:
         """Insert a watch; returns False when an identical watch already exists."""
         with self._connect() as conn:
             cur = conn.execute(
-                "INSERT OR IGNORE INTO watchlist (league, item_id, name, direction, threshold_ex) VALUES (?, ?, ?, ?, ?)",
-                (league, item_id, name, direction, threshold_ex),
+                "INSERT OR IGNORE INTO watchlist (league, item_id, name, direction, threshold_ex, kind, pct)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (league, item_id, name, direction, threshold_ex, kind, pct),
             )
             if cur.rowcount == 0:
                 # Same item+direction exists — update its threshold instead of duplicating.
                 conn.execute(
-                    "UPDATE watchlist SET threshold_ex = ?, name = ? WHERE league = ? AND item_id = ? AND direction = ?",
-                    (threshold_ex, name, league, item_id, direction),
+                    "UPDATE watchlist SET threshold_ex = ?, name = ?, kind = ?, pct = ?"
+                    " WHERE league = ? AND item_id = ? AND direction = ?",
+                    (threshold_ex, name, kind, pct, league, item_id, direction),
                 )
                 return False
             return True
@@ -643,23 +676,27 @@ class MarketDatabase:
         direction: str
         threshold_ex: float
         price_ex: float
+        kind: str = "price"
+        pct: float | None = None
 
-    def record_alert(self, league: str, item_id: str, name: str, direction: str, threshold_ex: float, price_ex: float) -> None:
+    def record_alert(self, league: str, item_id: str, name: str, direction: str, threshold_ex: float,
+                     price_ex: float, kind: str = "price", pct: float | None = None) -> None:
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO alerts (triggered_at, league, item_id, name, direction, threshold_ex, price_ex)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (int(time.time()), league, item_id, name, direction, threshold_ex, price_ex),
+                "INSERT INTO alerts (triggered_at, league, item_id, name, direction, threshold_ex, price_ex, kind, pct)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (int(time.time()), league, item_id, name, direction, threshold_ex, price_ex, kind, pct),
             )
 
     def get_alert_history(self, league: str, limit: int = 100) -> list["MarketDatabase.AlertRecord"]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT triggered_at, item_id, name, direction, threshold_ex, price_ex FROM alerts"
+                "SELECT triggered_at, item_id, name, direction, threshold_ex, price_ex, kind, pct FROM alerts"
                 " WHERE league = ? ORDER BY triggered_at DESC LIMIT ?",
                 (league, limit),
             ).fetchall()
-        return [self.AlertRecord(int(r[0]), r[1], r[2], r[3], float(r[4]), float(r[5])) for r in rows]
+        return [self.AlertRecord(int(r[0]), r[1], r[2], r[3], float(r[4]), float(r[5]),
+                                 r[6] or "price", None if r[7] is None else float(r[7])) for r in rows]
 
     def clear_alert_history(self, league: str) -> None:
         with self._connect() as conn:
@@ -688,6 +725,36 @@ class MarketDatabase:
                 (league, limit),
             ).fetchall()
         return [(int(r[0]), float(r[1]), float(r[2]), float(r[3])) for r in rows]
+
+    # portfolio history (new in 0.6.0): one total-value point per day.
+    def record_portfolio_history(self, league: str, total_ex: float, total_divine: float) -> None:
+        """Record one portfolio point, at most once per calendar day."""
+        import datetime as _dt
+
+        today = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(recorded_at) FROM portfolio_history WHERE league = ?", (league,)
+            ).fetchone()
+            if row and row[0]:
+                last_day = _dt.datetime.fromtimestamp(int(row[0]), _dt.timezone.utc).strftime("%Y-%m-%d")
+                if last_day == today:
+                    return
+            conn.execute(
+                "INSERT INTO portfolio_history (recorded_at, league, total_ex, total_divine)"
+                " VALUES (?, ?, ?, ?)",
+                (int(time.time()), league, float(total_ex), float(total_divine)),
+            )
+
+    def get_portfolio_history(self, league: str, limit: int = 90) -> list[tuple[int, float, float]]:
+        """(recorded_at, total_ex, total_divine), oldest first."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT recorded_at, total_ex, total_divine FROM portfolio_history"
+                " WHERE league = ? ORDER BY recorded_at ASC LIMIT ?",
+                (league, limit),
+            ).fetchall()
+        return [(int(r[0]), float(r[1]), float(r[2])) for r in rows]
 
     # realised-profit ledger (new in 0.4.0)
     def add_sale(self, league: str, item_id: str, name: str, category: str, qty: int,

@@ -107,12 +107,12 @@ def main() -> int:
         check(f"detail buttons reachable by scrolling at {width}x{height}",
               not unreachable, f"unreachable={unreachable} scroll_max={bar.maximum()}")
     # Settings tab must scroll too (its content is ~780px tall).
-    # 0.4.0: Profit tab is 6, Settings is 7.
-    win.tabs.setCurrentIndex(7)
+    # 0.6.0: Profit tab is 6, Market Map 7, Portfolio 8, Settings 9.
+    win.tabs.setCurrentIndex(9)
     QApplication.processEvents()
     win.resize(1366, 768)
     QApplication.processEvents()
-    st = win.tabs.widget(7)
+    st = win.tabs.widget(9)
     check("settings tab scrolls at 1366x768",
           st.verticalScrollBar().maximum() > 0,
           f"scroll_max={st.verticalScrollBar().maximum()}")
@@ -391,6 +391,45 @@ def main() -> int:
           f"recs={len(win.recs)} first={win.recs[0].farm_line if win.recs else ''}")
     check("ML KPI says info only, not a prediction",
           "Info only" in win.k_model.value.text(), win.k_model.value.text())
+
+    # --- Market Map, Portfolio, Movers, poe2scout (0.6.0) ---------------
+    win.tabs.setCurrentIndex(7)
+    QApplication.processEvents()
+    win.refresh_marketmap()
+    QApplication.processEvents()
+    mm_tiles = [w for w in win.mm_grid.findChildren(QPushButton) if w.text()]
+    check("market map has tiles for the Currency category",
+          len(mm_tiles) > 0, f"tiles={len(mm_tiles)}")
+    if mm_tiles:
+        first = mm_tiles[0]
+        first.click()
+        QApplication.processEvents()
+        check("market map tile opens the item in the Advisor",
+              win.tabs.currentIndex() == 0 and win.selected_item is not None,
+              f"tab={win.tabs.currentIndex()} selected={win.selected_item}")
+    win.tabs.setCurrentIndex(8)
+    QApplication.processEvents()
+    win.refresh_portfolio()
+    QApplication.processEvents()
+    check("portfolio tab exists and shows a total",
+          win.tabs.tabText(8) == "Portfolio" and "Ex" in win.k_pf_total.value.text(),
+          f"total={win.k_pf_total.value.text()!r}")
+    check("portfolio history chart states it needs two days",
+          "two days" in win.pf_chart.chart().title() or "no history" in win.pf_chart.chart().title(),
+          win.pf_chart.chart().title())
+    win.tabs.setCurrentIndex(0)
+    QApplication.processEvents()
+    win.refresh_advisor()
+    QApplication.processEvents()
+    check("movers list has rising and falling rows",
+          win.movers_rising.text() != "—" and "Ex" in win.movers_rising.text()
+          and win.movers_falling.text() != "—" and "Ex" in win.movers_falling.text(),
+          f"rising={win.movers_rising.text()[:60]!r} falling={win.movers_falling.text()[:60]!r}")
+    check("detail panel has a poe2scout line",
+          "poe2scout" in win.det_fields and win.det_fields["poe2scout"].text() != "",
+          win.det_fields["poe2scout"].text()[:60])
+    check("detail panel says indicators need 8 days when history is short",
+          "8 days" in win.det_indicators.text(), win.det_indicators.text()[:80])
 
     # --- Price Check: paste, exchange ratios, map search, XP (0.5.3) -----
     win.tabs.setCurrentIndex(5)

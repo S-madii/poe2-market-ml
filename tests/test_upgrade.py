@@ -110,7 +110,7 @@ class StorageUpgradeTests(unittest.TestCase):
         db = _db()
         with db._connect() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-        self.assertEqual(version, 3)  # 0.4.0: v3 adds the sales ledger
+        self.assertEqual(version, 4)  # 0.6.0: v4 adds portfolio history + change alerts
         self.assertTrue(db.integrity_check())
 
     def test_prune_snapshots_removes_old_rows(self):
@@ -729,9 +729,9 @@ class WindowFitTests(unittest.TestCase):
         app, win = self._window()
         try:
             win.resize(1366, 768)
-            win.tabs.setCurrentIndex(7)  # 0.4.0: Profit tab is 6, Settings is 7
+            win.tabs.setCurrentIndex(9)  # 0.6.0: Profit is 6, Market Map 7, Portfolio 8, Settings 9
             QApplication.processEvents()
-            tab = win.tabs.widget(7)
+            tab = win.tabs.widget(9)
             self.assertIsInstance(tab, QScrollArea)
             self.assertGreater(tab.verticalScrollBar().maximum(), 0,
                                "settings content (~780px) must scroll at 768px height")

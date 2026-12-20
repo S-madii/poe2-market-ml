@@ -373,6 +373,24 @@ def check_watchlist(db: MarketDatabase, league: str, by_id: dict[str, MarketItem
         it = by_id.get(w.item_id)
         if not it:
             continue
+        if w.kind == "change":
+            # 24h change from poe.ninja's sparkline: its last point is the
+            # most recent daily return. No sparkline point, no verdict.
+            if not it.sparkline or w.pct is None:
+                continue
+            change_24h = it.sparkline[-1]
+            hit = (w.direction == "above" and change_24h >= w.pct) or (
+                w.direction == "below" and change_24h <= -w.pct
+            )
+            if not hit or (w.last_triggered_at and now - w.last_triggered_at < ALERT_COOLDOWN):
+                continue
+            db.mark_watch_triggered(w.watch_id)
+            db.record_alert(league, w.item_id, it.name, w.direction, w.threshold_ex, it.exalt_value,
+                            kind="change", pct=w.pct)
+            verb = "rose" if w.direction == "above" else "fell"
+            alerts.append(Alert(w.watch_id, f"PoE 2 price alert: {it.name}",
+                                f"{it.name} {verb} {change_24h:+.1f}% in 24h (alert at {w.pct:g}%)"))
+            continue
         hit = (w.direction == "above" and it.exalt_value >= w.threshold_ex) or (
             w.direction == "below" and it.exalt_value <= w.threshold_ex
         )
