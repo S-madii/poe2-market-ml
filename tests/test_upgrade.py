@@ -609,15 +609,15 @@ class AdvisorLayoutTests(unittest.TestCase):
             fixed_widths={0: 40, 2: 92, 3: 64, 4: 64, 6: 78, 7: 72, 8: 52, 9: 68})
         return view, model
 
-    def test_item_column_stretches_and_compact_columns_are_fixed(self):
+    def test_item_column_stretches_and_compact_columns_are_resizable(self):
         from PySide6.QtWidgets import QHeaderView
         view, _model = self._advisor_view()
         hdr = view.horizontalHeader()
         self.assertEqual(hdr.sectionResizeMode(1), QHeaderView.Stretch)
         for col, width in {0: 40, 3: 64, 6: 78, 7: 72, 8: 52, 9: 68}.items():
-            self.assertEqual(hdr.sectionResizeMode(col), QHeaderView.Fixed)
+            self.assertEqual(hdr.sectionResizeMode(col), QHeaderView.Interactive)
             self.assertEqual(view.columnWidth(col), width)
-        # Fixed columns total 594px, so at a 1280px window the stretch
+        # Compact columns total 594px, so at a 1280px window the stretch
         # Item column gets ~270px — enough for "Uncut Spirit Gem (Level 14)".
         fixed_total = sum(view.columnWidth(c) for c in (0, 2, 3, 4, 5, 6, 7, 8, 9))
         self.assertLessEqual(fixed_total, 600)

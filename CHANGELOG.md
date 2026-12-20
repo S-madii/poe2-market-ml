@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.4 — 2026-12-20 (branch `fix/0.7.4-resizable-columns`)
+
+- Table columns are resizable by dragging the header edges. The Advisor Ex column was fixed at 52px, so Mirror of Kalandra's "499,123" showed as "499..." with no way to see the full value. Every non-stretch column is now Interactive: columns the user has not dragged are fitted to their widest content on each load (never narrower than their designed width), a dragged width is never undone by a refresh, and dragged widths persist across restarts in QSettings (each column capped at 240px, 720px total, so a saved wide column cannot push the rest off-screen at the 1000px minimum width). Clicking a header still sorts. The same applies to Flip Finder, Price Check, Profit, Portfolio, the sell plan, Buy & Plan, alert history, and the stash, watchlist and shopping-list tables; the delete-button columns stay fixed.
+- Market Map tiles at 1000x600 showed 3 text lines in a 59px tile that needs 62px, clipping the last line. The tile label gate now uses the button's own fontMetrics, the same measure the layout audit uses.
+
 ## Unreleased (branch `improve/ml-features-ci-docs`)
 
 - ML forecaster: richer features (window momentum, latest-vs-mean reversion, range, downside mean, and a fixed category one-hot block on top of the existing returns/liquidity/price features) and an empirical 80% forecast interval from walk-forward residuals (`ModelReport.residual_p10`/`residual_p90`, `PriceForecaster.forecast_interval_pct()`), so a point forecast can be shown with the range recent misses imply. The walk-forward gate is unchanged.

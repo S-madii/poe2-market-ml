@@ -156,6 +156,26 @@ def main() -> int:
                     clipped_pct.append((col, text))
         check(f"7d % / 24h values fit at {width}x{height}",
               not clipped_pct, f"clipped={clipped_pct}")
+        # 0.7.4: the Ex/Ch columns were Fixed at 52px, so Mirror of
+        # Kalandra's "499,123" showed as "499..." with no way to widen
+        # it. Columns are Interactive now and fitted to their widest
+        # content on load — every visible Ex/Ch value must fit whole.
+        clipped_ex = []
+        for r in range(min(win.adv_view.model().rowCount(), 20)):
+            for col in (3, 4):
+                text = win.adv_view.model().data(win.adv_view.model().index(r, col)) or ""
+                if fm7.horizontalAdvance(text) + 10 > win.adv_view.columnWidth(col):
+                    clipped_ex.append((col, text))
+        check(f"Ex / Ch values fit at {width}x{height}",
+              not clipped_ex, f"clipped={clipped_ex}")
+        # Columns are user-resizable: every non-stretch Advisor column
+        # is Interactive, and dragging an edge must not break sorting.
+        from PySide6.QtWidgets import QHeaderView as _QHV
+        _hdr = win.adv_view.horizontalHeader()
+        check(f"advisor columns resizable at {width}x{height}",
+              all(_hdr.sectionResizeMode(c) in (_QHV.Interactive, _QHV.Stretch)
+                  for c in range(_hdr.count())),
+              f"modes={[str(_hdr.sectionResizeMode(c)) for c in range(_hdr.count())]}")
 
     # --- Detail panel values fit inside the panel (dark theme) ----------
     # Select the first row, then every value label's right edge must sit
