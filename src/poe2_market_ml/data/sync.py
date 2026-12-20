@@ -229,25 +229,60 @@ def _single_instance_lock(repo_dir: Path):
     Used at startup so a second app instance never merges while the
     first one is running. The lock file lives under cache/ (gitignored)
     and is released on exit from the context.
-    """
-    import fcntl
 
+    Cross-platform: ``fcntl.flock`` on POSIX, ``msvcrt.locking`` on
+    Windows (``fcntl`` does not exist there — importing it at module
+    level would break the whole sync module on Windows). If neither
+    is available the lock is skipped and True is yielded: the merge
+    itself is idempotent and runs in one transaction, so the worst
+    case is a wasted second run, not a corrupt database.
+    """
     lock_path = repo_dir / "cache" / "snapshot-sync.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    held = False
-    handle = lock_path.open("w")
+    # Binary mode: msvcrt.locking on Windows requires it.
+    handle = lock_path.open("w+b")
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        held = True
-        yield True
-    except BlockingIOError:
-        yield False
-    finally:
-        if held:
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None  # type: ignore[assignment]
+        if fcntl is not None:
+            held = False
             try:
-                fcntl.flock(handle, fcntl.LOCK_UN)
-            except OSError:
-                pass
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = True
+                yield True
+            except BlockingIOError:
+                yield False
+            finally:
+                if held:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+            return
+        try:
+            import msvcrt
+        except ImportError:
+            msvcrt = None  # type: ignore[assignment]
+        if msvcrt is None:
+            log.info("snapshot auto-sync: no file locking available, merging without a lock")
+            yield True
+            return
+        held = False
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            held = True
+            yield True
+        except OSError:
+            yield False
+        finally:
+            if held:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+    finally:
         handle.close()
 
 

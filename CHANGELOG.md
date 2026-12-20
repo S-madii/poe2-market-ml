@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased (branch `ci/windows-release-build`)
+
+Windows release build. The app is Python/PySide6 and had no Windows-only code in the pricing, Advisor, stash, ledger or ML paths, but three Linux-only pieces would have broken a Windows build or lied to the user there, and all three are now guarded:
+
+- `scripts/collector.py` drove `systemctl` unconditionally — its `subprocess.run` raises `FileNotFoundError` when systemctl is missing, and `main.py` calls `collector.status()` on startup. `install()`, `uninstall()` and `status()` now report plainly that the hourly collector needs systemd and is not available on the platform, and the Settings text says so too. The GitHub Actions collector covers this on Windows.
+- `platform/desktop_integration.py` wrote freedesktop `.desktop` files. On Windows its functions are no-ops: the menu and autostart controls in Settings are disabled and say the feature is Linux-only, instead of writing files Windows never reads and claiming the app is in a menu.
+- `data/sync.py` imported `fcntl` at lock time (no `fcntl` on Windows), which silently disabled the startup snapshot auto-sync there. The lock now uses `fcntl.flock` on POSIX and `msvcrt.locking` on Windows, and falls back to merging without a lock if neither exists — the merge is idempotent and runs in one transaction.
+- `.github/workflows/release.yml` builds the same PyInstaller spec on `windows-latest` (Python 3.12), smoke-tests the built `.exe` headless (app stays running, a load finishes, no traceback in the log), zips the bundle and uploads it as an artifact. It runs on tag push (`v*`) and on manual dispatch, and it never publishes a GitHub Release — the zip is attached by hand after checking it. The Linux release is unchanged (`make release`).
+- Tests: 116 pass (was 104): 12 new platform tests. Smoke: 42 checks, all pass. The Windows build itself was not run — there is no Windows machine on this VM — so the workflow is untested until it is triggered.
+
 ## 0.5.1 — 2026-12-20 (unreleased, branch `fix/snapshot-sync-merge`)
 
 Fixes a data-loss risk in the 0.5.0 collector docs: they told the user
