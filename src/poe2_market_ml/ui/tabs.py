@@ -41,7 +41,9 @@ def card(parent_layout=None, margins=(16, 14, 16, 14)) -> tuple[QFrame, QVBoxLay
 
 
 def section(text: str) -> QLabel:
-    lbl = QLabel(text)
+    """Section heading: small uppercase micro-label (0.6.0 parchment
+    theme). The text itself stays plain; only the case changes."""
+    lbl = QLabel(text.upper())
     lbl.setObjectName("Section")
     return lbl
 
@@ -82,7 +84,7 @@ def make_view(model: RowModel, spark_cols=(), badge_cols=(), stretch_col: int | 
     v.setSelectionMode(QAbstractItemView.SingleSelection)
     v.setEditTriggers(QAbstractItemView.NoEditTriggers)
     v.verticalHeader().setVisible(False)
-    v.verticalHeader().setDefaultSectionSize(34)
+    v.verticalHeader().setDefaultSectionSize(56)
     v.setShowGrid(False)
     v.setWordWrap(False)
     v.setIconSize(v.iconSize().__class__(24, 24))

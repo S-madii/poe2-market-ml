@@ -6,7 +6,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCharts import QChart, QChartView, QDateTimeAxis, QLineSeries, QValueAxis
+from PySide6.QtCharts import (
+    QCandlestickSeries,
+    QCandlestickSet,
+    QChart,
+    QChartView,
+    QDateTimeAxis,
+    QLineSeries,
+    QValueAxis,
+)
 from PySide6.QtCore import (QAbstractTableModel, QDateTime, QEvent, QMargins, QModelIndex, QObject, QPointF, QRectF,
                             QSortFilterProxyModel, Qt)
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
@@ -19,6 +27,7 @@ from poe2_market_ml.ui.theme import (
     CARD,
     FAINT,
     GOLD,
+    GOLD_TEXT,
     GREEN,
     MUTED,
     RED,
@@ -31,23 +40,23 @@ SPARK_ROLE = Qt.UserRole + 1
 OBJ_ROLE = Qt.UserRole + 2
 
 BADGE_COLORS = {
-    "SELL NOW": ("#5a1f1f", "#ff9b9b"),
-    "HOLD": ("#1f4a31", "#8ff0b5"),
-    "KEEP": ("#1f4a31", "#8ff0b5"),
-    "FAST SELL": ("#4a3a12", "#f5d77f"),
-    "STEADY": ("#24303f", "#a9c1dd"),
-    "ILLIQUID": ("#2c2c2c", "#9a9a9a"),
-    "High": ("#1f4a31", "#8ff0b5"),
-    "Medium - check bench": ("#4a3a12", "#f5d77f"),
-    "Low - EV estimate": ("#3d2a1a", "#f0b27f"),
-    "Suspicious - verify recipe in-game": ("#5a1f1f", "#ff9b9b"),
-    "TRIGGERED": ("#5a1f1f", "#ff9b9b"),
-    "WATCHING": ("#24303f", "#a9c1dd"),
-    "OFF": ("#2c2c2c", "#9a9a9a"),
-    "STRONG DIP": ("#154d2b", "#7bf5a8"),
-    "DIP": ("#1f4a31", "#8ff0b5"),
-    "FAIR": ("#24303f", "#a9c1dd"),
-    "HIGH": ("#5a1f1f", "#ff9b9b"),
+    "SELL NOW": ("#f3d9d3", "#8a2f22"),
+    "HOLD": ("#d5ead9", "#1f5c36"),
+    "KEEP": ("#d5ead9", "#1f5c36"),
+    "FAST SELL": ("#f3e6bd", "#7a5c10"),
+    "STEADY": ("#dde6f0", "#33507a"),
+    "ILLIQUID": ("#e8e4d8", "#6d6250"),
+    "High": ("#d5ead9", "#1f5c36"),
+    "Medium - check bench": ("#f3e6bd", "#7a5c10"),
+    "Low - EV estimate": ("#f3ddc8", "#8a5a1f"),
+    "Suspicious - verify recipe in-game": ("#f3d9d3", "#8a2f22"),
+    "TRIGGERED": ("#f3d9d3", "#8a2f22"),
+    "WATCHING": ("#dde6f0", "#33507a"),
+    "OFF": ("#e8e4d8", "#6d6250"),
+    "STRONG DIP": ("#c4e8cf", "#14532a"),
+    "DIP": ("#d5ead9", "#1f5c36"),
+    "FAIR": ("#dde6f0", "#33507a"),
+    "HIGH": ("#f3d9d3", "#8a2f22"),
 }
 
 _ASSETS = (Path(__file__).resolve().parent / "assets").as_posix()
@@ -290,7 +299,7 @@ class KpiCard(QFrame):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(14, 10, 14, 10)
         lay.setSpacing(2)
-        self.label = QLabel(label)
+        self.label = QLabel(label.upper())
         self.label.setObjectName("CardLabel")
         self.value = QLabel(value)
         self.value.setObjectName("CardValue")
@@ -318,11 +327,11 @@ class PriceChart(QChartView):
 
     def _base_chart(self, title: str) -> QChart:
         ch = QChart()
-        ch.setTheme(QChart.ChartThemeDark)
+        ch.setTheme(QChart.ChartThemeLight)
         ch.setBackgroundBrush(QBrush(QColor(CARD)))
-        ch.setBackgroundRoundness(8)
+        ch.setBackgroundRoundness(6)
         ch.setTitle(title)
-        ch.setTitleBrush(QBrush(QColor(GOLD)))
+        ch.setTitleBrush(QBrush(QColor(GOLD_TEXT)))
         tf = QFont(self.font())
         tf.setBold(True)
         ch.setTitleFont(tf)
@@ -389,7 +398,7 @@ class PriceChart(QChartView):
         ax.setFormat("dd MMM")
         ax.setLabelsColor(QColor(MUTED))
         ax.setLabelsFont(self._small_font())
-        ax.setGridLineColor(QColor("#3a3222"))
+        ax.setGridLineColor(QColor("#ddd5c2"))
         ax.setRange(QDateTime.fromMSecsSinceEpoch(min(all_ts)), QDateTime.fromMSecsSinceEpoch(max(all_ts)))
         ay = QValueAxis()
         lo, hi = min(all_vals), max(all_vals)
@@ -398,7 +407,73 @@ class PriceChart(QChartView):
         ay.setLabelFormat("%.2f")
         ay.setLabelsColor(QColor(MUTED))
         ay.setLabelsFont(self._small_font())
-        ay.setGridLineColor(QColor("#3a3222"))
+        ay.setGridLineColor(QColor("#ddd5c2"))
+        ch.addAxis(ax, Qt.AlignBottom)
+        ch.addAxis(ay, Qt.AlignLeft)
+        for s in ch.series():
+            s.attachAxis(ax)
+            s.attachAxis(ay)
+        self.setChart(ch)
+
+    def show_ohlc(self, name: str, candles: list, ma: list | None = None,
+                  bollinger: tuple | None = None) -> None:
+        """Candlestick chart from daily OHLC plus moving-average and
+        Bollinger lines. candles: [(day "YYYY-MM-DD", open, high, low,
+        close)] in Exalts, oldest first. ma: [(day, value)] or None.
+        bollinger: ((day, upper), (day, lower)) or None."""
+        import datetime as _dt
+
+        if len(candles) < 2:
+            self.show_empty(f"{name} — not enough history for candles")
+            return
+        ch = self._base_chart(f"{name} — daily candles in Exalts")
+        series = QCandlestickSeries()
+        series.setName("Daily candle")
+        series.setIncreasingColor(QColor(GREEN))
+        series.setDecreasingColor(QColor(RED))
+        series.setBodyOutlineVisible(False)
+        all_vals: list[float] = []
+        all_ts: list[int] = []
+        for day, o, h, l, c in candles:
+            ts = int(_dt.datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=_dt.timezone.utc).timestamp() * 1000)
+            series.append(QCandlestickSet(o, h, l, c, ts))
+            all_vals += [h, l]
+            all_ts.append(ts)
+        ch.addSeries(series)
+
+        def _line(points, label, color, width=1.8):
+            if not points or len(points) < 2:
+                return
+            s = QLineSeries()
+            s.setName(label)
+            s.setPen(QPen(QColor(color), width))
+            for day, v in points:
+                ts = int(_dt.datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=_dt.timezone.utc).timestamp() * 1000)
+                s.append(ts, v)
+                all_vals.append(v)
+            ch.addSeries(s)
+
+        if ma:
+            _line(ma, "Moving average (5d)", GOLD_TEXT, 2.0)
+        if bollinger:
+            upper, lower = bollinger
+            _line(upper, "Bollinger upper", MUTED, 1.2)
+            _line(lower, "Bollinger lower", MUTED, 1.2)
+
+        ax = QDateTimeAxis()
+        ax.setFormat("dd MMM")
+        ax.setLabelsColor(QColor(MUTED))
+        ax.setLabelsFont(self._small_font())
+        ax.setGridLineColor(QColor("#ddd5c2"))
+        ax.setRange(QDateTime.fromMSecsSinceEpoch(min(all_ts)), QDateTime.fromMSecsSinceEpoch(max(all_ts)))
+        ay = QValueAxis()
+        lo, hi = min(all_vals), max(all_vals)
+        pad = (hi - lo) * 0.12 or max(0.05, hi * 0.1)
+        ay.setRange(max(0.0, lo - pad), hi + pad)
+        ay.setLabelFormat("%.2f")
+        ay.setLabelsColor(QColor(MUTED))
+        ay.setLabelsFont(self._small_font())
+        ay.setGridLineColor(QColor("#ddd5c2"))
         ch.addAxis(ax, Qt.AlignBottom)
         ch.addAxis(ay, Qt.AlignLeft)
         for s in ch.series():
