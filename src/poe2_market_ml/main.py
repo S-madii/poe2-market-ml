@@ -241,6 +241,8 @@ class MainWindow(QMainWindow):
         self.last_parsed: ParsedItem | None = None
         self.last_parsed_item: MarketItem | None = None
         self._really_quit = False
+        self._close_pending = False  # a deferred close is waiting on workers
+        self._shutting_down = False  # set by _stop_workers: start no new work
         self._stash_loading = False
         # 0.5.0: the last sale logged from the Sell plan, for Undo.
         self._last_sale: SaleRecord | None = None
@@ -1891,6 +1893,39 @@ class MainWindow(QMainWindow):
         else:
             self.refresh_timer.start(max(20, m) * 60_000)
 
+    def _stop_workers(self, timeout_ms: int = 30_000) -> bool:
+        """Wait for every background QThread to finish; True when none runs.
+
+        Qt aborts the process if a QThread object is destroyed while its
+        thread is still running ("QThread: Destroyed while thread '' is
+        still running", exit 134). That killed CI run 50565731324 on
+        Python 3.11: the tests close the window with win.close(), which
+        only *posts* a close event, and the window — with its still-running
+        DataWorker/MLWorker — is garbage-collected before the event is
+        delivered, so closeEvent's waits never run. Every worker here is
+        bounded (fetcher timeouts, bounded ML training, finite backfill /
+        sync), so a generous wait ends; the return value tells the caller
+        whether it is safe to destroy the window yet. It also sets
+        _shutting_down first: a worker's done signal is queued, so it can
+        be delivered after this returns — without the flag, _on_loaded
+        would start a fresh MLWorker on a window about to be destroyed.
+        """
+        self._shutting_down = True
+        workers = [w for w in (self.worker, self._ml_worker,
+                               self._backfill_worker, self._sync_worker)
+                   if w is not None]
+        stopped = True
+        for worker in workers:
+            if worker.isRunning():
+                worker.wait(timeout_ms)
+                stopped = stopped and not worker.isRunning()
+        return stopped
+
+    def _retry_close(self) -> None:
+        """Close again once deferred workers have finished (see closeEvent)."""
+        self._close_pending = False
+        self.close()
+
     def closeEvent(self, event) -> None:  # noqa: N802
         self._save_settings()
         if not self._really_quit and self.tray_close.isChecked() and self.tray.isVisible():
@@ -1900,11 +1935,19 @@ class MainWindow(QMainWindow):
                 self.notify("Still running", "PoE 2 Market Advisor keeps running in the tray. Right-click the icon to quit.")
                 self.settings.setValue("tray_hint_shown", True)
             return
-        if self.worker and self.worker.isRunning():
-            self.worker.wait(3000)
-        if self._ml_worker and self._ml_worker.isRunning():
-            # Training is background-only; do not hold up quitting for it.
-            self._ml_worker.wait(1000)
+        if not self._stop_workers():
+            # A worker is still running after the waits: destroying the
+            # window now would abort the process (see _stop_workers).
+            # Hide, and close again once every worker has finished.
+            self.hide()
+            event.ignore()
+            if not getattr(self, "_close_pending", False):
+                self._close_pending = True
+                for worker in (self.worker, self._ml_worker,
+                               self._backfill_worker, self._sync_worker):
+                    if worker is not None and worker.isRunning():
+                        worker.finished.connect(self._retry_close)
+            return
         self.tray.hide()
         event.accept()
         QApplication.quit()
@@ -1931,6 +1974,8 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ data loading
     def load_market(self, force: bool, cache_only: bool = False) -> None:
+        if getattr(self, "_shutting_down", False):
+            return  # teardown started: start no new worker (see _stop_workers)
         if self.worker and self.worker.isRunning():
             if not self._load_timed_out:
                 # Was a silent no-op: F5 / Retry while a load was running
@@ -2121,6 +2166,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ ML training
     def _start_ml_training(self, items: list, league: str) -> None:
         """Start (or queue) background ML training for the loaded items."""
+        if getattr(self, "_shutting_down", False):
+            return  # teardown started: start no new worker (see _stop_workers)
         if not ml_enabled():
             log.info("ML training disabled (POE2_ML=off) — forecasts stay info-only")
             self.forecaster.report.note = "ML training disabled (POE2_ML=off) — forecasts are info only"
