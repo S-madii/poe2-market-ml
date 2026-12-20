@@ -26,6 +26,7 @@ a = Analysis(
     pathex=[str(SPEC_DIR / "src"), str(SPEC_DIR / "scripts")],
     binaries=[],
     datas=collect_data_files("poe2_market_ml")
+    + collect_data_files("certifi")
     + [
         # Belt and braces: the two data files the app reads via __file__
         # (act_mapper reads domain/drop_rules.json, widgets.py reads

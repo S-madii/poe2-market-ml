@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.3 — 2026-12-20 (branch `fix/0.7.3-bundled-ca-certs`)
+
+- TLS works on non-Ubuntu Linux again. The release is built on Ubuntu, so the bundled OpenSSL looked for Ubuntu's CA cert path and every HTTPS request failed on Arch with `SSLCertVerificationError: unable to get local issuer certificate`, while curl worked fine. At startup the app now points `SSL_CERT_FILE` at the certifi bundle shipped inside the app, unless the user set their own — a user-set value always wins, and startup never fails over this. The desktop file does not change: it stays a plain launch command, no `SSL_CERT_FILE` workaround needed. certifi is now a declared dependency and is collected explicitly into the PyInstaller bundle.
+
 ## 0.7.2 — 2026-12-20 (branch `fix/0.7.2-map-click-stash-spinbox`)
 
 - Market Map tile click now opens the item in the Advisor: it clears the search, shows the item's category, unchecks the hide-illiquid / keep-worthy filters if they hid the item, then selects the row, scrolls it into view and fills the detail panel. Before, clicking a tile only switched tabs when the item was filtered out or past the 200-row cap.
