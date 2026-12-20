@@ -63,6 +63,12 @@ def main() -> int:
         check("market loads", False, "no market after 30s")
         return 1
     check("market loads", True, f"{len(win.market.items)} items")
+    # 0.7.0: the row count lives in the status bar now, not as a tooltip
+    # on the Price history card. Check it right after load — later steps
+    # (sales, undo) overwrite the status message with their own text.
+    check("status bar shows the row count",
+          "rows in local database" in win.statusBar().currentMessage(),
+          win.statusBar().currentMessage()[:80])
     # ML training is background-only now; wait briefly, do not require it.
     wait_for(lambda: not win._ml_training, 15.0, "ML training")
     print(f"ML trained={win.forecaster.report.trained} useful={win.forecaster.report.useful}")
@@ -190,7 +196,7 @@ def main() -> int:
     # Chaos Orb is core currency, so its row carries a KEEP badge in the
     # last column and the same note in the detail panel; the tag is
     # advice only and does not change the rank order.
-    keep_col = win.adv_model.columnCount() - 1
+    keep_col = next(i for i, c in enumerate(win.adv_model.cols) if c.key == "keep")
     keep_rows = [r for r in range(win.adv_model.rowCount())
                  if win.adv_model.data(win.adv_model.index(r, keep_col)) == "KEEP"]
     check("KEEP tag present on core currency rows", bool(keep_rows),
@@ -397,9 +403,21 @@ def main() -> int:
     QApplication.processEvents()
     win.refresh_marketmap()
     QApplication.processEvents()
-    mm_tiles = [w for w in win.mm_grid.findChildren(QPushButton) if w.text()]
+    mm_tiles = [w for w in win.mm_view.findChildren(QPushButton) if w.text() and w.isVisible()]
     check("market map has tiles for the Currency category",
           len(mm_tiles) > 0, f"tiles={len(mm_tiles)}")
+    # Treemap tiles must not overlap: the old grid layout put 2-row
+    # tiles over the row below them.
+    rects = [w.geometry() for w in mm_tiles]
+    overlaps = []
+    for i, a in enumerate(rects):
+        for b in rects[i + 1:]:
+            if a.intersects(b):
+                overlaps.append((a, b))
+    check("market map tiles do not overlap", not overlaps, f"overlaps={len(overlaps)}")
+    check("market map Exalted Orb tile shows 0.0%",
+          any("Exalted Orb" in w.text() and "0.0%" in w.text() for w in mm_tiles),
+          f"tiles={[w.text() for w in mm_tiles if 'Exalted' in w.text()]}")
     if mm_tiles:
         first = mm_tiles[0]
         first.click()
@@ -422,9 +440,22 @@ def main() -> int:
     win.refresh_advisor()
     QApplication.processEvents()
     check("movers list has rising and falling rows",
-          win.movers_rising.text() != "—" and "Ex" in win.movers_rising.text()
-          and win.movers_falling.text() != "—" and "Ex" in win.movers_falling.text(),
-          f"rising={win.movers_rising.text()[:60]!r} falling={win.movers_falling.text()[:60]!r}")
+          any("Ex" in c.text() for c in win.movers_rising)
+          and any("Ex" in c.text() for c in win.movers_falling),
+          f"rising={[c.text()[:40] for c in win.movers_rising]} falling={[c.text()[:40] for c in win.movers_falling]}")
+    # 0.7.0: movers must be liquid items with sane 24h moves — no thin
+    # unique at +3020% and no -95% faller.
+    import re as _re
+    mover_pcts = [_re.search(r"\(([-+][0-9.]+)%\)", c.text()) for c in
+                  list(win.movers_rising) + list(win.movers_falling)]
+    mover_pcts = [float(m.group(1)) for m in mover_pcts if m]
+    check("movers show no launch-week junk moves",
+          mover_pcts and all(abs(p) < 100 for p in mover_pcts),
+          f"pcts={mover_pcts}")
+    check("movers hide thin entries and say so",
+          "thinly traded" in win.movers_trend.text(), win.movers_trend.text()[:100])
+    check("price history card carries no tooltip",
+          win.k_hist.toolTip() == "", repr(win.k_hist.toolTip()))
     check("detail panel has a poe2scout line",
           "poe2scout" in win.det_fields and win.det_fields["poe2scout"].text() != "",
           win.det_fields["poe2scout"].text()[:60])
@@ -479,6 +510,52 @@ def main() -> int:
     check("XP log records one entry and asks for a second",
           len(win._xp_entries) == 1 and "twice" in win.xp_summary.text(),
           f"entries={len(win._xp_entries)} summary={win.xp_summary.text()}")
+
+    # --- Clipping audit (0.7.0) ------------------------------------------
+    # The 0.6.0 smoke run passed while the Price Check tab was visibly
+    # broken: buttons squeezed to 8px tall, labels cut in half. A layout
+    # that cannot fit its content shrinks widgets below their minimum
+    # size hint, so check every visible button, label, line edit and
+    # text edit on every tab, at both window sizes, against its own
+    # minimum height. Scroll areas are the fix for tall tabs, not
+    # smaller fonts.
+    from PySide6.QtWidgets import QLabel as _QL, QLineEdit as _LE, QPlainTextEdit as _PTE
+    for width, height in ((1280, 760), (1000, 600)):
+        win.resize(width, height)
+        QApplication.processEvents()
+        time.sleep(0.2)
+        QApplication.processEvents()
+        clipped = []
+        for idx in range(win.tabs.count()):
+            win.tabs.setCurrentIndex(idx)
+            QApplication.processEvents()
+            tab = win.tabs.widget(idx)
+            for w in tab.findChildren(_PB):
+                # Treemap tiles are sized by volume, not by content;
+                # tiny tiles carry no text (see TreemapView) and are
+                # checked for overlap separately, not for height.
+                if w.parent() is not None and type(w.parent()).__name__ == "TreemapView":
+                    # A tile's text is N lines; it needs N line heights
+                    # plus the button padding, or the last line clips.
+                    # (This is what caught the 3-line tile at 1000x600:
+                    # a 52px tile showed 3 lines that needed ~59px.)
+                    if w.text():
+                        lines = w.text().count("\n") + 1
+                        need = lines * w.fontMetrics().height() + 8
+                        if w.height() < need - 1:
+                            clipped.append(f"{win.tabs.tabText(idx)} tile {w.text()[:20]!r} h={w.height()} need={need}")
+                    continue
+                if w.isVisible() and w.text() and w.height() < w.minimumSizeHint().height() - 1:
+                    clipped.append(f"{win.tabs.tabText(idx)} button {w.text()!r} h={w.height()} min={w.minimumSizeHint().height()}")
+            for w in tab.findChildren(_QL):
+                if w.isVisible() and w.text() and not w.wordWrap():
+                    need = w.fontMetrics().height()
+                    if w.height() < need - 1:
+                        clipped.append(f"{win.tabs.tabText(idx)} label {w.text()[:30]!r} h={w.height()} need={need}")
+            for w in list(tab.findChildren(_LE)) + list(tab.findChildren(_PTE)):
+                if w.isVisible() and w.height() < w.minimumSizeHint().height() - 1:
+                    clipped.append(f"{win.tabs.tabText(idx)} {type(w).__name__} h={w.height()} min={w.minimumSizeHint().height()}")
+        check(f"no clipped controls at {width}x{height}", not clipped, "; ".join(clipped[:5]))
 
     print()
     print("FAILURES:" if failures else "ALL CHECKS PASSED", failures or "")

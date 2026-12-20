@@ -1,5 +1,5 @@
 """Tests for the 0.6.0 work: chart indicators, market map, portfolio,
-24h-change alerts, poe2scout cross-check, and the parchment theme."""
+24h-change alerts, poe2scout cross-check, and the dark theme."""
 import datetime
 import sys
 import tempfile
@@ -93,8 +93,6 @@ class MarketMapTests(unittest.TestCase):
                  _item("c", "C", "Currency", 1, vol=20), _item("d", "D", "Runes", 1, vol=999)]
         tiles = treemap_tiles(items, "Currency")
         self.assertEqual([t.item.item_id for t in tiles], ["b", "c", "a"])
-        self.assertEqual(tiles[0].size_rank, 0)
-        self.assertGreaterEqual(tiles[-1].size_rank, tiles[0].size_rank)
 
     def test_tiles_skip_zero_volume(self):
         items = [_item("a", "A", "Currency", 1, vol=0), _item("b", "B", "Currency", 1, vol=3)]
@@ -104,6 +102,84 @@ class MarketMapTests(unittest.TestCase):
         self.assertEqual(tile_color(5.0), "#2e7d54")
         self.assertEqual(tile_color(-5.0), "#b44434")
         self.assertEqual(tile_color(0.5), "#8a7f6a")
+
+    def test_treemap_tiles_fill_area_without_overlap(self):
+        from poe2_market_ml.domain.marketmap import layout_treemap
+
+        items = [_item(f"i{i}", f"Item {i}", "Currency", 1, vol=v)
+                 for i, v in enumerate([200000, 150000, 90000, 40000, 20000, 8000, 3000, 900, 300, 50])]
+        tiles = treemap_tiles(items, "Currency")
+        layout_treemap(tiles, 1200, 500)
+        rects = [t.rect for t in tiles]
+        self.assertAlmostEqual(sum(w * h for _, _, w, h in rects), 1200 * 500, delta=1.0)
+        for i, a in enumerate(rects):
+            for b in rects[i + 1:]:
+                ox = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+                oy = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+                self.assertFalse(ox > 0.01 and oy > 0.01, f"tiles overlap: {a} {b}")
+
+    def test_treemap_area_is_proportional_to_volume(self):
+        from poe2_market_ml.domain.marketmap import layout_treemap
+
+        items = [_item("big", "Big", "Currency", 1, vol=300),
+                 _item("small", "Small", "Currency", 1, vol=100)]
+        tiles = treemap_tiles(items, "Currency")
+        layout_treemap(tiles, 400, 400)
+        big = tiles[0].rect[2] * tiles[0].rect[3]
+        small = tiles[1].rect[2] * tiles[1].rect[3]
+        self.assertAlmostEqual(big / small, 3.0, delta=0.05)
+
+    def test_exalted_orb_tile_shows_zero_change(self):
+        items = [_item("exalted", "Exalted Orb", "Currency", 1, vol=100, change=-66.25)]
+        self.assertEqual(treemap_tiles(items, "Currency")[0].change_7d, 0.0)
+
+
+class MoversTests(unittest.TestCase):
+    def test_change_24h_is_last_day_not_last_point(self):
+        from poe2_market_ml.domain.indicators import change_24h
+
+        # Cumulative points: the 24h move is (1.12 / 1.01 - 1).
+        self.assertAlmostEqual(change_24h([0.0, 1.0, 12.0]), 10.89, delta=0.01)
+        self.assertIsNone(change_24h([]))
+        self.assertIsNone(change_24h([5.0]))
+
+    def test_exalted_orb_change_is_zero(self):
+        from poe2_market_ml.domain.indicators import display_change_7d
+
+        self.assertEqual(display_change_7d("Exalted Orb", -66.25), 0.0)
+        self.assertEqual(display_change_7d("Chaos Orb", -4.99), -4.99)
+
+    def test_thin_items_are_hidden_not_shown(self):
+        from poe2_market_ml.domain.indicators import liquid_movers
+
+        thin = _item("thin", "Thin Unique", "Uniques", 400, vol=5, change=3020.0,
+                     spark=[100.0, 500.0, 1000.0, 1500.0, 2000.0, 2500.0, 3020.0])
+        liquid = _item("chaos", "Chaos Orb", "Currency", 13.0, vol=198000, change=-5.0,
+                       spark=[-6.0, -20.0, -32.0, -22.0, 3.0, 7.0, -5.0])
+        rising, falling, hidden = liquid_movers([thin, liquid])
+        names = [it.name for it in rising + falling]
+        self.assertNotIn("Thin Unique", names)
+        self.assertEqual(hidden, 1)
+
+    def test_fewer_than_five_shown_when_few_pass(self):
+        from poe2_market_ml.domain.indicators import liquid_movers
+
+        one = _item("chaos", "Chaos Orb", "Currency", 13.0, vol=198000, change=-5.0,
+                    spark=[-6.0, -20.0, -32.0, -22.0, 3.0, 7.0, -5.0])
+        rising, falling, hidden = liquid_movers([one])
+        self.assertEqual(len(rising), 1)
+        self.assertEqual(len(falling), 1)
+        self.assertEqual(hidden, 0)
+
+    def test_no_liquid_movers_is_empty_not_junk(self):
+        from poe2_market_ml.domain.indicators import liquid_movers
+
+        thin = _item("thin", "Thin Unique", "Uniques", 400, vol=5, change=3020.0,
+                     spark=[100.0, 500.0, 1000.0, 1500.0, 2000.0, 2500.0, 3020.0])
+        rising, falling, hidden = liquid_movers([thin])
+        self.assertEqual(rising, [])
+        self.assertEqual(falling, [])
+        self.assertEqual(hidden, 1)
 
 
 class PortfolioTests(unittest.TestCase):
@@ -150,16 +226,28 @@ class PortfolioTests(unittest.TestCase):
 
 class AlertRuleTests(unittest.TestCase):
     def test_change_rule_fires_on_24h_move(self):
+        # Sparkline points are cumulative % against 7 days ago, so the
+        # 24h move here is (1.12 / 1.01 - 1) = +10.9%, not the last
+        # point's +12.0% (that is the 7-day move).
         db = _db()
         it = _item("chaos", "Chaos Orb", "Currency", 14.0, spark=[0.0, 1.0, 12.0])
         db.add_watch("Conquerors of Wraeclast", "chaos", "Chaos Orb", "above", 0.0,
                      kind="change", pct=10.0)
         alerts = check_watchlist(db, "Conquerors of Wraeclast", {"chaos": it})
         self.assertEqual(len(alerts), 1)
-        self.assertIn("12.0%", alerts[0].message)
+        self.assertIn("10.9%", alerts[0].message)
         hist = db.get_alert_history("Conquerors of Wraeclast")
         self.assertEqual(hist[0].kind, "change")
         self.assertEqual(hist[0].pct, 10.0)
+
+    def test_change_rule_uses_24h_move_not_7d_total(self):
+        # Last point +12.0% is the 7-day move; the 24h move is only
+        # +3.96% (1.05 / 1.01 - 1), so a 10% rule must not fire.
+        db = _db()
+        it = _item("chaos", "Chaos Orb", "Currency", 14.0, spark=[0.0, 1.0, 5.0])
+        db.add_watch("Conquerors of Wraeclast", "chaos", "Chaos Orb", "above", 0.0,
+                     kind="change", pct=10.0)
+        self.assertEqual(check_watchlist(db, "Conquerors of Wraeclast", {"chaos": it}), [])
 
     def test_change_rule_does_not_fire_below_threshold(self):
         db = _db()
@@ -246,15 +334,32 @@ class ScoutTests(unittest.TestCase):
 
 
 class ThemeTests(unittest.TestCase):
-    def test_parchment_palette(self):
+    def test_dark_palette(self):
         from poe2_market_ml.ui.theme import BG, CARD, GOLD, GREEN, RED, TEXT
 
-        self.assertEqual(BG, "#f3efe6")
-        self.assertEqual(CARD, "#fffdf7")
+        self.assertEqual(BG, "#14100c")
+        self.assertEqual(CARD, "#221a12")
         self.assertEqual(GOLD, "#c9a227")
-        self.assertEqual(GREEN, "#2e7d54")
-        self.assertEqual(RED, "#b44434")
-        self.assertEqual(TEXT, "#221c12")
+        self.assertEqual(GREEN, "#7ac79a")
+        self.assertEqual(RED, "#e07a6a")
+        self.assertEqual(TEXT, "#f2ead8")
+
+    def test_text_reads_on_dark_cards(self):
+        # WCAG contrast of TEXT on CARD must clear 4.5:1.
+        from poe2_market_ml.ui.theme import BG, CARD, MUTED, TEXT
+
+        def lum(hexs: str) -> float:
+            rgb = [int(hexs[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            rgb = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+            return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+
+        def ratio(a: str, b: str) -> float:
+            la, lb = sorted((lum(a), lum(b)), reverse=True)
+            return (la + 0.05) / (lb + 0.05)
+
+        self.assertGreater(ratio(TEXT, CARD), 4.5)
+        self.assertGreater(ratio(MUTED, CARD), 4.5)
+        self.assertGreater(ratio(TEXT, BG), 4.5)
 
     def test_section_labels_are_uppercase(self):
         from PySide6.QtWidgets import QApplication

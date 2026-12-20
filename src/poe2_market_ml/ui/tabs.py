@@ -97,9 +97,6 @@ def make_view(model: RowModel, spark_cols=(), badge_cols=(), stretch_col: int | 
         # a starting width the name column was squeezed to ~55px by the
         # ResizeToContents columns around it (names rendered blank).
         hdr.resizeSection(stretch_col, 280)
-    for c, w in (fixed_widths or {}).items():
-        hdr.setSectionResizeMode(c, QHeaderView.Fixed)
-        v.setColumnWidth(c, w)
     for c in spark_cols:
         v.setItemDelegateForColumn(c, SparklineDelegate(v))
         hdr.setSectionResizeMode(c, QHeaderView.Fixed)
@@ -108,6 +105,13 @@ def make_view(model: RowModel, spark_cols=(), badge_cols=(), stretch_col: int | 
         v.setItemDelegateForColumn(c, BadgeDelegate(v))
         hdr.setSectionResizeMode(c, QHeaderView.Fixed)
         v.setColumnWidth(c, 88)
+    # Fixed widths run last so they win over the delegate defaults
+    # above: the Signal badge needs 78px ("FAST SELL"), the Keep badge
+    # only 52px ("KEEP"). Without this the two badge columns took 88px
+    # each and squeezed the Item column until names truncated.
+    for c, w in (fixed_widths or {}).items():
+        hdr.setSectionResizeMode(c, QHeaderView.Fixed)
+        v.setColumnWidth(c, w)
     if rank_col is not None:
         v.setItemDelegateForColumn(rank_col, RankDelegate(v))
     return v, proxy
