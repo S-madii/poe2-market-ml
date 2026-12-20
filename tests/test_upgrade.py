@@ -123,7 +123,6 @@ class StorageUpgradeTests(unittest.TestCase):
                 " VALUES (?, 'L', 'C', 'a', 'A', 1, 1, 0, 0, 0, '[]')",
                 [(now - 100 * 86400,), (now - 10 * 86400,)],
             )
-        import poe2_market_ml.data.storage as st
         import time as _t
         real = _t.time
         try:
@@ -310,7 +309,7 @@ class StuckLoadingTests(unittest.TestCase):
         from poe2_market_ml.worker import DataWorker
         from unittest import mock
         self._qt_app()
-        db = _db()
+        _db()
         empty = MarketData(items=[], rates={"exalt_div": 0.004, "chaos_div": 0.048,
                                            "exalts_per_divine": 250.0, "chaos_per_divine": 20.8,
                                            "exalts_per_chaos": 12.0},
@@ -596,7 +595,6 @@ class AdvisorLayoutTests(unittest.TestCase):
         return app or QApplication([])
 
     def _advisor_view(self):
-        from PySide6.QtWidgets import QHeaderView
         from poe2_market_ml.ui.tabs import make_view
         from poe2_market_ml.ui.widgets import Col, RowModel
         self._qt_app()
@@ -911,7 +909,7 @@ class ClosesPerformanceTests(unittest.TestCase):
         from unittest import mock
         from PySide6.QtCore import QCoreApplication
         from poe2_market_ml.worker import MLWorker
-        app = QCoreApplication.instance() or QCoreApplication([])
+        _app = QCoreApplication.instance() or QCoreApplication([])  # keep the app object alive
         db = _db()
         self._seed_snapshots(db, days=2, items=5)
         self.assertEqual(db.snapshot_distinct_days("L"), 2)

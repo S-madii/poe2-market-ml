@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (branch `improve/ml-features-ci-docs`)
+
+- ML forecaster: richer features (window momentum, latest-vs-mean reversion, range, downside mean, and a fixed category one-hot block on top of the existing returns/liquidity/price features) and an empirical 80% forecast interval from walk-forward residuals (`ModelReport.residual_p10`/`residual_p90`, `PriceForecaster.forecast_interval_pct()`), so a point forecast can be shown with the range recent misses imply. The walk-forward gate is unchanged.
+- Tab shortcuts: there are ten tabs, but the shortcut loop bound `Ctrl+10` for the tenth, which is not a valid key sequence — Settings had no working shortcut. Tabs are now Ctrl+1..Ctrl+9 and Ctrl+0 for Settings (`TAB_SHORTCUT_KEYS` in `config.py`), and the Settings/README shortcut text matches.
+- Ruff lint config (`pyproject.toml`, syntax + pyflakes to start) and Dependabot weekly updates for pip and GitHub Actions; `ruff` added to `requirements-dev.txt`. The matching CI lint job still needs to be added to `.github/workflows/ci.yml` by someone with workflow-file permission (snippet in the PR description).
+- Docs brought back in line with the code: ARCHITECTURE.md schema v4 and the 10-tab layout, README project layout and shortcut line. Removed a duplicated comment block in `config.py`.
+
 ## 0.7.3 — 2026-12-20 (branch `fix/0.7.3-bundled-ca-certs`)
 
 - TLS works on non-Ubuntu Linux again. The release is built on Ubuntu, so the bundled OpenSSL looked for Ubuntu's CA cert path and every HTTPS request failed on Arch with `SSLCertVerificationError: unable to get local issuer certificate`, while curl worked fine. At startup the app now points `SSL_CERT_FILE` at the certifi bundle shipped inside the app, unless the user set their own — a user-set value always wins, and startup never fails over this. The desktop file does not change: it stays a plain launch command, no `SSL_CERT_FILE` workaround needed. certifi is now a declared dependency and is collected explicitly into the PyInstaller bundle.

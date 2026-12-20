@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
     QLabel,
-    QPushButton,
     QStyle,
     QStyledItemDelegate,
     QToolButton,
@@ -32,17 +31,17 @@ from PySide6.QtWidgets import (
 
 from poe2_market_ml.ui.theme import BLUE as _BLUE  # noqa: F401  (re-exported for callers)
 from poe2_market_ml.ui.theme import (
-    BG,
+    BG,  # noqa: F401  (palette re-exported for callers)
     BLUE,
     CARD,
-    FAINT,
+    FAINT,  # noqa: F401  (palette re-exported for callers)
     GOLD,
     GOLD_TEXT,
     GREEN,
     MUTED,
     RED,
     TEXT,
-    THEME,
+    THEME,  # noqa: F401  (re-exported; main.py imports it from here)
 )
 
 SORT_ROLE = Qt.UserRole

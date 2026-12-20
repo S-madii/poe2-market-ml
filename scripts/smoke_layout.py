@@ -351,7 +351,7 @@ def main() -> int:
         check("selected plan step is readable for Sold",
               step is not None and step.item.name == "Chaos Orb",
               f"step={getattr(step, 'item', None)}")
-        from poe2_market_ml.domain.ledger import log_plan_sale, undo_sale
+        from poe2_market_ml.domain.ledger import log_plan_sale
         step_qty = step.qty
         sale = log_plan_sale(win.db, league, step, step.qty, 14.0)
         win.refresh_stash()

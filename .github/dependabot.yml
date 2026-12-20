@@ -1,0 +1,12 @@
+# Weekly dependency update PRs. pip covers requirements*.txt; the
+# github-actions ecosystem keeps the workflow action versions current.
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

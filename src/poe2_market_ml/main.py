@@ -6,9 +6,8 @@ import json
 import math
 import sys
 import time
-from dataclasses import dataclass
 
-from PySide6.QtCore import QSettings, QStringListModel, Qt, QTimer, Signal
+from PySide6.QtCore import QSettings, QStringListModel, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -39,7 +38,6 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QSystemTrayIcon,
-    QTableView,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -56,6 +54,7 @@ from poe2_market_ml.config import (
     KNOWN_LEAGUES,
     MIN_FORCED_REFRESH_INTERVAL_SECONDS,
     ML_TRAIN_TIMEOUT_SECONDS,
+    TAB_SHORTCUT_KEYS,
     WORKER_TIMEOUT_SECONDS,
     is_known_league,
     ml_enabled,
@@ -79,7 +78,7 @@ from poe2_market_ml.domain.indicators import (
 )
 from poe2_market_ml.domain.marketmap import treemap_tiles
 from poe2_market_ml.domain.portfolio import value_portfolio
-from poe2_market_ml.platform.clipboard_watch import ClipboardWatcher, ParsedItem, match_market_item
+from poe2_market_ml.platform.clipboard_watch import ClipboardWatcher, ParsedItem
 from poe2_market_ml.data.fetcher import EXCHANGE_CATEGORIES, MarketData, MarketItem
 from poe2_market_ml.data.icons import IconCache
 from poe2_market_ml.domain.ml_engine import PriceForecaster, Recommendation, goal_in_exalts, liquidity_score, rank_for_stage
@@ -306,8 +305,8 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
         QShortcut(QKeySequence("Ctrl+Q"), self, activated=self._quit)
         QShortcut(QKeySequence("Ctrl+E"), self, activated=self._export_stash)
-        for i in range(10):
-            QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self,
+        for i, key in enumerate(TAB_SHORTCUT_KEYS):
+            QShortcut(QKeySequence(f"Ctrl+{key}"), self,
                       activated=(lambda n=i: lambda: self.tabs.setCurrentIndex(n))())
         self.load_market(force=False, cache_only=True)  # show cached prices instantly, then refresh
     @property
@@ -1657,10 +1656,8 @@ class MainWindow(QMainWindow):
         if not idx:
             self.statusBar().showMessage("Select a sale first")
             return
-        sale = self.ledger_view.model().data(idx[0], OBJ_ROLE) if hasattr(self.ledger_view, "model") else None
         # RowModel stores the payload in _obj; SortProxy forwards OBJ_ROLE.
-        from poe2_market_ml.ui.widgets import OBJ_ROLE as _OBJ
-        rec = self.ledger_view.model().data(idx[0], _OBJ)
+        rec = self.ledger_view.model().data(idx[0], OBJ_ROLE)
         if rec:
             self.db.delete_sale(rec.sale_id)
             self.refresh_ledger()
@@ -2155,7 +2152,7 @@ class MainWindow(QMainWindow):
         l.addSpacing(10)
         l.addWidget(section("Keyboard shortcuts"))
         l.addWidget(subtle("F5 or Ctrl+R — refresh prices · Ctrl+F — search items · "
-                           "Ctrl+1 to Ctrl+7 — switch tabs · Ctrl+E — export stash · Ctrl+Q — quit"))
+                           "Ctrl+1 to Ctrl+9, Ctrl+0 — switch tabs · Ctrl+E — export stash · Ctrl+Q — quit"))
         l.addSpacing(10)
         l.addWidget(section("Diagnostics"))
         diag_row = QHBoxLayout()
@@ -2972,7 +2969,7 @@ class MainWindow(QMainWindow):
                 f"drop realism (hover a row for the breakdown). "
                 + ("Forecasts are active, info only." if useful else "Forecast is info only. Rankings do not use it.")
                 + " KEEP = worth keeping, sell only the surplus.")
-        section, order = self.adv_view.horizontalHeader().sortIndicatorSection(), self.adv_view.horizontalHeader().sortIndicatorOrder()
+        section, _order = self.adv_view.horizontalHeader().sortIndicatorSection(), self.adv_view.horizontalHeader().sortIndicatorOrder()
         if section != 0:
             title = self.adv_model.cols[section].title
             text += (f" Sorted by {title} — # is the position in this sort, "

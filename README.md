@@ -27,7 +27,7 @@ Screenshots will be added by the owner.
 
 ### Keyboard shortcuts
 
-F5 or Ctrl+R — refresh · Ctrl+F — search items · Ctrl+1 to Ctrl+8 — switch tabs · Ctrl+E — export stash · Ctrl+Q — quit
+F5 or Ctrl+R — refresh · Ctrl+F — search items · Ctrl+1 to Ctrl+9, Ctrl+0 — switch tabs · Ctrl+E — export stash · Ctrl+Q — quit
 
 ---
 
@@ -134,12 +134,16 @@ poe2-market-ml/
 │   ├── main.py            (MainWindow; tab builders)
 │   ├── worker.py          (background fetch + ML training, QThread)
 │   ├── config.py          (leagues, tunables, logging)
-│   ├── data/              (storage.py, fetcher.py, icons.py)
+│   ├── data/              (storage.py, fetcher.py, icons.py, backfill.py,
+│   │                       scout.py, sync.py)
 │   ├── domain/            (act_mapper.py, drop_rules.json, ml_engine.py,
-│   │                       planner.py, buy_advisor.py, exporter.py)
+│   │                       planner.py, buy_advisor.py, exporter.py, keep.py,
+│   │                       ledger.py, indicators.py, marketmap.py,
+│   │                       portfolio.py, pricecheck.py, xp_tracker.py)
 │   ├── platform/          (clipboard_watch.py, desktop_integration.py)
 │   └── ui/                (widgets.py, theme.py, tabs.py)
-└── tests/                 (test_core.py, test_data_layer.py, test_upgrade.py, test_platform.py)
+└── tests/                 (unittest suites per area: core, data layer, ML,
+                            price check, platform, packaging fixes, …)
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system design, module boundaries, SQLite schema, ML validation gate, and threading model, and [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
