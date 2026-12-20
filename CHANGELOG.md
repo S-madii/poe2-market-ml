@@ -8,9 +8,6 @@
 
 - Table columns are resizable by dragging the header edges. The Advisor Ex column was fixed at 52px, so Mirror of Kalandra's "499,123" showed as "499..." with no way to see the full value. Every non-stretch column is now Interactive: columns the user has not dragged are fitted to their widest content on each load (never narrower than their designed width), a dragged width is never undone by a refresh, and dragged widths persist across restarts in QSettings (each column capped at 240px, 720px total, so a saved wide column cannot push the rest off-screen at the 1000px minimum width). Clicking a header still sorts. The same applies to Flip Finder, Price Check, Profit, Portfolio, the sell plan, Buy & Plan, alert history, and the stash, watchlist and shopping-list tables; the delete-button columns stay fixed.
 - Market Map tiles at 1000x600 showed 3 text lines in a 59px tile that needs 62px, clipping the last line. The tile label gate now uses the button's own fontMetrics, the same measure the layout audit uses.
-
-## Unreleased (branch `improve/ml-features-ci-docs`)
-
 - ML forecaster: richer features (window momentum, latest-vs-mean reversion, range, downside mean, and a fixed category one-hot block on top of the existing returns/liquidity/price features) and an empirical 80% forecast interval from walk-forward residuals (`ModelReport.residual_p10`/`residual_p90`, `PriceForecaster.forecast_interval_pct()`), so a point forecast can be shown with the range recent misses imply. The walk-forward gate is unchanged.
 - Tab shortcuts: there are ten tabs, but the shortcut loop bound `Ctrl+10` for the tenth, which is not a valid key sequence — Settings had no working shortcut. Tabs are now Ctrl+1..Ctrl+9 and Ctrl+0 for Settings (`TAB_SHORTCUT_KEYS` in `config.py`), and the Settings/README shortcut text matches.
 - Ruff lint config (`pyproject.toml`, syntax + pyflakes to start) and Dependabot weekly updates for pip and GitHub Actions; `ruff` added to `requirements-dev.txt`. The matching CI lint job still needs to be added to `.github/workflows/ci.yml` by someone with workflow-file permission (snippet in the PR description).
@@ -45,6 +42,15 @@
 - Advisor: the 24h column is the ML forecast, renamed Fcst so it no longer reads as a 24h price change. It shows 0.0% while the model has not beaten the flat baseline. The Price history card no longer carries a tooltip; the row count is in the status bar.
 - Tests: 168 pass before this fix; new tests cover the movers filter, the 24h change, the Exalted Orb change, and the treemap layout. Smoke: all checks pass.
 
+
+### Also in this release: CI fix (branch `fix/ci-311-qthread-abort`, no version bump)
+
+CI fix, no version bump: the app behaviour is unchanged except that quitting while a background load, training run, backfill or sync is still going no longer risks aborting the process.
+
+- CI run 50565731324 (merge of PR #19) failed on Python 3.11 after all 116 tests passed: "QThread: Destroyed while thread '' is still running", exit 134. No test failed. MainWindow starts a real DataWorker thread in `__init__`, and the window tests closed it with `win.close()`, which only posts a close event — the window was garbage-collected, with its still-running worker, before the event was delivered, so closeEvent's waits never ran.
+- `MainWindow._stop_workers()` waits for every background thread (data, ML, backfill, sync) and reports whether all of them finished; it also sets a shutdown flag so a worker's queued done signal cannot start a fresh MLWorker on a window being torn down. `closeEvent` uses it, and if a worker is still running after the waits it hides the window and closes again once the workers finish, instead of destroying a running thread. The window tests stop the workers explicitly before closing.
+- Tests: 120 pass (was 116): 4 new WorkerTeardownTests. Full suite run 3 times, exit 0 each time, no "QThread: Destroyed" message. Smoke: all checks pass.
+
 ## 0.5.2 — 2026-12-20 (branch `upgrade/0.5.2-keep-tag`)
 
 The Advisor ranked Chaos Orb #1 FAST SELL — right for turning drops into Exalts, wrong for a player who needs the same orbs for crafting and trading. It had no notion of "worth keeping". It does now.
@@ -63,24 +69,6 @@ Exiled Exchange 2-style features, as a desktop app — no in-game overlay, no ga
 - XP tracker (manual) in the same tab: type your level and XP % as shown in-game and log it; with two or more entries it shows levels gained and levels per hour. One entry cannot show a gain, and XP going backwards reports nothing.
 - Deliberately not built: an in-game overlay (the app is a desktop companion, not an overlay), OCR mode, and automatic XP tracking (both would need game-memory reading or screen reading).
 - Tests: 130 pass (was 116): 14 new price-check / exchange / map / XP tests. Smoke: 48 checks, all pass.
-## Unreleased (branch `fix/ci-311-qthread-abort`)
-
-CI fix, no version bump: the app behaviour is unchanged except that quitting while a background load, training run, backfill or sync is still going no longer risks aborting the process.
-
-- CI run 50565731324 (merge of PR #19) failed on Python 3.11 after all 116 tests passed: "QThread: Destroyed while thread '' is still running", exit 134. No test failed. MainWindow starts a real DataWorker thread in `__init__`, and the window tests closed it with `win.close()`, which only posts a close event — the window was garbage-collected, with its still-running worker, before the event was delivered, so closeEvent's waits never ran.
-- `MainWindow._stop_workers()` waits for every background thread (data, ML, backfill, sync) and reports whether all of them finished; it also sets a shutdown flag so a worker's queued done signal cannot start a fresh MLWorker on a window being torn down. `closeEvent` uses it, and if a worker is still running after the waits it hides the window and closes again once the workers finish, instead of destroying a running thread. The window tests stop the workers explicitly before closing.
-- Tests: 120 pass (was 116): 4 new WorkerTeardownTests. Full suite run 3 times, exit 0 each time, no "QThread: Destroyed" message. Smoke: all checks pass.
-
-## Unreleased (branch `ci/windows-release-build`)
-
-Windows release build. The app is Python/PySide6 and had no Windows-only code in the pricing, Advisor, stash, ledger or ML paths, but three Linux-only pieces would have broken a Windows build or lied to the user there, and all three are now guarded:
-
-- `scripts/collector.py` drove `systemctl` unconditionally — its `subprocess.run` raises `FileNotFoundError` when systemctl is missing, and `main.py` calls `collector.status()` on startup. `install()`, `uninstall()` and `status()` now report plainly that the hourly collector needs systemd and is not available on the platform, and the Settings text says so too. The GitHub Actions collector covers this on Windows.
-- `platform/desktop_integration.py` wrote freedesktop `.desktop` files. On Windows its functions are no-ops: the menu and autostart controls in Settings are disabled and say the feature is Linux-only, instead of writing files Windows never reads and claiming the app is in a menu.
-- `data/sync.py` imported `fcntl` at lock time (no `fcntl` on Windows), which silently disabled the startup snapshot auto-sync there. The lock now uses `fcntl.flock` on POSIX and `msvcrt.locking` on Windows, and falls back to merging without a lock if neither exists — the merge is idempotent and runs in one transaction.
-- `.github/workflows/release.yml` builds the same PyInstaller spec on `windows-latest` (Python 3.12), smoke-tests the built `.exe` headless (app stays running, a load finishes, no traceback in the log), zips the bundle and uploads it as an artifact. It runs on tag push (`v*`) and on manual dispatch, and it never publishes a GitHub Release — the zip is attached by hand after checking it. The Linux release is unchanged (`make release`).
-- Tests: 116 pass (was 104): 12 new platform tests. Smoke: 42 checks, all pass. The Windows build itself was not run — there is no Windows machine on this VM — so the workflow is untested until it is triggered.
-
 ## 0.5.1 — 2026-12-20 (unreleased, branch `fix/snapshot-sync-merge`)
 
 Fixes a data-loss risk in the 0.5.0 collector docs: they told the user
@@ -115,6 +103,17 @@ itself; the risk was in the documented step.
   preserved, idempotent, backfill never overwritten, remote DB without
   a backfill table, corrupt remote rejected, missing branch handled,
   once-a-day sync state). Smoke: 42 checks, all pass.
+
+
+### Also in this release: Windows release build (branch `ci/windows-release-build`)
+
+Windows release build. The app is Python/PySide6 and had no Windows-only code in the pricing, Advisor, stash, ledger or ML paths, but three Linux-only pieces would have broken a Windows build or lied to the user there, and all three are now guarded:
+
+- `scripts/collector.py` drove `systemctl` unconditionally — its `subprocess.run` raises `FileNotFoundError` when systemctl is missing, and `main.py` calls `collector.status()` on startup. `install()`, `uninstall()` and `status()` now report plainly that the hourly collector needs systemd and is not available on the platform, and the Settings text says so too. The GitHub Actions collector covers this on Windows.
+- `platform/desktop_integration.py` wrote freedesktop `.desktop` files. On Windows its functions are no-ops: the menu and autostart controls in Settings are disabled and say the feature is Linux-only, instead of writing files Windows never reads and claiming the app is in a menu.
+- `data/sync.py` imported `fcntl` at lock time (no `fcntl` on Windows), which silently disabled the startup snapshot auto-sync there. The lock now uses `fcntl.flock` on POSIX and `msvcrt.locking` on Windows, and falls back to merging without a lock if neither exists — the merge is idempotent and runs in one transaction.
+- `.github/workflows/release.yml` builds the same PyInstaller spec on `windows-latest` (Python 3.12), smoke-tests the built `.exe` headless (app stays running, a load finishes, no traceback in the log), zips the bundle and uploads it as an artifact. It runs on tag push (`v*`) and on manual dispatch, and it never publishes a GitHub Release — the zip is attached by hand after checking it. The Linux release is unchanged (`make release`).
+- Tests: 116 pass (was 104): 12 new platform tests. Smoke: 42 checks, all pass. The Windows build itself was not run — there is no Windows machine on this VM — so the workflow is untested until it is triggered.
 
 ## 0.5.0 — 2026-12-20 (unreleased, branch `upgrade/0.5.0-packaging-one-click-sales`)
 
