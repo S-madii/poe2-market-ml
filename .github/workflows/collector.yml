@@ -63,7 +63,12 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git checkout --orphan data/snapshots-tmp
+          # The restored database is staged in the index, so
+          # git rm -rf . would delete it from disk too. Keep a copy
+          # aside and put it back before adding.
+          cp market_history.db /tmp/market_history.db
           git rm -rf . >/dev/null 2>&1 || true
+          cp /tmp/market_history.db market_history.db
           git add -f market_history.db
           git commit -m "Snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           git push --force origin HEAD:data/snapshots
