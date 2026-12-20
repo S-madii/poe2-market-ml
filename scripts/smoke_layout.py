@@ -186,6 +186,40 @@ def main() -> int:
         check("rank shows position in current sort",
               delegate.display_text(win.adv_view.model().index(0, 0)) == "1")
 
+    # --- KEEP tag (0.5.2) ----------------------------------------------------
+    # Chaos Orb is core currency, so its row carries a KEEP badge in the
+    # last column and the same note in the detail panel; the tag is
+    # advice only and does not change the rank order.
+    keep_col = win.adv_model.columnCount() - 1
+    keep_rows = [r for r in range(win.adv_model.rowCount())
+                 if win.adv_model.data(win.adv_model.index(r, keep_col)) == "KEEP"]
+    check("KEEP tag present on core currency rows", bool(keep_rows),
+          f"keep_rows={len(keep_rows)}")
+    chaos_row = next((r for r in range(win.adv_model.rowCount())
+                      if (win.adv_model.data(win.adv_model.index(r, 1)) or "") == "Chaos Orb"), None)
+    if chaos_row is not None:
+        win.adv_view.selectRow(chaos_row)
+        QApplication.processEvents()
+        time.sleep(0.3)
+        QApplication.processEvents()
+        check("Chaos Orb row is tagged KEEP",
+              win.adv_model.data(win.adv_model.index(chaos_row, keep_col)) == "KEEP")
+        check("detail panel shows the keep note",
+              "sell only the surplus" in win.det_fields["Keep"].text(),
+              win.det_fields["Keep"].text()[:80])
+    else:
+        check("Chaos Orb row is tagged KEEP", False, "Chaos Orb not in Advisor rows")
+        check("detail panel shows the keep note", False, "Chaos Orb not in Advisor rows")
+    # Keep-worthy only filter: every visible row must carry the tag.
+    win.adv_keep_only.setChecked(True)
+    QApplication.processEvents()
+    check("keep-worthy only filter shows only KEEP rows",
+          all(win.adv_model.data(win.adv_model.index(r, keep_col)) == "KEEP"
+              for r in range(win.adv_model.rowCount())) and win.adv_model.rowCount() > 0,
+          f"rows={win.adv_model.rowCount()}")
+    win.adv_keep_only.setChecked(False)
+    QApplication.processEvents()
+
     # --- Details toggle ----------------------------------------------------
     win.adv_details.setChecked(False)
     QApplication.processEvents()

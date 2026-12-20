@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.2 — 2026-12-20 (branch `upgrade/0.5.2-keep-tag`)
+
+The Advisor ranked Chaos Orb #1 FAST SELL — right for turning drops into Exalts, wrong for a player who needs the same orbs for crafting and trading. It had no notion of "worth keeping". It does now.
+
+- A KEEP tag in the Advisor: core currency (Chaos, Exalted, Divine Orb) and crafting staples (Transmutation, Augmentation, Alchemy, Regal, Chance, Vaal, Annulment, Fracturing, Whetstones, Scraps, Artificer's, Gemcutter's, Baubles, Etcher, Jeweller's Orbs) carry a KEEP badge in a new Keep column, with the reason in the row tooltip and in the detail panel: "Worth keeping — core currency for crafting/trading, sell only the surplus" (or "crafting staple" for the rest). A "Keep-worthy only" checkbox shows only tagged rows.
+- Items marked Keep in My Stash show the same tag, with the amount: "Kept in your stash (3) — sell only the surplus". The stash table is the single source of truth for that; the tag is read from it, never stored a second time. Changing a Keep amount in the stash updates the Advisor tag at once.
+- The tag is advice only: it never changes a rank, a score, a signal, or the sell plan. Chaos Orb still ranks #1 and still says FAST SELL — the KEEP badge next to it says to sell only the surplus.
+- Tests: 121 pass (was 116): 5 new KeepTagTests (core currency tagged, crafting staples tagged, other items not tagged, stash Keep tags an otherwise untagged item, ranking order/scores/actions unchanged with the tag on). Smoke: 46 checks, all pass (4 new: KEEP badge present, Chaos Orb tagged, detail note, keep-only filter). The Keep column first squeezed the Item column to 186px at 1280px and truncated long gem names, so the other compact columns give back ~56px in total and the Item column is back to 222px.
+
 ## Unreleased (branch `ci/windows-release-build`)
 
 Windows release build. The app is Python/PySide6 and had no Windows-only code in the pricing, Advisor, stash, ledger or ML paths, but three Linux-only pieces would have broken a Windows build or lied to the user there, and all three are now guarded:

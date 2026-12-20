@@ -22,6 +22,7 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 
 from poe2_market_ml.config import ML_MAX_LOCAL_DAYS
 from poe2_market_ml.domain.act_mapper import evaluate_for_stage, farm_explanation, where_to_get
+from poe2_market_ml.domain.keep import keep_note
 from poe2_market_ml.data.fetcher import MarketItem
 
 log = logging.getLogger("poe2_market_ml.ml_engine")
@@ -91,6 +92,11 @@ class Recommendation:
     # so a rank is never just a number with no reason behind it.
     where: str = ""
     farm_line: str = ""
+    # 0.5.2: keep advice — a plain-language note when an item is worth
+    # keeping (curated core currency / crafting staples, or marked Keep
+    # in the stash). Advice only: it never changes score, order, or
+    # the sell plan.
+    keep_note: str = ""
 
 
 def sparkline_returns(spark: list[float]) -> list[float]:
@@ -309,7 +315,13 @@ def rank_for_stage(
     rates: dict[str, float],
     category_filter: str = "All",
     search: str = "",
+    keep_by_item: dict[str, int] | None = None,
 ) -> list[Recommendation]:
+    # 0.5.2: item id -> keep_qty for items the player marked Keep in
+    # the stash. Single source of truth is the stash table; this is
+    # only the amounts passed in, so the note never duplicates that
+    # state elsewhere.
+    keep_by_item = keep_by_item or {}
     goal_ex = goal_in_exalts(target_currency, target_amount, rates)
     max_log_vol = max((math.log1p(max(0.0, it.volume_divine)) for it in items), default=1.0)
     useful = forecaster.report.useful
@@ -348,6 +360,9 @@ def rank_for_stage(
                 action=action_label(fc, liq, useful),
                 where=where_to_get(it, act_label, player_level),
                 farm_line=farm_explanation(it, act_label, player_level, liq, score),
+                # Keep note is computed after the score, from the curated
+                # list plus the stash Keep ids — it never feeds the score.
+                keep_note=keep_note(it, stash_keep_qty=keep_by_item[it.item_id]) if it.item_id in keep_by_item else (keep_note(it) or ""),
             )
         )
     out.sort(key=lambda r: r.score, reverse=True)
