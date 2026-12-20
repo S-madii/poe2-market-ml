@@ -3,13 +3,11 @@ from __future__ import annotations
 
 import datetime
 import math
-import shutil
-import subprocess
 import sys
 import time
 from dataclasses import dataclass
 
-from PySide6.QtCore import QSettings, QStringListModel, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QSettings, QStringListModel, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -17,7 +15,9 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QCompleter,
+    QDateTimeEdit,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -30,6 +30,8 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QSystemTrayIcon,
@@ -41,140 +43,88 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from poe2_market_ml.config import (
+    DEFAULT_LEAGUE,
+    FLIP_MIN_LIQUIDITY,
+    FLIP_MIN_PROFIT_EX,
+    FLIP_MIN_ROI_PCT,
+    FLIP_MIN_VOLUME_DIVINE,
+    KNOWN_LEAGUES,
+    MIN_FORCED_REFRESH_INTERVAL_SECONDS,
+    ML_TRAIN_TIMEOUT_SECONDS,
+    WORKER_TIMEOUT_SECONDS,
+    is_known_league,
+    ml_enabled,
+    setup_logging,
+    validate_league,
+)
 from poe2_market_ml.domain.act_mapper import ACTS
 from poe2_market_ml.domain.buy_advisor import BuyOpportunity, find_buy_opportunities, summarize_shopping_list
+from poe2_market_ml.domain.exporter import export_rows, flip_rows, ledger_rows, sell_plan_rows, stash_rows
+from poe2_market_ml.domain.ledger import SaleRecord, profit_per_item, summarize_sales
 from poe2_market_ml.platform.clipboard_watch import ClipboardWatcher, ParsedItem, match_market_item
-from poe2_market_ml.data.fetcher import DEFAULT_LEAGUE, EXCHANGE_CATEGORIES, MarketData, MarketItem, PoeNinjaFetcher
+from poe2_market_ml.data.fetcher import EXCHANGE_CATEGORIES, MarketData, MarketItem
 from poe2_market_ml.data.icons import IconCache
 from poe2_market_ml.domain.ml_engine import PriceForecaster, Recommendation, goal_in_exalts, liquidity_score, rank_for_stage
-from poe2_market_ml.domain.planner import Flip, check_watchlist, find_flips, plan_sales
+from poe2_market_ml.domain.planner import GOLD_FEE_NOTE, Flip, check_watchlist, compute_net_worth, find_flips, plan_sales
 from poe2_market_ml.data.storage import APP_DIR, CACHE_TTL_SECONDS, MarketDatabase
 from poe2_market_ml.platform import desktop_integration
+from poe2_market_ml.ui.tabs import card, ghost, make_view, notify_send, section, set_empty_hint, subtle
+from poe2_market_ml.ui.theme import GOLD, GREEN, MUTED, RED
 from poe2_market_ml.ui.widgets import (
-    GOLD,
-    GREEN,
-    MUTED,
     OBJ_ROLE,
-    RED,
     THEME,
-    BadgeDelegate,
     Col,
     KpiCard,
     PriceChart,
     RowModel,
-    SortProxy,
-    SparklineDelegate,
     app_icon,
     fmt_ex,
     fmt_pct,
     liq_color,
     pct_color,
-    set_empty_hint,
 )
-
+from poe2_market_ml.worker import DataWorker, LoadResult, MLWorker
 
 import sys as _sys
 _sys.path.insert(0, str(APP_DIR / "scripts"))
 import collector
-@dataclass
-class LoadResult:
-    market: MarketData
-    forecaster: PriceForecaster
-    flips: list[Flip]
-    stats: dict
-    last_fetch: int | None
-    cache_only: bool = False
+
+log = setup_logging()
+
+# Stash table columns (must match _build_stash_tab header order):
+# 0 Item / 1 Qty / 2 Keep / 3 Each (Ex) / 4 Total (Ex) / 5 Forecast / 6 remove.
+STASH_SORT_COLUMNS = ("Item", "Qty", "Keep", "Each (Ex)", "Total (Ex)", "Forecast")
 
 
-class DataWorker(QThread):
-    done = Signal(object)
-    failed = Signal(str)
+def sort_stash_entries(entries, prices: dict, forecasts: dict, col: int, order) -> list:
+    """Sort stash entries for display — the table is re-rendered from the
+    sorted entries, never by QTableWidget.sortItems() moving cell widgets
+    around (that would detach the Qty/Keep spinboxes from their rows).
 
-    def __init__(self, league: str, force: bool, cache_only: bool = False) -> None:
-        super().__init__()
-        self.league, self.force, self.cache_only = league, force, cache_only
+    prices: item_id -> Exalt value; forecasts: item_id -> forecast %.
+    order is a Qt.SortOrder; numeric columns sort descending on a first
+    click is handled by the caller (_on_stash_sort), this function just
+    applies the given order.
+    """
+    from PySide6.QtCore import Qt as _Qt
 
-    def run(self) -> None:
-        try:
-            db = MarketDatabase()
-            market = PoeNinjaFetcher(db).fetch_all(self.league, force_refresh=self.force, cache_only=self.cache_only)
-            if not market.items:
-                self.failed.emit("No data returned - check league name / internet. " + "; ".join(market.errors[:3]))
-                return
-            fc = PriceForecaster()
-            fc.train(market.items, db.get_daily_closes(self.league))
-            self.done.emit(LoadResult(market, fc, find_flips(market.items), db.snapshot_stats(self.league),
-                                      db.get_last_fetch_time(self.league), self.cache_only))
-        except Exception as exc:  # keep the UI alive no matter what
-            self.failed.emit(f"{type(exc).__name__}: {exc}")
+    def key(e):
+        if col == 0:
+            return e.name.lower()
+        if col == 1:
+            return e.qty
+        if col == 2:
+            return e.keep_qty
+        if col == 3:
+            return prices.get(e.item_id, 0.0)
+        if col == 4:
+            return prices.get(e.item_id, 0.0) * e.qty
+        if col == 5:
+            return forecasts.get(e.item_id, 0.0)
+        return e.name.lower()
 
-
-# ===================================================================== helpers
-def card(parent_layout=None, margins=(14, 12, 14, 12)) -> tuple[QFrame, QVBoxLayout]:
-    f = QFrame()
-    f.setObjectName("Card")
-    lay = QVBoxLayout(f)
-    lay.setContentsMargins(*margins)
-    lay.setSpacing(8)
-    if parent_layout is not None:
-        parent_layout.addWidget(f)
-    return f, lay
-
-
-def section(text: str) -> QLabel:
-    lbl = QLabel(text)
-    lbl.setObjectName("Section")
-    return lbl
-
-
-def subtle(text: str, wrap: bool = True) -> QLabel:
-    lbl = QLabel(text)
-    lbl.setObjectName("Subtle")
-    lbl.setWordWrap(wrap)
-    return lbl
-
-
-def ghost(text: str) -> QPushButton:
-    b = QPushButton(text)
-    b.setObjectName("Ghost")
-    return b
-
-
-def make_view(model: RowModel, spark_cols=(), badge_cols=(), stretch_col: int | None = 1,
-              sortable: bool = True) -> tuple[QTableView, SortProxy]:
-    proxy = SortProxy()
-    proxy.setSourceModel(model)
-    v = QTableView()
-    v.setModel(proxy)
-    v.setSortingEnabled(sortable)
-    v.setAlternatingRowColors(True)
-    v.setSelectionBehavior(QAbstractItemView.SelectRows)
-    v.setSelectionMode(QAbstractItemView.SingleSelection)
-    v.setEditTriggers(QAbstractItemView.NoEditTriggers)
-    v.verticalHeader().setVisible(False)
-    v.verticalHeader().setDefaultSectionSize(34)
-    v.setShowGrid(False)
-    v.setWordWrap(False)
-    v.setIconSize(v.iconSize().__class__(24, 24))
-    hdr = v.horizontalHeader()
-    hdr.setSectionResizeMode(QHeaderView.ResizeToContents)
-    hdr.setHighlightSections(False)
-    if stretch_col is not None:
-        hdr.setSectionResizeMode(stretch_col, QHeaderView.Stretch)
-    for c in spark_cols:
-        v.setItemDelegateForColumn(c, SparklineDelegate(v))
-        hdr.setSectionResizeMode(c, QHeaderView.Fixed)
-        v.setColumnWidth(c, 78)
-    for c in badge_cols:
-        v.setItemDelegateForColumn(c, BadgeDelegate(v))
-        hdr.setSectionResizeMode(c, QHeaderView.Fixed)
-        v.setColumnWidth(c, 98)
-    return v, proxy
-
-
-def notify_send(title: str, msg: str) -> None:
-    if shutil.which("notify-send"):
-        subprocess.Popen(["notify-send", "-a", "PoE 2 Market", title, msg])
+    return sorted(entries, key=key, reverse=(order == _Qt.DescendingOrder))
 
 
 # ================================================================= main window
@@ -183,11 +133,33 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("PoE 2 Market & Farm Advisor")
         self.setWindowIcon(app_icon())
-        self.resize(1380, 860)
+        # 0.3.3: the window used to start at 1380x860 with a layout-driven
+        # minimum of ~1198x1039. The detail panel alone needed ~695px
+        # tall, so on a 1366x768 / 1280x800 screen it opened taller than
+        # the screen, the status bar and the detail panel's chart/buttons
+        # were off-screen, and Qt refused to shrink the window below its
+        # minimum. Start at a size that fits the available screen, with an
+        # explicit minimum the window can actually shrink to.
+        self.setMinimumSize(1000, 600)
+        screen = QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else None
+        if avail is not None:
+            self.resize(min(1280, avail.width() - 40), min(760, avail.height() - 40))
+        else:
+            self.resize(1280, 760)
 
         self.settings = QSettings("poe2-market-ml", "advisor")
         self.db = MarketDatabase()
+        try:
+            removed = self.db.prune_snapshots()
+            if removed:
+                log.info("pruned %d old snapshots on startup", removed)
+        except Exception:
+            log.exception("snapshot pruning failed on startup")
         self.icons = IconCache(self)
+        self._last_forced_refresh = 0.0
+        self._last_item_names: list[str] = []
+        self._built_tabs: set[int] = set()
         self.market: MarketData | None = None
         self.by_id: dict[str, MarketItem] = {}
         self.by_name: dict[str, MarketItem] = {}
@@ -195,11 +167,38 @@ class MainWindow(QMainWindow):
         self.flips: list[Flip] = []
         self.recs: list[Recommendation] = []
         self.worker: DataWorker | None = None
+        # Load watchdog (0.3.1): a load that never reports back used to leave
+        # the UI on "Loading…" forever with nothing in the log. The timer
+        # below surfaces that instead; the thread itself is never killed.
+        self._load_seq = 0
+        self._load_started_at = 0.0
+        self._load_timed_out = False
+        self._load_watchdog = QTimer(self)
+        self._load_watchdog.setSingleShot(True)
+        self._load_watchdog.timeout.connect(self._on_load_timeout)
+        # ML training (0.3.2): runs after the data load, on its own thread.
+        # Prices must never wait for it, so it has its own worker, timeout
+        # and "pending retrain" flag instead of sharing the load watchdog.
+        self._ml_worker: MLWorker | None = None
+        self._ml_training = False
+        self._ml_pending = False
+        self._ml_pending_items: list = []
+        self._ml_seq = 0
+        self._last_load_res: LoadResult | None = None
+        self._ml_timeout = QTimer(self)
+        self._ml_timeout.setSingleShot(True)
+        self._ml_timeout.timeout.connect(self._on_ml_timeout)
         self.selected_item: MarketItem | None = None
         self.last_parsed: ParsedItem | None = None
         self.last_parsed_item: MarketItem | None = None
         self._really_quit = False
         self._stash_loading = False
+        # Stash sort (0.3.2): get_stash() returns name order, so the default
+        # sort is Item ascending. Clicking a header sorts the underlying
+        # entries and re-renders; see sort_stash_entries().
+        from PySide6.QtCore import Qt as _Qt
+        self._stash_sort_col = 0
+        self._stash_sort_order = _Qt.AscendingOrder
 
         self._build_ui()
         self._build_tray()
@@ -215,18 +214,42 @@ class MainWindow(QMainWindow):
         self._apply_refresh_interval()
 
         QShortcut(QKeySequence("F5"), self, activated=lambda: self.load_market(force=True))
+        QShortcut(QKeySequence("Ctrl+R"), self, activated=lambda: self.load_market(force=True))
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
+        QShortcut(QKeySequence("Ctrl+Q"), self, activated=self._quit)
+        QShortcut(QKeySequence("Ctrl+E"), self, activated=self._export_stash)
+        for i in range(8):
+            QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self,
+                      activated=(lambda n=i: lambda: self.tabs.setCurrentIndex(n))())
         self.load_market(force=False, cache_only=True)  # show cached prices instantly, then refresh
     @property
     def league(self) -> str:
-        return self.league_edit.text().strip() or DEFAULT_LEAGUE
+        return self.league_edit.currentText().strip() or DEFAULT_LEAGUE
+
+    def _apply_league(self) -> None:
+        """Validate the league before saving/loading — a typo must not
+        silently fetch the wrong league's prices."""
+        try:
+            league = validate_league(self.league)
+        except ValueError as exc:
+            self._show_banner(f"League name problem: {exc}")
+            self.statusBar().showMessage(str(exc))
+            return
+        if not is_known_league(league):
+            self._show_banner(
+                f"“{league}” is not in the known-league list — if poe.ninja does not "
+                "know it, prices will come back empty. Check the spelling, then retry.",
+                show_retry=False,
+            )
+        self.settings.setValue("league", league)
+        self.load_market(force=False)
 
     def _build_ui(self) -> None:
         root = QWidget()
         self.setCentralWidget(root)
         main = QVBoxLayout(root)
-        main.setContentsMargins(14, 12, 14, 8)
-        main.setSpacing(10)
+        main.setContentsMargins(20, 16, 20, 12)
+        main.setSpacing(12)
 
         # header bar ------------------------------------------------------
         header = QFrame()
@@ -238,7 +261,8 @@ class MainWindow(QMainWindow):
         t = QLabel("PoE 2 Market & Farm Advisor")
         t.setObjectName("Title")
         titles.addWidget(t)
-        self.subtitle = subtle("poe.ninja live exchange · ML price forecasts", wrap=False)
+        # 0.4.0: ML is secondary. Forecasts are info only until proven useful.
+        self.subtitle = subtle("poe.ninja live exchange · forecasts are info only, never a prediction", wrap=False)
         titles.addWidget(self.subtitle)
         h.addLayout(titles)
         h.addStretch()
@@ -256,12 +280,28 @@ class MainWindow(QMainWindow):
             if label:
                 h.addWidget(subtle(label, wrap=False))
             h.addWidget(w)
-        self.refresh_btn = QPushButton("⟳  Refresh")
-        self.refresh_btn.setToolTip("Fetch fresh prices from poe.ninja (F5)")
+        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn.setToolTip("Fetch fresh prices from poe.ninja (F5 or Ctrl+R)")
         self.refresh_btn.clicked.connect(lambda: self.load_market(force=True))
         h.addSpacing(8)
         h.addWidget(self.refresh_btn)
         main.addWidget(header)
+
+        # Data banner: source / cache age / errors, with Retry. Hidden when
+        # everything is live and fresh — error states must not hide in the
+        # status bar (see REVIEW-2026-12-19.md, L2/M6).
+        self.banner = QLabel("")
+        self.banner.setObjectName("Banner")
+        self.banner.setWordWrap(True)
+        self.banner.hide()
+        banner_row = QHBoxLayout()
+        banner_row.addWidget(self.banner, stretch=1)
+        self.banner_retry = ghost("Retry")
+        self.banner_retry.setToolTip("Fetch fresh prices from poe.ninja")
+        self.banner_retry.clicked.connect(lambda: self.load_market(force=True))
+        self.banner_retry.hide()
+        banner_row.addWidget(self.banner_retry)
+        main.addLayout(banner_row)
 
         # KPI row ---------------------------------------------------------
         kpis = QHBoxLayout()
@@ -277,14 +317,32 @@ class MainWindow(QMainWindow):
         main.addLayout(kpis)
 
         # tabs ------------------------------------------------------------
+        # Advisor + Settings are built eagerly (the header/settings code
+        # needs them). The other tabs are built lazily on first visit, so
+        # startup stays fast and a load only refreshes the visible tab.
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_advisor_tab(), "📈  Advisor")
-        self.tabs.addTab(self._build_stash_tab(), "🎒  My Stash && Sell Plan")
-        self.tabs.addTab(self._build_flips_tab(), "🔁  Flip Finder")
-        self.tabs.addTab(self._build_watch_tab(), "🔔  Watchlist")
-        self.tabs.addTab(self._build_buy_tab(), "🛒  Buy && Plan")
-        self.tabs.addTab(self._build_pricecheck_tab(), "📋  Price Check")
-        self.tabs.addTab(self._build_settings_tab(), "⚙  Settings")
+        self._tab_builders = [
+            self._build_advisor_tab,
+            self._build_stash_tab,
+            self._build_flips_tab,
+            self._build_watch_tab,
+            self._build_buy_tab,
+            self._build_pricecheck_tab,
+            self._build_profit_tab,
+            self._build_settings_tab,
+        ]
+        # 0.4.0: Profit (realised-profit ledger) sits before Settings.
+        # Tab indices: 0 Advisor, 1 Stash, 2 Flips, 3 Watchlist, 4 Buy,
+        # 5 Price Check, 6 Profit, 7 Settings.
+        for i, label in enumerate(["Advisor", "My Stash && Sell Plan", "Flip Finder",
+                                   "Watchlist", "Buy && Plan", "Price Check", "Profit", "Settings"]):
+            if i in (0, 5, 7):
+                self.tabs.addTab(self._tab_builders[i](), label)
+                self._built_tabs.add(i)
+            else:
+                placeholder = QWidget()
+                self.tabs.addTab(placeholder, label)
+        self.tabs.currentChanged.connect(self._ensure_tab)
         main.addWidget(self.tabs, stretch=1)
 
         self.statusBar().showMessage("Starting…")
@@ -293,6 +351,27 @@ class MainWindow(QMainWindow):
             sig.connect(self._on_context_changed)
         for sig in (self.level_spin.valueChanged, self.goal_spin.valueChanged):
             sig.connect(self._on_context_changed)
+
+    def _ensure_tab(self, index: int) -> None:
+        """Build a lazily-loaded tab on first visit, then refresh it."""
+        if index in self._built_tabs or index < 0 or index >= len(self._tab_builders):
+            return
+        self._built_tabs.add(index)  # guard against re-entrant currentChanged
+        label = self.tabs.tabText(index)
+        widget = self._tab_builders[index]()
+        self.tabs.blockSignals(True)
+        self.tabs.removeTab(index)
+        self.tabs.insertTab(index, widget, label)
+        self.tabs.setCurrentIndex(index)
+        self.tabs.blockSignals(False)
+        self._update_completers()
+        if self.market:
+            for refresh in (self.refresh_stash, self.refresh_flips, self.refresh_buy,
+                            self.refresh_shopping, self.refresh_watchlist, self.refresh_ledger):
+                try:
+                    refresh()
+                except AttributeError:
+                    pass
 
     # ---------------------------------------------------------------- advisor
     def _build_advisor_tab(self) -> QWidget:
@@ -304,22 +383,29 @@ class MainWindow(QMainWindow):
         self.adv_cat = QComboBox()
         self.adv_cat.addItems(["All"] + EXCHANGE_CATEGORIES)
         self.adv_search = QLineEdit()
-        self.adv_search.setPlaceholderText("🔍  Search items…  (Ctrl+F)")
+        self.adv_search.setPlaceholderText("Search items…  (Ctrl+F)")
         self.adv_search.setClearButtonEnabled(True)
         self.adv_liquid = QCheckBox("Hide illiquid")
         self.adv_liquid.setChecked(True)
+        self.adv_details = QCheckBox("Details")
+        self.adv_details.setChecked(True)
+        self.adv_details.setToolTip("Show or hide the item detail panel — hiding it gives the table the full width")
+        self.adv_details.toggled.connect(self._toggle_adv_details)
         bar.addWidget(subtle("Category", wrap=False))
         bar.addWidget(self.adv_cat)
         bar.addWidget(self.adv_search, stretch=1)
         bar.addWidget(self.adv_liquid)
+        bar.addWidget(self.adv_details)
         lay.addLayout(bar)
         self.adv_hint = subtle("")
         lay.addWidget(self.adv_hint)
 
+        # No "Cat" column: at laptop widths the ResizeToContents columns
+        # squeezed the Item column to ~55px and names rendered blank. The
+        # category is in the filter above and in each row's tooltip.
         self.adv_model = RowModel([
-            Col("rank", "#", "num"),
+            Col("rank", "#", "num", tooltip="Position in the current sort — 1 is the top row shown"),
             Col("name", "Item", "name"),
-            Col("category", "Cat"),
             Col("action", "Signal", "badge", tooltip="SELL NOW / HOLD only appear when the ML model beats the baseline"),
             Col("ex", "Ex", "num", fmt_ex),
             Col("chaos", "Ch", "num", fmt_ex),
@@ -330,14 +416,39 @@ class MainWindow(QMainWindow):
             Col("units", "Goal", "num", lambda v: f"{v:.1f}×" if v < 1e6 else "—",
                 tooltip="How many you need to sell to reach your goal"),
         ], self.icons)
-        self.adv_view, self.adv_proxy = make_view(self.adv_model, spark_cols=(6,), badge_cols=(3,))
+        # Fixed widths for every compact column (0.3.2): ResizeToContents
+        # let the numeric columns grow with their widest value and squeeze
+        # the Item column until names elided ("Soul Core of Qu…") at
+        # ordinary window widths. Fixed caps leave the rest to Item.
+        # Columns: 0 # / 1 Item (stretch) / 2 Signal / 3 Ex / 4 Ch /
+        # 5 7d spark / 6 7d % / 7 24h / 8 Liq / 9 Goal. Fixed total ≈ 594px,
+        # so Item gets ~270px at 1280px window width and ~430px at 1600px.
+        # 0.3.3: 7d % / 24h widened from 68px — "+1106.0%" truncated to
+        # "+1106...." at 68px even though fmt_pct now drops the decimal
+        # for |v| >= 100 ("+1106%").
+        self.adv_view, self.adv_proxy = make_view(
+            self.adv_model, spark_cols=(5,), badge_cols=(2,), rank_col=0,
+            fixed_widths={0: 40, 2: 92, 3: 64, 4: 64, 6: 78, 7: 72, 8: 52, 9: 68})
         set_empty_hint(self.adv_view, "Loading prices from poe.ninja…")
         self.adv_view.selectionModel().selectionChanged.connect(self._on_adv_selected)
         self.adv_view.doubleClicked.connect(lambda _: self._add_selected_to_stash())
+        self.adv_view.horizontalHeader().sortIndicatorChanged.connect(self._on_adv_sort_changed)
 
         # detail panel
-        detail, d = card(margins=(16, 14, 16, 14))
-        detail.setMinimumWidth(360)
+        # 0.3.3: this panel's content (~695px tall: fields + 220px chart +
+        # buttons) used to set the whole window's minimum height, so on a
+        # 768px screen the window opened taller than the screen and the
+        # chart / Add to stash / Watch / Copy buttons were permanently
+        # off-screen with no way to reach them. The panel now scrolls
+        # vertically inside its card, so its content height no longer
+        # drives the window's minimum — scroll to the bottom and the
+        # buttons are always reachable, at any window height.
+        detail, d = card(margins=(0, 0, 0, 0))
+        detail.setMinimumWidth(280)
+        det_body = QWidget()
+        bl = QVBoxLayout(det_body)
+        bl.setContentsMargins(16, 14, 16, 14)
+        bl.setSpacing(10)
         top = QHBoxLayout()
         self.det_icon = QLabel()
         self.det_icon.setFixedSize(52, 52)
@@ -346,41 +457,82 @@ class MainWindow(QMainWindow):
         self.det_name.setWordWrap(True)
         top.addWidget(self.det_icon)
         top.addWidget(self.det_name, stretch=1)
-        d.addLayout(top)
+        bl.addLayout(top)
         self.det_price = QLabel("")
         self.det_price.setObjectName("Big")
-        d.addWidget(self.det_price)
+        bl.addWidget(self.det_price)
         self.det_grid = QGridLayout()
         self.det_grid.setHorizontalSpacing(14)
+        # 0.3.3: values clipped at the panel's right edge ("1.00",
+        # "217,829 Divine traded", "Drop (Act 2+) (estimate)") because
+        # neither grid column had a stretch: the value labels sized to
+        # their unwrapped text and ran past the card. Column 1 now takes
+        # all spare width, and the value labels use an Ignored horizontal
+        # size policy so wordWrap actually wraps inside the panel instead
+        # of sizing to the full unwrapped string.
+        self.det_grid.setColumnStretch(0, 0)
+        self.det_grid.setColumnStretch(1, 1)
         self.det_fields: dict[str, QLabel] = {}
         for i, key in enumerate(["Chaos", "Signal", "24h volume", "Liquidity", "Forecast 24h", "7 days", "Sell for goal", "Where to get"]):
             k = subtle(key, wrap=False)
             v = QLabel("—")
             v.setWordWrap(True)
+            v.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             v.setTextInteractionFlags(Qt.TextSelectableByMouse)
             self.det_grid.addWidget(k, i, 0, Qt.AlignTop)
             self.det_grid.addWidget(v, i, 1)
             self.det_fields[key] = v
-        d.addLayout(self.det_grid)
+        bl.addLayout(self.det_grid)
+        chart_row = QHBoxLayout()
+        chart_row.addWidget(subtle("History", wrap=False))
+        self.det_range = QComboBox()
+        self.det_range.addItems(["7 days", "30 days", "All history"])
+        self.det_range.currentTextChanged.connect(self._on_detail_range_changed)
+        chart_row.addWidget(self.det_range)
+        chart_row.addStretch()
+        bl.addLayout(chart_row)
         self.det_chart = PriceChart()
-        d.addWidget(self.det_chart, stretch=1)
+        # 0.3.3: inside the scroll area the chart's sizeHint (~480px) is
+        # no longer clamped by the splitter, so it ballooned and pushed
+        # the buttons ~500px further down the scroll. Cap it; the panel
+        # scrolls anyway, and 260px is plenty for a 7-day sparkline chart.
+        self.det_chart.setMaximumHeight(260)
+        bl.addWidget(self.det_chart, stretch=1)
         btns = QHBoxLayout()
-        b_add = QPushButton("＋ Stash")
+        b_add = QPushButton("Add to stash")
         b_add.clicked.connect(self._add_selected_to_stash)
-        b_watch = ghost("🔔 Watch")
+        b_watch = ghost("Watch")
         b_watch.clicked.connect(lambda: self._watch_item(self.selected_item))
         b_copy = ghost("Copy")
         b_copy.clicked.connect(lambda: self.selected_item and QGuiApplication.clipboard().setText(self.selected_item.name))
         for b in (b_add, b_watch, b_copy):
             btns.addWidget(b)
-        d.addLayout(btns)
+        bl.addLayout(btns)
+        self.det_scroll = QScrollArea()
+        self.det_scroll.setWidget(det_body)
+        self.det_scroll.setWidgetResizable(True)
+        self.det_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.det_scroll.setFrameShape(QFrame.NoFrame)
+        # Selector-scoped: a bare "background: transparent" here would
+        # cascade to every child and wipe the gold "Add to stash" button
+        # (and the History combo) — it rendered as disabled-looking.
+        self.det_scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        d.addWidget(self.det_scroll)
 
+        # The detail panel used to be fixed at 360px minimum with a
+        # 1030/380 split, squeezing the table with no way to reclaim room.
+        # It is now in a collapsible splitter the user can drag, plus the
+        # "Details" checkbox in the bar above hides it entirely.
+        self.adv_detail = detail
         split = QSplitter(Qt.Horizontal)
         split.addWidget(self.adv_view)
         split.addWidget(detail)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 1)
-        split.setSizes([1030, 380])
+        split.setHandleWidth(6)
+        split.setCollapsible(1, True)
+        split.setSizes([900, 340])
+        self.adv_split = split
         lay.addWidget(split, stretch=1)
 
         self.adv_cat.currentTextChanged.connect(self.refresh_advisor)
@@ -409,6 +561,11 @@ class MainWindow(QMainWindow):
         l.addLayout(lh)
         l.addWidget(subtle("Add what's in your stash. “Keep” protects items you need for your build. "
                            "Tip: Ctrl+C an item in-game and add it from the Price Check tab."))
+        self.stash_filter = QLineEdit()
+        self.stash_filter.setPlaceholderText("Filter stash…")
+        self.stash_filter.setClearButtonEnabled(True)
+        self.stash_filter.textChanged.connect(self._filter_stash)
+        l.addWidget(self.stash_filter)
         add = QHBoxLayout()
         self.stash_item = QComboBox()
         self.stash_item.setEditable(True)
@@ -416,7 +573,7 @@ class MainWindow(QMainWindow):
         self.stash_item.lineEdit().setPlaceholderText("Start typing an item name…")
         self.stash_qty = QSpinBox()
         self.stash_qty.setRange(1, 100000)
-        b = QPushButton("＋ Add")
+        b = QPushButton("Add")
         b.clicked.connect(self._stash_add_clicked)
         self.stash_item.lineEdit().returnPressed.connect(self._stash_add_clicked)
         add.addWidget(self.stash_item, stretch=1)
@@ -438,6 +595,12 @@ class MainWindow(QMainWindow):
         sh.setSectionResizeMode(0, QHeaderView.Stretch)
         sh.setSectionResizeMode(6, QHeaderView.Fixed)  # room for the ✕ button
         self.stash_table.setColumnWidth(6, 46)
+        # Sorting (0.3.2): the Advisor/Flip/Buy lists sort, the stash list
+        # did not — clicking a header did nothing. Sort the entries and
+        # re-render; never QTableWidget.sortItems(), which moves cell
+        # widgets (Qty/Keep spinboxes) away from their rows.
+        sh.setSortIndicatorShown(True)
+        sh.sectionClicked.connect(self._on_stash_sort)
         set_empty_hint(self.stash_table, "Your stash is empty.\nAdd items above, or Ctrl+C them in-game.")
         l.addWidget(self.stash_table, stretch=1)
         lay.addWidget(left, stretch=3)
@@ -467,6 +630,25 @@ class MainWindow(QMainWindow):
         self.plan_result.setWordWrap(True)
         self.plan_result.setTextFormat(Qt.RichText)
         r.addWidget(self.plan_result)
+        self.nw_label = subtle("")
+        r.addWidget(self.nw_label)
+        self.nw_hist_label = subtle("")
+        r.addWidget(self.nw_hist_label)
+        exp_row = QHBoxLayout()
+        b_exp_stash = ghost("Export stash (CSV/JSON)")
+        b_exp_stash.clicked.connect(self._export_stash)
+        b_exp_plan = ghost("Export sell plan (CSV/JSON)")
+        b_exp_plan.clicked.connect(self._export_sell_plan)
+        # 0.4.0: one click to log a sale from the plan — pre-filled in the
+        # Profit tab, still confirmed by the user before anything is logged.
+        b_log_sale = QPushButton("Log sale from plan")
+        b_log_sale.setToolTip("Open the Profit tab with the first sell-plan step pre-filled")
+        b_log_sale.clicked.connect(lambda: self._log_sale_from_plan())
+        exp_row.addWidget(b_exp_stash)
+        exp_row.addWidget(b_exp_plan)
+        exp_row.addWidget(b_log_sale)
+        exp_row.addStretch()
+        r.addLayout(exp_row)
         lay.addWidget(right, stretch=2)
         return w
 
@@ -479,7 +661,7 @@ class MainWindow(QMainWindow):
         bar.addWidget(subtle(
             "Profitable conversions found in current prices. Shards: 10 auto-combine into an orb. "
             "Runes: 3 → next tier at the Reforging Bench. Essences / Soul Cores are gambles (median outcome). "
-            "Currency Exchange Gold fees are NOT included."), stretch=1)
+            + GOLD_FEE_NOTE), stretch=1)
         bar.addSpacing(12)
         bar.addWidget(subtle("Min profit", wrap=False))
         self.flip_min = QDoubleSpinBox()
@@ -497,16 +679,26 @@ class MainWindow(QMainWindow):
             Col("rev", "Value", "num", fmt_ex),
             Col("profit", "Profit", "num", lambda v: f"+{fmt_ex(v)}", lambda v: GREEN),
             Col("roi", "ROI", "num", lambda v: f"{v:.0f}%"),
-            Col("gold", "~Gold", "num", lambda v: f"{v:,}", tooltip="Estimated Currency Exchange Gold fee (not from API)"),
+            Col("spread", "Spread", "num", lambda v: f"{v:.0f}%", tooltip="Profit as % of cost — same as ROI for recipes"),
+            Col("per_hr", "Per hour (est)", "num", lambda v: "—" if v is None else f"+{fmt_ex(v)}",
+                tooltip="Estimated Ex/hour if you repeated the flip all day at today's volume — blank when volume is too thin to estimate"),
+            Col("gold", "~Gold", "num", lambda v: f"{v:,}", tooltip="Estimated Currency Exchange Gold fee (not from API, not deducted from profit)"),
             Col("liq", "Liquidity", "num", lambda v: f"{v:.0f}", liq_color),
             Col("conf", "Confidence", "badge"),
         ], self.icons)
-        self.flip_view, _ = make_view(self.flip_model, badge_cols=(9,), stretch_col=2)
-        self.flip_view.setColumnWidth(9, 190)
+        self.flip_view, _ = make_view(self.flip_model, badge_cols=(11,), stretch_col=2,
+                                      fixed_widths={7: 64, 8: 112, 9: 76, 10: 82})
+        self.flip_view.setColumnWidth(11, 190)
         set_empty_hint(self.flip_view, "No profitable conversions right now.")
         lay.addWidget(self.flip_view, stretch=1)
         self.flip_empty = subtle("")
         lay.addWidget(self.flip_empty)
+        exp_row = QHBoxLayout()
+        b_exp = ghost("Export flips (CSV/JSON)")
+        b_exp.clicked.connect(self._export_flips)
+        exp_row.addWidget(b_exp)
+        exp_row.addStretch()
+        lay.addLayout(exp_row)
         return w
 
     # -------------------------------------------------------------- watchlist
@@ -531,13 +723,18 @@ class MainWindow(QMainWindow):
         self.watch_thr.setDecimals(2)
         self.watch_thr.setSuffix(" Ex")
         self.watch_item.currentTextChanged.connect(self._prefill_watch_threshold)
-        b = QPushButton("＋ Add alert")
+        b = QPushButton("Add alert")
         b.clicked.connect(self._watch_add_clicked)
         row.addWidget(self.watch_item, stretch=1)
         row.addWidget(self.watch_dir)
         row.addWidget(self.watch_thr)
         row.addWidget(b)
         cl.addLayout(row)
+        self.watch_filter = QLineEdit()
+        self.watch_filter.setPlaceholderText("Filter alerts…")
+        self.watch_filter.setClearButtonEnabled(True)
+        self.watch_filter.textChanged.connect(lambda t: self._filter_table(self.watch_table, t))
+        cl.addWidget(self.watch_filter)
         lay.addWidget(c)
         self.watch_table = QTableWidget(0, 6)
         self.watch_table.setHorizontalHeaderLabels(["Item", "Condition", "Now (Ex)", "Status", "On", ""])
@@ -554,7 +751,36 @@ class MainWindow(QMainWindow):
         self.watch_table.setColumnWidth(5, 46)
         set_empty_hint(self.watch_table, "No price alerts yet.\nPick an item above and set a threshold.")
         lay.addWidget(self.watch_table, stretch=1)
+        hist_card, hl = card()
+        hh = QHBoxLayout()
+        hh.addWidget(section("Alert history"))
+        hh.addStretch()
+        b_clear_hist = ghost("Clear history")
+        b_clear_hist.clicked.connect(lambda: (self.db.clear_alert_history(self.league), self.refresh_alert_history()))
+        hh.addWidget(b_clear_hist)
+        hl.addLayout(hh)
+        self.alert_hist_model = RowModel([
+            Col("time", "When"),
+            Col("name", "Item", "name"),
+            Col("cond", "Condition"),
+            Col("price", "Price then (Ex)", "num", fmt_ex),
+        ], self.icons)
+        v, _ = make_view(self.alert_hist_model, sortable=False)
+        set_empty_hint(v, "No alerts have fired yet.")
+        hl.addWidget(v, stretch=1)
+        lay.addWidget(hist_card, stretch=1)
         return w
+
+    def refresh_alert_history(self) -> None:
+        if not hasattr(self, "alert_hist_model"):
+            return
+        rows = []
+        for a in self.db.get_alert_history(self.league):
+            when = datetime.datetime.fromtimestamp(a.triggered_at).strftime("%Y-%m-%d %H:%M")
+            cond = f"{'≥' if a.direction == 'above' else '≤'} {a.threshold_ex:g} Ex"
+            rows.append({"time": when, "name": a.name, "cond": cond, "price": a.price_ex,
+                         "_icon": (self.by_id.get(a.item_id).image_url if self.by_id.get(a.item_id) else "")})
+        self.alert_hist_model.set_rows(rows)
 
     # ------------------------------------------------------------ buy & plan
     def _build_buy_tab(self) -> QWidget:
@@ -606,12 +832,18 @@ class MainWindow(QMainWindow):
         self.shop_item.lineEdit().setPlaceholderText("Item to buy…")
         self.shop_qty = QSpinBox()
         self.shop_qty.setRange(1, 10000)
-        b_add = QPushButton("＋ Add")
+        b_add = QPushButton("Add")
         b_add.clicked.connect(self._shop_add_clicked)
         add.addWidget(self.shop_item, stretch=1)
         add.addWidget(self.shop_qty)
         add.addWidget(b_add)
         r.addLayout(add)
+
+        self.shop_filter = QLineEdit()
+        self.shop_filter.setPlaceholderText("Filter shopping list…")
+        self.shop_filter.setClearButtonEnabled(True)
+        self.shop_filter.textChanged.connect(lambda t: self._filter_table(self.shop_table, t))
+        r.addWidget(self.shop_filter)
 
         self.shop_table = QTableWidget(0, 6)
         self.shop_table.setHorizontalHeaderLabels(["Item", "Qty", "Total (Ex)", "vs 7d", "Verdict", ""])
@@ -668,7 +900,12 @@ class MainWindow(QMainWindow):
             }
             for o in opps[:150]
         ]
-        self.buy_model.set_rows(rows)
+        bar = self.buy_view.verticalScrollBar()
+        pos = bar.value() if bar is not None else 0
+        if not self.buy_model.update_rows(rows, key="name"):
+            self.buy_model.set_rows(rows)
+        if bar is not None:
+            bar.setValue(pos)
 
     def _buy_double_clicked(self, proxy_idx) -> None:
         opp: BuyOpportunity | None = self.buy_proxy.data(proxy_idx, OBJ_ROLE)
@@ -723,6 +960,7 @@ class MainWindow(QMainWindow):
                 verd.setForeground(QColor(GREEN if "DIP" in opp.verdict else (RED if opp.verdict == "HIGH" else MUTED)))
             t.setItem(r, 4, verd)
             rm = QPushButton("✕")
+            rm.setAccessibleName("Remove item")
             rm.setObjectName("Danger")
             rm.setFixedWidth(32)
             rm.clicked.connect(lambda _=False, iid=e.item_id: (self.db.delete_shopping(self.league, iid), self.refresh_shopping()))
@@ -800,10 +1038,10 @@ class MainWindow(QMainWindow):
         self.pc_details.setTextFormat(Qt.RichText)
         l.addWidget(self.pc_details)
         pb = QHBoxLayout()
-        self.pc_add = QPushButton("＋ Add to stash")
+        self.pc_add = QPushButton("Add to stash")
         self.pc_add.setEnabled(False)
         self.pc_add.clicked.connect(self._pc_add_to_stash)
-        self.pc_watch = ghost("🔔 Watch")
+        self.pc_watch = ghost("Watch")
         self.pc_watch.setEnabled(False)
         self.pc_watch.clicked.connect(lambda: self._watch_item(self.last_parsed_item))
         pb.addWidget(self.pc_add)
@@ -835,6 +1073,215 @@ class MainWindow(QMainWindow):
         lay.addWidget(right, stretch=3)
         return w
 
+    # ------------------------------------------------------------ profit (0.4.0)
+    def _build_profit_tab(self) -> QWidget:
+        """Realised-profit ledger: sales you actually made, not paper value.
+
+        Profit is only shown where the cost is known; a sale with unknown
+        cost contributes revenue but its profit cell is blank, never 0.
+        Cost 0 means "farmed for free" (known); unknown cost is a checkbox.
+        """
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(10)
+        sums = QHBoxLayout()
+        self.k_profit = KpiCard("Realised profit")
+        self.k_revenue = KpiCard("Revenue")
+        self.k_sales = KpiCard("Sales logged")
+        for k in (self.k_profit, self.k_revenue, self.k_sales):
+            sums.addWidget(k)
+        lay.addLayout(sums)
+        self.profit_note = subtle("")
+        lay.addWidget(self.profit_note)
+
+        left, l = card()
+        l.addWidget(section("Log a sale"))
+        l.addWidget(subtle("Record what you sold it for. Cost is what you paid. "
+                           "Leave “Cost unknown” ticked if you farmed it and don't know, "
+                           "or set cost to 0 if it was free."))
+        # Two rows: one row squeezed every field until the text elided
+        # to dots at ~1000px window width. Row 1 is the money, row 2 is
+        # date + notes + the button.
+        form = QHBoxLayout()
+        self.sale_item = QComboBox()
+        self.sale_item.setEditable(True)
+        self.sale_item.setInsertPolicy(QComboBox.NoInsert)
+        self.sale_item.lineEdit().setPlaceholderText("Item sold…")
+        self.sale_qty = QSpinBox()
+        self.sale_qty.setRange(1, 100000)
+        self.sale_qty.setValue(1)
+        self.sale_price = QDoubleSpinBox()
+        self.sale_price.setRange(0, 1000000)
+        self.sale_price.setDecimals(2)
+        self.sale_price.setSuffix(" Ex each")
+        self.sale_cost = QDoubleSpinBox()
+        self.sale_cost.setRange(0, 1000000)
+        self.sale_cost.setDecimals(2)
+        self.sale_cost.setSuffix(" Ex each")
+        self.sale_cost_unknown = QCheckBox("Cost unknown")
+        self.sale_cost_unknown.setChecked(True)
+        self.sale_cost_unknown.toggled.connect(lambda on: self.sale_cost.setEnabled(not on))
+        self.sale_cost.setEnabled(False)
+        form.addWidget(self.sale_item, stretch=2)
+        form.addWidget(subtle("Qty", wrap=False))
+        form.addWidget(self.sale_qty)
+        form.addWidget(subtle("Sold at", wrap=False))
+        form.addWidget(self.sale_price)
+        form.addWidget(subtle("Cost", wrap=False))
+        form.addWidget(self.sale_cost)
+        form.addWidget(self.sale_cost_unknown)
+        l.addLayout(form)
+        notes_row = QHBoxLayout()
+        self.sale_when = QDateTimeEdit()
+        self.sale_when.setCalendarPopup(True)
+        self.sale_when.setDateTime(datetime.datetime.now())
+        self.sale_when.setDisplayFormat("yyyy-MM-dd HH:mm")
+        self.sale_notes = QLineEdit()
+        self.sale_notes.setPlaceholderText("Notes (optional) — e.g. “sold via Currency Exchange, buyer paid in Divine”")
+        b_add_sale = QPushButton("Log sale")
+        b_add_sale.clicked.connect(self._sale_add_clicked)
+        notes_row.addWidget(self.sale_when)
+        notes_row.addWidget(self.sale_notes, stretch=1)
+        notes_row.addWidget(b_add_sale)
+        l.addLayout(notes_row)
+        lay.addWidget(left)
+
+        self.ledger_model = RowModel([
+            Col("date", "Date"),
+            Col("name", "Item", "name"),
+            Col("qty", "Qty", "num"),
+            Col("price", "Sold each (Ex)", "num", fmt_ex),
+            Col("cost", "Cost each (Ex)", "num", lambda v: "unknown" if v is None else fmt_ex(v)),
+            Col("revenue", "Revenue (Ex)", "num", fmt_ex),
+            Col("profit", "Profit (Ex)", "num", lambda v: "" if v is None else fmt_ex(v),
+                lambda v: GREEN if v is not None and v > 0 else (RED if v is not None and v < 0 else None)),
+            Col("notes", "Notes"),
+        ], self.icons)
+        self.ledger_view, _ = make_view(self.ledger_model, stretch_col=1)
+        # The Profit tab has no scroll area of its own: without a minimum
+        # the table was squeezed to ~1 visible row under the Log-a-sale
+        # card at 768px height. 180px shows ~5 rows; the tab still fits.
+        self.ledger_view.setMinimumHeight(180)
+        set_empty_hint(self.ledger_view, "No sales logged yet.\nLog a sale above, or log one from the Sell plan.")
+        lay.addWidget(self.ledger_view, stretch=1)
+        bottom = QHBoxLayout()
+        b_del_sale = ghost("Delete selected sale")
+        b_del_sale.clicked.connect(self._sale_delete_selected)
+        b_exp_ledger = ghost("Export ledger (CSV/JSON)")
+        b_exp_ledger.clicked.connect(self._export_ledger)
+        bottom.addWidget(b_del_sale)
+        bottom.addWidget(b_exp_ledger)
+        bottom.addStretch()
+        lay.addLayout(bottom)
+        self.profit_by_cat = subtle("")
+        self.profit_by_day = subtle("")
+        self.profit_per_item = subtle("")
+        lay.addWidget(self.profit_by_cat)
+        lay.addWidget(self.profit_by_day)
+        lay.addWidget(self.profit_per_item)
+        # 0.4.0: like the Settings tab, this tab's content (KPIs + Log-a-sale
+        # card + 180px table + summaries) is taller than a 768px window.
+        # Without a scroll area the layout crushed the form rows to 15px
+        # tall — the spinboxes' text rendered as a dotted 1px line.
+        # Wrap it so the form keeps its full height and the tab scrolls.
+        scroll = QScrollArea()
+        scroll.setWidget(w)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        return scroll
+
+    def _sale_add_clicked(self) -> None:
+        name = self.sale_item.currentText().strip()
+        it = self.by_name.get(name) or next((i for i in self.by_name.values() if i.name.lower() == name.lower()), None)
+        if not it:
+            self.statusBar().showMessage(f"Unknown item: {name!r} - pick one from the list")
+            return
+        cost = None if self.sale_cost_unknown.isChecked() else float(self.sale_cost.value())
+        try:
+            self.db.add_sale(self.league, it.item_id, it.name, it.category, self.sale_qty.value(),
+                             float(self.sale_price.value()), cost, self.sale_notes.text().strip(),
+                             sold_at=int(self.sale_when.dateTime().toSecsSinceEpoch()))
+        except ValueError as exc:
+            self.statusBar().showMessage(str(exc))
+            return
+        self.sale_notes.clear()
+        self.refresh_ledger()
+        self.statusBar().showMessage(f"Logged sale: {self.sale_qty.value()}× {it.name}")
+
+    def _sale_delete_selected(self) -> None:
+        idx = self.ledger_view.selectionModel().selectedRows()
+        if not idx:
+            self.statusBar().showMessage("Select a sale first")
+            return
+        sale = self.ledger_view.model().data(idx[0], OBJ_ROLE) if hasattr(self.ledger_view, "model") else None
+        # RowModel stores the payload in _obj; SortProxy forwards OBJ_ROLE.
+        from poe2_market_ml.ui.widgets import OBJ_ROLE as _OBJ
+        rec = self.ledger_view.model().data(idx[0], _OBJ)
+        if rec:
+            self.db.delete_sale(rec.sale_id)
+            self.refresh_ledger()
+            self.statusBar().showMessage(f"Deleted sale: {rec.name}")
+
+    def refresh_ledger(self) -> None:
+        if not hasattr(self, "ledger_model"):
+            return
+        sales = self.db.get_sales(self.league)
+        summary = summarize_sales(sales)
+        self.k_profit.set(f"{fmt_ex(summary.profit_ex)} Ex",
+                          f"From {summary.profit_known_sales} sales with known cost")
+        self.k_revenue.set(f"{fmt_ex(summary.revenue_ex)} Ex")
+        self.k_sales.set(f"{summary.sales}")
+        note = f"Profit is from {summary.profit_known_sales} of {summary.sales} sales with a known cost."
+        if summary.unknown_cost_sales:
+            note += f" {summary.unknown_cost_sales} sale(s) have unknown cost — their revenue is counted, their profit is not guessed."
+        self.profit_note.setText(note)
+        rows = []
+        for s in sales:
+            it = self.by_id.get(s.item_id)
+            rows.append({"date": s.day, "name": s.name, "qty": s.qty, "price": s.price_each_ex,
+                         "cost": s.cost_each_ex, "revenue": s.revenue_ex, "profit": s.profit_ex,
+                         "notes": s.notes, "_icon": it.image_url if it else "", "_obj": s})
+        self.ledger_model.set_rows(rows)
+        by_cat = ", ".join(f"{c}: +{fmt_ex(v['profit'])} Ex" if v.get("profit_known") else f"{c}: profit unknown"
+                           for c, v in sorted(summary.by_category.items(), key=lambda kv: -kv[1]["revenue"])[:5])
+        self.profit_by_cat.setText(f"By category: {by_cat}" if by_cat else "")
+        recent = sorted(summary.by_day.items(), reverse=True)[:7]
+        by_day = ", ".join(f"{d}: +{fmt_ex(v['profit'])} Ex" for d, v in recent if v["profit"])
+        self.profit_by_day.setText(f"Recent days (profit, known-cost only): {by_day}" if by_day else
+                                   "Recent days: no known-cost profit yet.")
+        top = profit_per_item(sales)[:5]
+        per_item = ", ".join(f"{n}: +{fmt_ex(p)} Ex" if p is not None else f"{n}: profit unknown"
+                             for n, _r, p, _c in top)
+        self.profit_per_item.setText(f"Best items: {per_item}" if per_item else "")
+
+    def _export_ledger(self) -> None:
+        rows, fields = ledger_rows(self.db.get_sales(self.league))
+        self._export_file("Export profit ledger", "profit-ledger.csv", rows, fields)
+
+    def _log_sale_from_plan(self, step=None) -> None:
+        """Open the Profit tab with the sell-plan step pre-filled (one click).
+
+        Called from the Sell plan card; step defaults to the first plan step.
+        The user still confirms the price/qty — nothing is logged silently.
+        """
+        if not self.market:
+            return
+        plan = plan_sales(self.db.get_stash(self.league), self.by_id, self.forecaster, self._goal_ex())
+        if not plan.steps:
+            self.statusBar().showMessage("No sell plan steps to log yet")
+            return
+        s = step or plan.steps[0]
+        self.tabs.setCurrentIndex(6)
+        self.sale_item.setEditText(s.item.name)
+        self.sale_qty.setValue(s.qty)
+        self.sale_price.setValue(round(s.item.exalt_value, 2))
+        self.sale_cost_unknown.setChecked(True)
+        self.sale_when.setDateTime(datetime.datetime.now())
+        self.statusBar().showMessage(f"Sale pre-filled from plan: {s.qty}× {s.item.name} — check the price, then Log sale")
+
     # --------------------------------------------------------------- settings
     def _build_settings_tab(self) -> QWidget:
         w = QWidget()
@@ -847,12 +1294,18 @@ class MainWindow(QMainWindow):
         form = QFormLayout()
         form.setVerticalSpacing(10)
         lrow = QHBoxLayout()
-        self.league_edit = QLineEdit(DEFAULT_LEAGUE)
+        self.league_edit = QComboBox()
+        self.league_edit.setEditable(True)
+        self.league_edit.addItems(KNOWN_LEAGUES)
+        self.league_edit.setCurrentText(DEFAULT_LEAGUE)
+        self.league_edit.setToolTip("Pick a league poe.ninja knows, or type a new one exactly as poe.ninja spells it.")
         apply_btn = ghost("Apply")
-        apply_btn.clicked.connect(lambda: (self.settings.setValue("league", self.league), self.load_market(force=False)))
+        apply_btn.clicked.connect(self._apply_league)
         lrow.addWidget(self.league_edit, stretch=1)
         lrow.addWidget(apply_btn)
         form.addRow("League", lrow)
+        self.league_note = subtle("League names change each season — update this when a new league starts.")
+        form.addRow("", self.league_note)
         self.refresh_min = QSpinBox()
         self.refresh_min.setRange(0, 240)
         self.refresh_min.setSuffix(" min")
@@ -866,6 +1319,32 @@ class MainWindow(QMainWindow):
         form.addRow("", self.notif_on)
         l.addLayout(form)
 
+        l.addSpacing(10)
+        l.addWidget(section("Flip Finder thresholds"))
+        l.addWidget(subtle("A flip is only shown if it clears all of these — profit, spread, "
+                           "liquidity, and daily volume. Thin or stale flips are hidden, not shown as bargains."))
+        flip_form = QFormLayout()
+        flip_form.setVerticalSpacing(10)
+        self.flip_min_profit_s = QDoubleSpinBox()
+        self.flip_min_profit_s.setRange(0, 1000)
+        self.flip_min_profit_s.setSuffix(" Ex")
+        self.flip_min_profit_s.valueChanged.connect(self._save_flip_settings)
+        self.flip_min_roi_s = QDoubleSpinBox()
+        self.flip_min_roi_s.setRange(0, 500)
+        self.flip_min_roi_s.setSuffix(" %")
+        self.flip_min_roi_s.valueChanged.connect(self._save_flip_settings)
+        self.flip_min_liq_s = QSpinBox()
+        self.flip_min_liq_s.setRange(0, 100)
+        self.flip_min_liq_s.valueChanged.connect(self._save_flip_settings)
+        self.flip_min_vol_s = QDoubleSpinBox()
+        self.flip_min_vol_s.setRange(0, 100000)
+        self.flip_min_vol_s.setSuffix(" Divine/day")
+        self.flip_min_vol_s.valueChanged.connect(self._save_flip_settings)
+        flip_form.addRow("Min profit", self.flip_min_profit_s)
+        flip_form.addRow("Min spread (ROI)", self.flip_min_roi_s)
+        flip_form.addRow("Min liquidity", self.flip_min_liq_s)
+        flip_form.addRow("Min daily volume", self.flip_min_vol_s)
+        l.addLayout(flip_form)
         l.addSpacing(10)
         l.addWidget(section("Background collector"))
         l.addWidget(subtle("A systemd user timer saves a price snapshot every hour, even when the app is closed. "
@@ -895,6 +1374,19 @@ class MainWindow(QMainWindow):
         drow.addStretch()
         l.addLayout(drow)
         l.addSpacing(10)
+        l.addWidget(section("Keyboard shortcuts"))
+        l.addWidget(subtle("F5 or Ctrl+R — refresh prices · Ctrl+F — search items · "
+                           "Ctrl+1 to Ctrl+7 — switch tabs · Ctrl+E — export stash · Ctrl+Q — quit"))
+        l.addSpacing(10)
+        l.addWidget(section("Diagnostics"))
+        diag_row = QHBoxLayout()
+        b_diag = ghost("Copy diagnostics")
+        b_diag.setToolTip("Copies app version, league, last sync and recent log lines to the clipboard")
+        b_diag.clicked.connect(self._copy_diagnostics)
+        diag_row.addWidget(b_diag)
+        diag_row.addStretch()
+        l.addLayout(diag_row)
+        l.addSpacing(10)
         l.addWidget(subtle(f"Data folder: {APP_DIR}"))
         l.addStretch()
         lay.addWidget(left, stretch=1)
@@ -907,7 +1399,17 @@ class MainWindow(QMainWindow):
         self.diag.setAlignment(Qt.AlignTop)
         r.addWidget(self.diag, stretch=1)
         lay.addWidget(right, stretch=1)
-        return w
+        # 0.3.3: this tab's content is ~780px tall and, like the detail
+        # panel, has no table to absorb a short window — on a 768px screen
+        # Diagnostics / the data-folder line sat below the fold with no
+        # scroll. Wrap the whole tab so it scrolls vertically.
+        scroll = QScrollArea()
+        scroll.setWidget(w)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        return scroll
 
     # ------------------------------------------------------------------- tray
     def _build_tray(self) -> None:
@@ -947,7 +1449,7 @@ class MainWindow(QMainWindow):
     # --------------------------------------------------------------- settings
     def _load_settings(self) -> None:
         s = self.settings
-        self.league_edit.setText(s.value("league", DEFAULT_LEAGUE))
+        self.league_edit.setCurrentText(s.value("league", DEFAULT_LEAGUE))
         self.act_combo.setCurrentText(s.value("act", "Act 4 (Lv 46–54)"))
         self.level_spin.setValue(int(s.value("level", 53)))
         self.goal_spin.setValue(float(s.value("goal", 50)))
@@ -959,7 +1461,35 @@ class MainWindow(QMainWindow):
         geo = s.value("geometry")
         if geo is not None:
             self.restoreGeometry(geo)
+            # 0.3.3: a geometry saved on a bigger monitor — or from the old
+            # 1380x860 default — must not reopen taller/wider than this
+            # screen, or the bottom is cut off again on a laptop.
+            self._clamp_to_screen()
+        if hasattr(self, "adv_details"):
+            self.adv_details.setChecked(s.value("show_details", True, type=bool))
+        self._stash_sort_col = max(0, min(5, int(s.value("stash_sort_col", 0))))
+        self._stash_sort_order = (Qt.DescendingOrder if int(s.value("stash_sort_desc", 0))
+                                  else Qt.AscendingOrder)
+        if hasattr(self, "adv_split"):
+            state = s.value("adv_split_state")
+            if state is not None:
+                self.adv_split.restoreState(state)
         self.col_status.setText("Status: " + collector.status())
+        if hasattr(self, "flip_min_profit_s"):
+            # Block signals while loading: otherwise setValue fires
+            # _save_flip_settings, which would write the spinboxes' initial
+            # 0 values into QSettings and refresh flips before any market
+            # is loaded (that is how stale 0 thresholds got persisted).
+            for spin in (self.flip_min_profit_s, self.flip_min_roi_s,
+                         self.flip_min_liq_s, self.flip_min_vol_s):
+                spin.blockSignals(True)
+            self.flip_min_profit_s.setValue(float(s.value("flip_min_profit", FLIP_MIN_PROFIT_EX)))
+            self.flip_min_roi_s.setValue(float(s.value("flip_min_roi", FLIP_MIN_ROI_PCT)))
+            self.flip_min_liq_s.setValue(int(s.value("flip_min_liq", FLIP_MIN_LIQUIDITY)))
+            self.flip_min_vol_s.setValue(float(s.value("flip_min_vol", FLIP_MIN_VOLUME_DIVINE)))
+            for spin in (self.flip_min_profit_s, self.flip_min_roi_s,
+                         self.flip_min_liq_s, self.flip_min_vol_s):
+                spin.blockSignals(False)
 
     def _save_settings(self) -> None:
         s = self.settings
@@ -974,6 +1504,32 @@ class MainWindow(QMainWindow):
         s.setValue("notif_on", self.notif_on.isChecked())
         s.setValue("clipboard_on", self.pc_toggle.isChecked())
         s.setValue("geometry", self.saveGeometry())
+        if hasattr(self, "adv_details"):
+            s.setValue("show_details", self.adv_details.isChecked())
+        s.setValue("stash_sort_col", self._stash_sort_col)
+        s.setValue("stash_sort_desc", 1 if self._stash_sort_order == Qt.DescendingOrder else 0)
+        if hasattr(self, "adv_split"):
+            s.setValue("adv_split_state", self.adv_split.saveState())
+
+    def _clamp_to_screen(self) -> None:
+        """Shrink/move the window into the primary screen's available area.
+
+        Called after restoring a saved geometry: without it a window saved
+        on a larger display reopens overflowing a smaller one, with the
+        status bar and lower content unreachable.
+        """
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        w = min(max(self.width(), self.minimumWidth()), avail.width())
+        h = min(max(self.height(), self.minimumHeight()), avail.height())
+        if (w, h) != (self.width(), self.height()):
+            self.resize(w, h)
+        x = max(avail.left(), min(self.x(), avail.right() - 100))
+        y = max(avail.top(), min(self.y(), avail.bottom() - 100))
+        if (x, y) != (self.x(), self.y()):
+            self.move(x, y)
 
     def _apply_refresh_interval(self) -> None:
         if not hasattr(self, "refresh_timer"):
@@ -995,58 +1551,310 @@ class MainWindow(QMainWindow):
             return
         if self.worker and self.worker.isRunning():
             self.worker.wait(3000)
+        if self._ml_worker and self._ml_worker.isRunning():
+            # Training is background-only; do not hold up quitting for it.
+            self._ml_worker.wait(1000)
         self.tray.hide()
         event.accept()
         QApplication.quit()
 
+    def _copy_diagnostics(self) -> None:
+        from poe2_market_ml.config import APP_VERSION, LOG_DIR_NAME, LOG_FILE_NAME
+
+        lines = [
+            f"poe2-market-ml {APP_VERSION}",
+            f"League: {self.league}",
+            f"Items loaded: {len(self.market.items) if self.market else 0}",
+            f"Rates live: {self.market.rates_live if self.market else '—'}",
+            f"Errors: {self.market.errors if self.market else '—'}",
+        ]
+        log_path = APP_DIR / LOG_DIR_NAME / LOG_FILE_NAME
+        if log_path.exists():
+            try:
+                tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+                lines += ["", "Recent log:"] + tail
+            except OSError:
+                pass
+        QGuiApplication.clipboard().setText("\n".join(lines))
+        self.statusBar().showMessage("Diagnostics copied to clipboard")
+
     # ------------------------------------------------------------ data loading
     def load_market(self, force: bool, cache_only: bool = False) -> None:
         if self.worker and self.worker.isRunning():
+            if not self._load_timed_out:
+                # Was a silent no-op: F5 / Retry while a load was running
+                # looked broken with no feedback at all.
+                self.statusBar().showMessage("Still loading — please wait for the current load to finish.")
+                return
+            # The watchdog already fired: the previous load is stuck. Give it
+            # a brief chance to finish, then start a fresh load — but never
+            # run two workers at once.
+            log.warning("load #%d: previous worker timed out, waiting briefly before retry", self._load_seq)
+            self.worker.wait(2000)
+            if self.worker.isRunning():
+                self._show_banner("The previous load is still running — please wait a little longer, "
+                                  "or restart the app if it stays stuck.")
+                self.statusBar().showMessage("Previous load still running — Retry did not start a second load.")
+                return
+            log.info("load #%d: timed-out worker finished during the retry wait", self._load_seq)
+        # Forced refreshes are throttled: poe.ninja's cache is 20 minutes,
+        # so hammering Refresh only burns their rate limit (REVIEW M5).
+        if force and not cache_only:
+            now = time.time()
+            if now - self._last_forced_refresh < MIN_FORCED_REFRESH_INTERVAL_SECONDS:
+                self.statusBar().showMessage("Prices were just refreshed — showing the latest data instead.")
+                return
+            self._last_forced_refresh = now
+        try:
+            league = validate_league(self.league)
+        except ValueError as exc:
+            self._show_banner(f"League name problem: {exc} Fix it in Settings, then retry.")
+            self.statusBar().showMessage(str(exc))
             return
+        self._load_seq += 1
+        self._load_started_at = time.monotonic()
+        self._load_timed_out = False
         self.refresh_btn.setEnabled(False)
-        self.refresh_btn.setText("⟳  Loading…")
+        self.refresh_btn.setText("Loading…")
         self.statusBar().showMessage("Loading cached prices…" if cache_only else
-                                     "Fetching poe.ninja exchange data and training model…")
-        self.worker = DataWorker(self.league, force, cache_only)
+                                     "Fetching poe.ninja exchange data…")
+        log.info("load #%d started: league=%r force=%s cache_only=%s",
+                 self._load_seq, league, force, cache_only)
+        self.worker = DataWorker(league, force, cache_only, seq=self._load_seq)
         self.worker.done.connect(self._on_loaded)
         self.worker.failed.connect(self._on_failed)
-        self.worker.start()
+        try:
+            self.worker.start()
+        except Exception:
+            log.exception("load #%d: failed to start worker", self._load_seq)
+            self._load_watchdog.stop()
+            self.refresh_btn.setEnabled(True)
+            self.refresh_btn.setText("Refresh")
+            self._show_banner("Could not start the price load — try Refresh. Details are in the log.")
+            return
+        self._load_watchdog.start(WORKER_TIMEOUT_SECONDS * 1000)
+
+    def _on_load_timeout(self) -> None:
+        """Watchdog: the worker has not reported back in 60s.
+
+        Surface it and re-enable Refresh. Do NOT kill the thread (unsafe);
+        a late done/failed from it is ignored as stale (see _on_loaded /
+        _on_failed sender checks), and Retry only starts a fresh load once
+        the old worker is confirmed finished (see load_market).
+        """
+        if not self.worker or not self.worker.isRunning():
+            return  # finished just as the timer fired — nothing to do
+        elapsed = time.monotonic() - self._load_started_at
+        log.warning("load #%d timed out after %.0fs with no result — worker may be stuck "
+                    "(fetch / SQLite lock); model training runs separately now and cannot "
+                    "block a load. Check the last 'worker #' lines in cache/logs/poe2-market-ml.log",
+                    self._load_seq, elapsed)
+        self._load_timed_out = True
+        self.refresh_btn.setEnabled(True)
+        self.refresh_btn.setText("Refresh")
+        self._show_banner(f"Still loading after {WORKER_TIMEOUT_SECONDS}s — the price load seems stuck. "
+                          "Try Refresh; if it stays stuck, restart the app and paste the last "
+                          "'worker #' lines from cache/logs/poe2-market-ml.log.")
+        self.statusBar().showMessage(f"Load timed out after {WORKER_TIMEOUT_SECONDS}s — try Refresh.")
+
+    def _show_banner(self, text: str, show_retry: bool = True) -> None:
+        self.banner.setText(text)
+        self.banner.show()
+        self.banner_retry.setVisible(show_retry)
+
+    def _hide_banner(self) -> None:
+        self.banner.hide()
+        self.banner_retry.hide()
 
     def _on_failed(self, msg: str) -> None:
-        self.refresh_btn.setEnabled(True)
-        self.refresh_btn.setText("⟳  Refresh")
-        self.statusBar().showMessage("Error: " + msg)
+        self._load_watchdog.stop()
+        if self.sender() is not None and self.sender() is not self.worker:
+            log.info("ignoring failure from a stale load worker (a newer load is running)")
+            return
+        self._load_timed_out = False
+        try:
+            log.warning("market load failed: %s", msg)
+            self._show_banner("Could not load prices: " + msg.split("\n")[0])
+            # Status bar gets the first line only — the full traceback goes to
+            # the log file, not the user's screen.
+            self.statusBar().showMessage("Error: " + msg.split("\n")[0])
+        except Exception:
+            log.exception("market load failed and showing the error also failed")
+        finally:
+            self.refresh_btn.setEnabled(True)
+            self.refresh_btn.setText("Refresh")
 
     def _on_loaded(self, res: LoadResult) -> None:
+        self._load_watchdog.stop()
+        if self.sender() is not None and self.sender() is not self.worker:
+            log.info("ignoring result from a stale load worker (a newer load is running)")
+            return
+        self._load_timed_out = False
+        try:
+            self._apply_loaded(res)
+        except Exception:
+            # Previously an exception anywhere in the refresh below died
+            # silently (Qt prints it to stderr, not the log file) and left
+            # the UI half-updated with no banner. Log it and say so.
+            log.exception("load #%d: prices loaded but showing them failed", getattr(res, "seq", 0))
+            self._show_banner("Prices loaded, but showing them failed — try Refresh. Details are in the log.")
+            self.statusBar().showMessage("Error showing loaded prices — try Refresh")
+        finally:
+            self.refresh_btn.setEnabled(True)
+            self.refresh_btn.setText("Refresh")
+
+    def _apply_loaded(self, res: LoadResult) -> None:
         self.refresh_btn.setEnabled(True)
-        self.refresh_btn.setText("⟳  Refresh")
+        self.refresh_btn.setText("Refresh")
         self.market = res.market
         self.by_id = res.market.by_id
         self.by_name = {it.name: it for it in res.market.items}
         self.forecaster = res.forecaster
+        self._last_load_res = res
         self.flips = res.flips
+        # Suppress forecast-driven advice while rates are fallback estimates:
+        # SELL NOW / HOLD on mispriced data would be worse than no advice.
+        if res.market.rates_from_fallback:
+            self.forecaster.report.useful = False
+            self.forecaster.report.note = "Fallback Ex/Chaos rates — forecasts are info only until live rates return"
         self._update_completers()
         self._refresh_kpis(res)
+        # Only refresh tabs that have actually been built (lazy tabs refresh
+        # when first visited); the visible tab is always built.
         self.refresh_advisor()
-        self.refresh_stash()
-        self.refresh_flips()
-        self.refresh_buy()
-        self.refresh_shopping()
-        self.refresh_watchlist()
+        for refresh in (self.refresh_stash, self.refresh_flips, self.refresh_buy,
+                        self.refresh_shopping, self.refresh_watchlist, self.refresh_ledger):
+            try:
+                refresh()
+            except AttributeError:
+                pass
         self._refresh_diagnostics(res)
         for alert in check_watchlist(self.db, self.league, self.by_id):
             self.notify(alert.title, alert.message)
-        self.refresh_watchlist()
+        if hasattr(self, "watch_table"):
+            self.refresh_watchlist()
+            self.refresh_alert_history()
+        # Record net worth once per load (at most hourly, enforced in storage).
+        try:
+            nw = compute_net_worth(self.db.get_stash(self.league), self.by_id)
+            self.db.record_net_worth(self.league, nw.holdings_ex, nw.sellable_ex, nw.protected_ex)
+        except Exception:
+            log.exception("net-worth recording failed")
+        # Data banner: say plainly what the user is looking at.
+        parts = []
+        if res.market.rates_from_fallback:
+            parts.append("Warning: live Exalted/Chaos rates were unavailable. Prices use fallback rates and forecast signals are off.")
+        if res.market.errors:
+            parts.append(f"{len(res.market.errors)} categor{'y' if len(res.market.errors) == 1 else 'ies'} had problems: "
+                         + "; ".join(res.market.errors[:3]))
+        if res.market.dropped:
+            parts.append(f"{res.market.dropped} malformed price lines were skipped.")
+        if not res.cache_only and not res.market.from_network and res.last_fetch:
+            age_min = int((time.time() - res.last_fetch) / 60)
+            parts.append(f"Showing cached prices from {age_min} min ago — poe.ninja could not be reached.")
+        if parts:
+            self._show_banner(" ".join(parts))
+        else:
+            self._hide_banner()
         src = "live" if res.market.from_network else "cached"
         err = f" · {len(res.market.errors)} category errors" if res.market.errors else ""
         self.statusBar().showMessage(f"{len(res.market.items)} items loaded ({src}){err} · F5 refresh · double-click a row to add to stash")
         if res.cache_only and (not res.last_fetch or time.time() - res.last_fetch > CACHE_TTL_SECONDS):
             self.statusBar().showMessage(f"Showing cached prices from {self.k_sync.value.text()} · fetching fresh prices…")
             QTimer.singleShot(200, lambda: self.load_market(force=False))
+        # 0.3.2: prices are shown already — train the model afterwards, on
+        # its own thread. Training can no longer block or delay the load.
+        self._start_ml_training(res.market.items, self.league)
+
+    # ------------------------------------------------------------ ML training
+    def _start_ml_training(self, items: list, league: str) -> None:
+        """Start (or queue) background ML training for the loaded items."""
+        if not ml_enabled():
+            log.info("ML training disabled (POE2_ML=off) — forecasts stay info-only")
+            self.forecaster.report.note = "ML training disabled (POE2_ML=off) — forecasts are info only"
+            self._refresh_kpis(self._last_load_res) if self._last_load_res else None
+            return
+        if self._ml_worker and self._ml_worker.isRunning():
+            # A training run is already going; queue a retrain on the newest
+            # items instead of running two trainings at once.
+            self._ml_pending = True
+            self._ml_pending_items = list(items)
+            log.info("ML training already running — retrain queued for %d items", len(items))
+            return
+        self._ml_seq += 1
+        self._ml_training = True
+        self._ml_pending = False
+        self._ml_worker = MLWorker(league, list(items), seq=self._ml_seq)
+        self._ml_worker.trained.connect(self._on_model_trained)
+        self._ml_worker.failed.connect(self._on_model_failed)
+        self._ml_worker.start()
+        self._ml_timeout.start(ML_TRAIN_TIMEOUT_SECONDS * 1000)
+        log.info("ML training #%d started for %d items", self._ml_seq, len(items))
+
+    def _on_ml_timeout(self) -> None:
+        """Training has not reported back in ML_TRAIN_TIMEOUT_SECONDS.
+
+        Prices are already loaded and the UI is usable; only forecasts stay
+        info-only. The training thread is never killed (unsafe) — its late
+        result is still accepted if it arrives.
+        """
+        if not self._ml_worker or not self._ml_worker.isRunning():
+            return
+        log.warning("ML training #%d timed out after %ds — forecasts stay info-only; "
+                    "prices are already loaded", self._ml_seq, ML_TRAIN_TIMEOUT_SECONDS)
+        self.statusBar().showMessage("Model training is taking a while — forecasts stay info-only for now.")
+
+    def _on_model_trained(self, fc) -> None:
+        self._ml_timeout.stop()
+        if self.sender() is not None and self.sender() is not self._ml_worker:
+            log.info("ignoring forecasts from a stale ML worker")
+            return
+        self._ml_training = False
+        # Suppress forecast-driven advice while rates are fallback estimates.
+        if self.market and self.market.rates_from_fallback:
+            fc.report.useful = False
+            fc.report.note = "Fallback Ex/Chaos rates — forecasts are info only until live rates return"
+        self.forecaster = fc
+        if self._last_load_res is not None:
+            self._last_load_res.forecaster = fc
+            self._refresh_kpis(self._last_load_res)
+            self._refresh_diagnostics(self._last_load_res)
+        try:
+            self.refresh_advisor()
+        except Exception:
+            log.exception("refreshing advisor with new forecasts failed")
+        log.info("ML training #%d applied: trained=%s useful=%s samples=%d",
+                 self._ml_seq, fc.report.trained, fc.report.useful, fc.report.samples)
+        if self._ml_pending:
+            items = self._ml_pending_items
+            self._ml_pending = False
+            self._ml_pending_items = []
+            self._start_ml_training(items, self.league)
+
+    def _on_model_failed(self, msg: str) -> None:
+        self._ml_timeout.stop()
+        if self.sender() is not None and self.sender() is not self._ml_worker:
+            log.info("ignoring failure from a stale ML worker")
+            return
+        self._ml_training = False
+        # A training failure must never take the prices down with it.
+        self._ml_pending = False
+        self._ml_pending_items = []
+        log.warning("ML training #%d failed — forecasts stay info-only: %s", self._ml_seq, msg.split("\n")[0])
+        self.forecaster.report.note = "Model training failed — forecasts are info only"
+        if self._last_load_res is not None:
+            self._refresh_kpis(self._last_load_res)
+            self._refresh_diagnostics(self._last_load_res)
+        self.statusBar().showMessage("Model training failed — forecasts are info only. Prices are loaded.")
 
     def _update_completers(self) -> None:
         names = sorted(self.by_name)
-        for combo in (self.stash_item, self.watch_item, self.shop_item):
+        if names == self._last_item_names:
+            return  # item set unchanged — rebuilding three completers is wasteful
+        self._last_item_names = names
+        combos = [c for c in (getattr(self, "stash_item", None), getattr(self, "watch_item", None),
+                              getattr(self, "shop_item", None), getattr(self, "sale_item", None)) if c is not None]
+        for combo in combos:
             current = combo.currentText()
             combo.blockSignals(True)
             combo.clear()
@@ -1064,12 +1872,25 @@ class MainWindow(QMainWindow):
         self.k_div.set(f"{r['exalts_per_divine']:.0f} Ex", f"{r['chaos_per_divine']:.1f} Chaos")
         self.k_chaos.set(f"{r['exalts_per_chaos']:.1f} Ex")
         rep = res.forecaster.report
+        # 0.4.0: ML is visibly secondary. The card says what the forecast
+        # is and is not — "info only, not a prediction" — and names the
+        # history behind it, instead of "Learning…" implying it will soon
+        # be trustworthy. Rankings never depend on a useful forecast.
+        days = rep.distinct_days
+        hist_note = (f"{days} day(s) of local history" if days else "no local history yet — sparklines only")
         if rep.useful:
-            self.k_model.set(f"+{rep.improvement_pct:.0f}% vs flat", rep.note, GREEN)
+            self.k_model.set(f"+{rep.improvement_pct:.0f}% vs flat (info only)",
+                             rep.note + f"\n{hist_note}. Forecasts nudge rankings at most ±20% and never decide them alone.", GREEN)
         elif rep.trained:
-            self.k_model.set("Learning…", rep.note + "\nCollect more history (Settings → Background collector).", MUTED)
+            self.k_model.set("Info only — not a prediction",
+                             rep.note + f"\n{hist_note}. The model has not beaten “price stays flat” yet; "
+                             "rankings use value × liquidity × drop realism instead.", MUTED)
+        elif self._ml_training:
+            self.k_model.set("Info only — training…",
+                             "Training model in background — prices are already loaded. "
+                             "Forecasts will be info only until the model proves itself.", MUTED)
         else:
-            self.k_model.set("Not enough data", rep.note, MUTED)
+            self.k_model.set("Info only — not a prediction", rep.note + f"\n{hist_note}.", MUTED)
         st = res.stats
         days = st["span_hours"] / 24
         self.k_hist.set(f"{st['pulls']} pull{'' if st['pulls'] == 1 else 's'} · {days:.1f} d", f"{st['rows']} rows in local database")
@@ -1095,8 +1916,14 @@ class MainWindow(QMainWindow):
                    if rep.useful else
                    f"<span style='color:{GOLD}'>⚠ Model does not beat “price stays flat” yet. Forecasts are shown "
                    f"for information only and do not affect rankings or sell order.</span>")
+        fold_rows = "".join(
+            f"<tr><td style='color:{MUTED}'>Fold {i + 1} error (model / flat)</td>"
+            f"<td>{m * 100:.2f}% / {n * 100:.2f}%</td></tr>"
+            for i, (m, n) in enumerate(rep.fold_maes)
+        )
         self.diag.setText(
             f"<p>{verdict}</p>"
+            f"<p style='color:{MUTED}'>Confidence: <b>{rep.confidence}</b> — {rep.confidence_note}</p>"
             f"<table cellspacing='6'>"
             f"<tr><td style='color:{MUTED}'>Training samples</td><td>{rep.samples}</td></tr>"
             f"<tr><td style='color:{MUTED}'>Walk-forward days tested</td><td>{len(rep.fold_gains)} "
@@ -1105,8 +1932,10 @@ class MainWindow(QMainWindow):
             f"<tr><td style='color:{MUTED}'>Forecast shrink factor</td><td>×{rep.shrink:.2f} (chosen by validation)</td></tr>"
             f"<tr><td style='color:{MUTED}'>Model error, latest day</td><td>{rep.mae_model*100:.2f}% per day</td></tr>"
             f"<tr><td style='color:{MUTED}'>Flat-baseline error</td><td>{rep.mae_naive*100:.2f}% per day</td></tr>"
+            f"{fold_rows}"
             f"<tr><td style='color:{MUTED}'>Direction accuracy</td><td>{rep.direction_acc*100:.0f}% (moves &gt; 2%)</td></tr>"
             f"<tr><td style='color:{MUTED}'>Items using your own history</td><td>{rep.local_history_items} (need ≥ 8 days each)</td></tr>"
+            f"<tr><td style='color:{MUTED}'>Longest local history</td><td>{rep.distinct_days} days</td></tr>"
             f"<tr><td style='color:{MUTED}'>Local snapshots</td><td>{st['pulls']} pull{'' if st['pulls'] == 1 else 's'} over {st['span_hours']/24:.1f} days</td></tr>"
             f"</table>"
             f"<p style='color:{MUTED}'>How it works: a gradient-boosted model learns next-day returns from the last 3 daily "
@@ -1118,6 +1947,16 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------- context changes
     def _on_context_changed(self, *_):
+        # 0.4.0: debounced — dragging the Level spinbox used to rebuild
+        # the Advisor table on every single step. Coalesce rapid changes
+        # into one refresh 250ms after the last one.
+        if not hasattr(self, "_ctx_timer"):
+            self._ctx_timer = QTimer(self)
+            self._ctx_timer.setSingleShot(True)
+            self._ctx_timer.timeout.connect(self._apply_context_change)
+        self._ctx_timer.start(250)
+
+    def _apply_context_change(self) -> None:
         self._refresh_goal_kpi()
         self.refresh_advisor()
         self.refresh_plan()
@@ -1147,18 +1986,61 @@ class MainWindow(QMainWindow):
                 "rank": i, "name": it.name, "category": it.category, "action": rec.action,
                 "ex": it.exalt_value, "chaos": it.chaos_value, "spark": it.sparkline, "_spark_sort": it.total_change_7d,
                 "chg": it.total_change_7d, "fc": rec.forecast_pct, "liq": rec.liquidity, "units": rec.units_for_goal,
-                "_icon": it.image_url, "_obj": rec, "_bold": i <= 3, "_tip": rec.source_hint,
+                "_icon": it.image_url, "_obj": rec, "_bold": i <= 3,
+                # 0.4.0: the tooltip explains the rank in one line
+                # (value × liquidity × drop realism) and says where it drops.
+                "_tip": f"{it.category} · {rec.farm_line}\n{rec.where}",
             })
-        self.adv_model.set_rows(rows)
-        self.adv_view.sortByColumn(0, Qt.AscendingOrder)
-        useful = self.forecaster.report.useful
-        self.adv_hint.setText(
-            f"Best things to farm & sell at <b>{self.act_combo.currentText()}</b>, ranked by value × liquidity × "
-            f"how realistic they are to find at your level. "
-            + ("Forecasts are active." if useful else "Forecast column is informational until the model proves itself.")
-        )
-        if self.recs:
+        # 0.4.0 smoothness: a refresh used to reset the whole model, so
+        # the table jumped to the top and lost the selection on every
+        # load. When the item set is unchanged, update in place; otherwise
+        # rebuild but restore the scroll position and the selected item.
+        bar = self.adv_view.verticalScrollBar()
+        scroll_pos = bar.value() if bar is not None else 0
+        selected_name = self.selected_item.name if self.selected_item else None
+        if not self.adv_model.update_rows(rows, key="name"):
+            self.adv_model.set_rows(rows)
+            self.adv_view.sortByColumn(0, Qt.AscendingOrder)
+        if bar is not None:
+            bar.setValue(scroll_pos)
+        self._update_adv_hint()
+        if selected_name:
+            for r, rec in enumerate(self.recs):
+                if rec.item.name == selected_name:
+                    self.adv_view.selectRow(r)
+                    break
+        elif self.recs:
             self.adv_view.selectRow(0)
+
+    def _advisor_hint_text(self) -> str:
+        useful = self.forecaster.report.useful
+        text = (f"Best things to farm & sell at <b>{self.act_combo.currentText()}</b>, ranked by value × liquidity × "
+                f"how realistic they are to find at your level (hover a row for the breakdown). "
+                + ("Forecasts are active, info only." if useful else "Forecast column is info only. Rankings do not use it."))
+        section, order = self.adv_view.horizontalHeader().sortIndicatorSection(), self.adv_view.horizontalHeader().sortIndicatorOrder()
+        if section != 0:
+            title = self.adv_model.cols[section].title
+            text += (f" Sorted by {title} — # is the position in this sort, "
+                     f"not the overall rank (overall rank is by value × liquidity).")
+        return text
+
+    def _update_adv_hint(self) -> None:
+        if hasattr(self, "adv_hint") and self.market:
+            self.adv_hint.setText(self._advisor_hint_text())
+
+    def _on_adv_sort_changed(self, *_args) -> None:
+        # Sorting by Signal used to leave ranks reading 11, 12, 13, 23, 27 …
+        # with no explanation. # now shows position in the current sort
+        # (RankDelegate) and the hint says so.
+        self._update_adv_hint()
+
+    def _toggle_adv_details(self, show: bool) -> None:
+        self.adv_detail.setVisible(show)
+        if show and hasattr(self, "adv_split"):
+            # Reopen at a sensible width instead of the collapsed minimum.
+            sizes = self.adv_split.sizes()
+            if sizes and sizes[1] < 280:
+                self.adv_split.setSizes([sizes[0] + sizes[1] - 340, 340])
 
     def _on_adv_selected(self, *_):
         idx = self.adv_view.selectionModel().selectedRows()
@@ -1180,14 +2062,29 @@ class MainWindow(QMainWindow):
         f = self.det_fields
         f["Chaos"].setText(fmt_ex(it.chaos_value))
         f["Signal"].setText(rec.action)
-        f["24h volume"].setText((f"{it.volume_divine:,.0f}" if it.volume_divine >= 100 else f"{it.volume_divine:.2f}") + " Divine traded")
+        # 0.3.3: was "217,829 Divine traded" — the row label already says
+        # "24h volume", so the unit alone is enough and it fits the panel.
+        f["24h volume"].setText((f"{it.volume_divine:,.0f}" if it.volume_divine >= 100 else f"{it.volume_divine:.2f}") + " Divine")
         f["Liquidity"].setText(f"{rec.liquidity:.0f} / 100")
         note = "" if self.forecaster.report.useful else "  (info only)"
         f["Forecast 24h"].setText(f"<span style='color:{fc_color}'>{rec.forecast_pct:+.1f}%</span>{note}")
         f["7 days"].setText(f"<span style='color:{ch_color}'>{it.total_change_7d:+.1f}%</span>")
         f["Sell for goal"].setText(f"{rec.units_for_goal:.1f}× to reach {self._goal_ex():.0f} Ex")
-        f["Where to get"].setText(rec.source_hint)
-        self.det_chart.show_item(it.name, it.exalt_value, it.sparkline, self.db.get_item_history(self.league, it.item_id))
+        # 0.4.0: per-act location — "Act 2 (Lv 17–32) · Drop (Act 2+)
+        # (estimate)" — from act_mapper.where_to_get, which already
+        # appends "(estimate)" and says Unknown when the source is unknown.
+        hint = rec.where or rec.source_hint
+        f["Where to get"].setText(hint if hint.endswith("(estimate)") else hint + " (estimate)")
+        self._show_detail_chart(it)
+
+    def _on_detail_range_changed(self, *_):
+        if self.selected_item:
+            self._show_detail_chart(self.selected_item)
+
+    def _show_detail_chart(self, it: MarketItem) -> None:
+        days = {"7 days": 7, "30 days": 30, "All history": None}[self.det_range.currentText()]
+        self.det_chart.show_item(it.name, it.exalt_value, it.sparkline,
+                                 self.db.get_item_history(self.league, it.item_id), days=days)
 
     def _add_selected_to_stash(self) -> None:
         if not self.selected_item:
@@ -1210,10 +2107,37 @@ class MainWindow(QMainWindow):
         self.stash_qty.setValue(1)
         self.refresh_stash()
 
+    def _on_stash_sort(self, col: int) -> None:
+        """Header click: sort by that column, click again to reverse.
+
+        Column 6 is the ✕ button — not sortable. Numeric columns sort
+        descending on first click (highest Total / Qty first is what a
+        seller wants); Item sorts A–Z first. The sell plan is untouched:
+        its order is the plan, not a sort.
+        """
+        if col == 6:
+            return
+        if col == self._stash_sort_col:
+            self._stash_sort_order = (Qt.DescendingOrder if self._stash_sort_order == Qt.AscendingOrder
+                                      else Qt.AscendingOrder)
+        elif col == 0:
+            self._stash_sort_col, self._stash_sort_order = col, Qt.AscendingOrder
+        else:
+            self._stash_sort_col, self._stash_sort_order = col, Qt.DescendingOrder
+        self.refresh_stash()
+
     def refresh_stash(self) -> None:
         entries = self.db.get_stash(self.league)
+        prices = {iid: (it.exalt_value if it else 0.0) for iid, it in self.by_id.items()}
+        forecasts = {iid: self.forecaster.forecast_pct(iid) for iid in self.by_id}
+        entries = sort_stash_entries(entries, prices, forecasts,
+                                     self._stash_sort_col, self._stash_sort_order)
+        self._stash_entries = entries
+        self.stash_table.horizontalHeader().setSortIndicator(self._stash_sort_col, self._stash_sort_order)
         self._stash_loading = True
         t = self.stash_table
+        _stash_bar = t.verticalScrollBar()
+        _stash_pos = _stash_bar.value() if _stash_bar is not None else 0
         t.setUpdatesEnabled(False)
         t.setRowCount(0)  # drop old cell widgets first so stale ones are never painted over row 0
         t.setRowCount(len(entries))
@@ -1249,6 +2173,7 @@ class MainWindow(QMainWindow):
                 fcell.setForeground(QColor(c))
             t.setItem(r, 5, fcell)
             rm = QPushButton("✕")
+            rm.setAccessibleName("Remove item")
             rm.setObjectName("Danger")
             rm.setFixedWidth(34)
             rm.setToolTip("Remove from stash")
@@ -1256,6 +2181,8 @@ class MainWindow(QMainWindow):
             t.setCellWidget(r, 6, rm)
         self._stash_loading = False
         t.setUpdatesEnabled(True)
+        if _stash_bar is not None:
+            _stash_bar.setValue(_stash_pos)
         self.refresh_plan()
 
     def _stash_edit(self, item_id: str, name: str, qty_w: QSpinBox, keep_w: QSpinBox) -> None:
@@ -1292,11 +2219,69 @@ class MainWindow(QMainWindow):
         self.refresh_stash()
         self.statusBar().showMessage("Reset all Keep amounts to 0")
 
-    def refresh_plan(self) -> None:
-        if not self.market:
+    def _filter_table(self, table, query: str) -> None:
+        q = query.strip().lower()
+        for r in range(table.rowCount()):
+            item = table.item(r, 0)
+            name = item.text().lower() if item else ""
+            table.setRowHidden(r, bool(q and q not in name))
+
+    def _filter_stash(self, text: str) -> None:
+        self._filter_table(self.stash_table, text)
+
+    def _export_file(self, title: str, default_name: str, rows, fields) -> None:
+        from pathlib import Path
+
+        path, _ = QFileDialog.getSaveFileName(
+            self, title, default_name, "CSV (*.csv);;JSON (*.json)")
+        if not path:
             return
+        try:
+            export_rows(Path(path), rows, fields)
+            self.statusBar().showMessage(f"Exported to {path}")
+        except OSError as exc:
+            QMessageBox.warning(self, "Export failed", f"Could not write {path}: {exc}")
+
+    def _export_stash(self) -> None:
+        if not self.market:
+            self.statusBar().showMessage("Load prices first, then export.")
+            return
+        rows, fields = stash_rows(self.db.get_stash(self.league), self.by_id)
+        self._export_file("Export stash", "stash.csv", rows, fields)
+
+    def _export_sell_plan(self) -> None:
+        if not self.market:
+            self.statusBar().showMessage("Load prices first, then export.")
+            return
+        plan = plan_sales(self.db.get_stash(self.league), self.by_id, self.forecaster, self._goal_ex())
+        rows, fields = sell_plan_rows(plan)
+        self._export_file("Export sell plan", "sell-plan.csv", rows, fields)
+
+    def _export_flips(self) -> None:
+        rows, fields = flip_rows(self.flips)
+        self._export_file("Export flips", "flips.csv", rows, fields)
+
+    def refresh_plan(self) -> None:
+        if not self.market or not hasattr(self, "k_hold"):
+            return  # stash tab not built yet (lazy tab) — it refreshes on first visit
         goal = self._goal_ex()
+        nw = compute_net_worth(self.db.get_stash(self.league), self.by_id)
         plan = plan_sales(self.db.get_stash(self.league), self.by_id, self.forecaster, goal)
+        if hasattr(self, "nw_label"):
+            top = ", ".join(f"{c}: {fmt_ex(v)} Ex" for c, v in list(nw.by_category.items())[:3])
+            self.nw_label.setText(
+                f"Net worth: {fmt_ex(nw.holdings_ex)} Ex total "
+                f"({fmt_ex(nw.sellable_ex)} sellable, {fmt_ex(nw.protected_ex)} kept)"
+                + (f" — {top}" if top else ""))
+            hist = self.db.get_net_worth_history(self.league, limit=5)
+            if len(hist) >= 2:
+                first, last = hist[-1][1], hist[0][1]
+                change = last - first
+                self.nw_hist_label.setText(
+                    f"Net worth history: {fmt_ex(first)} → {fmt_ex(last)} Ex "
+                    f"({change:+.1f} Ex over {len(hist)} recorded points)")
+            else:
+                self.nw_hist_label.setText("Net worth history: not enough points yet — it builds up as you use the app.")
         self.k_hold.set(f"{fmt_ex(plan.holdings_ex)} Ex")
         self.k_sell.set(f"{fmt_ex(plan.sellable_ex)} Ex")
         self.k_prot.set(f"{fmt_ex(plan.protected_ex)} Ex")
@@ -1320,19 +2305,76 @@ class MainWindow(QMainWindow):
             msg += f"<br><span style='color:{MUTED}'>No price for: {', '.join(plan.unpriced)}</span>"
         self.plan_result.setText(msg)
 
+    def _flip_thresholds(self) -> tuple[float, float, float, float]:
+        """(min profit Ex, min ROI %, min liquidity, min volume Divine/day).
+
+        Settings tab values win when the tab exists; otherwise the
+        config defaults. The Flips tab's quick Min-profit box writes
+        through to the same setting, so the two never disagree.
+        """
+        s = self.settings
+        return (
+            float(s.value("flip_min_profit", FLIP_MIN_PROFIT_EX)),
+            float(s.value("flip_min_roi", FLIP_MIN_ROI_PCT)),
+            float(s.value("flip_min_liq", FLIP_MIN_LIQUIDITY)),
+            float(s.value("flip_min_vol", FLIP_MIN_VOLUME_DIVINE)),
+        )
+
+    def _save_flip_settings(self, *_):
+        if not hasattr(self, "flip_min_profit_s"):
+            return
+        s = self.settings
+        s.setValue("flip_min_profit", self.flip_min_profit_s.value())
+        s.setValue("flip_min_roi", self.flip_min_roi_s.value())
+        s.setValue("flip_min_liq", self.flip_min_liq_s.value())
+        s.setValue("flip_min_vol", self.flip_min_vol_s.value())
+        if hasattr(self, "flip_min"):
+            self.flip_min.blockSignals(True)
+            self.flip_min.setValue(self.flip_min_profit_s.value())
+            self.flip_min.blockSignals(False)
+        self.refresh_flips()
+
     # ------------------------------------------------------------------ flips
     def refresh_flips(self, *_):
-        mn = self.flip_min.value()
-        flips = [f for f in self.flips if f.profit_ex >= mn]
+        # 0.4.0: re-rank from live prices with the live Settings thresholds
+        # (and price ages, so stale flips are demoted) instead of filtering
+        # the worker's list by profit alone. The worker already did the
+        # same with defaults; this keeps the tab honest after the user
+        # changes a threshold without needing a fresh poe.ninja fetch.
+        if not self.market:
+            return
+        # The Flips tab's quick Min-profit box is the same setting.
+        if hasattr(self, "flip_min"):
+            self.settings.setValue("flip_min_profit", self.flip_min.value())
+        mn_profit, mn_roi, mn_liq, mn_vol = self._flip_thresholds()
+        flips = find_flips(self.market.items, min_profit_ex=mn_profit, min_roi=mn_roi,
+                           min_liquidity=mn_liq, min_volume_divine=mn_vol,
+                           category_ages=self.market.category_ages)
+        self.flips = flips
         rows = []
         for f in flips:
             first_input = f.inputs.split("× ", 1)[-1]
             it = self.by_name.get(first_input)
             rows.append({"kind": f.kind, "inputs": f.inputs, "output": f.output, "cost": f.cost_ex, "rev": f.revenue_ex,
-                         "profit": f.profit_ex, "roi": f.roi_pct, "gold": f.est_gold_fee, "liq": f.liquidity, "conf": f.confidence,
-                         "_icon": it.image_url if it else "", "_tip": f.recipe})
-        self.flip_model.set_rows(rows)
-        self.flip_empty.setText("" if rows else "No profitable conversions right now — the market is efficient at the moment.")
+                         "profit": f.profit_ex, "roi": f.roi_pct, "spread": f.spread_pct,
+                         "per_hr": f.per_hour_ex, "gold": f.est_gold_fee, "liq": f.liquidity, "conf": f.confidence,
+                         "_icon": it.image_url if it else "",
+                         "_tip": f"{f.recipe} · Gold fee is an estimate, not deducted from profit"})
+        self._set_flip_rows(rows)
+        self.flip_empty.setText(
+            "" if rows else
+            f"No flips clear your thresholds (profit ≥ {mn_profit:g} Ex, spread ≥ {mn_roi:g}%, "
+            f"liquidity ≥ {mn_liq:g}, volume ≥ {mn_vol:g} Divine/day). "
+            "Lower a threshold in Settings to see more.")
+
+    def _set_flip_rows(self, rows: list[dict]) -> None:
+        """Set flip rows, preserving scroll position (see RowModel.update_rows)."""
+        bar = self.flip_view.verticalScrollBar()
+        pos = bar.value() if bar is not None else 0
+        if not self.flip_model.update_rows(rows, key="inputs"):
+            self.flip_model.set_rows(rows)
+        if bar is not None:
+            bar.setValue(pos)
 
     # -------------------------------------------------------------- watchlist
     def _prefill_watch_threshold(self, name: str) -> None:
@@ -1347,9 +2389,12 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Pick an item from the list first")
             return
         direction = "above" if self.watch_dir.currentIndex() == 0 else "below"
-        self.db.add_watch(self.league, it.item_id, it.name, direction, self.watch_thr.value())
+        added = self.db.add_watch(self.league, it.item_id, it.name, direction, self.watch_thr.value())
         self.refresh_watchlist()
-        self.statusBar().showMessage(f"Alert added: {it.name} {direction} {self.watch_thr.value():g} Ex")
+        if added:
+            self.statusBar().showMessage(f"Alert added: {it.name} {direction} {self.watch_thr.value():g} Ex")
+        else:
+            self.statusBar().showMessage(f"Alert for {it.name} already existed — threshold updated instead")
 
     def _watch_item(self, it: MarketItem | None) -> None:
         if not it:
@@ -1397,6 +2442,7 @@ class MainWindow(QMainWindow):
             hl.addWidget(cb)
             t.setCellWidget(r, 4, holder)
             rm = QPushButton("✕")
+            rm.setAccessibleName("Remove item")
             rm.setObjectName("Danger")
             rm.setFixedWidth(34)
             rm.clicked.connect(lambda _=False, wid=w.watch_id: (self.db.delete_watch(wid), self.refresh_watchlist()))
@@ -1446,7 +2492,7 @@ class MainWindow(QMainWindow):
             f"Liquidity {liq:.0f}/100 · Forecast {fc:+.1f}%"
             + ("" if self.forecaster.report.useful else " (info only)"))
         self.pc_add.setEnabled(True)
-        self.pc_add.setText(f"＋ Add {qty} to stash")
+        self.pc_add.setText(f"Add {qty} to stash")
         self.pc_watch.setEnabled(True)
         self.pc_hist_rows.insert(0, {"time": datetime.datetime.now().strftime("%H:%M:%S"), "name": it.name, "qty": qty,
                                      "each": it.exalt_value, "total": total, "_icon": it.image_url})
@@ -1454,10 +2500,18 @@ class MainWindow(QMainWindow):
         self.pc_hist_model.set_rows(list(self.pc_hist_rows))
         auto_note = ""
         if self.pc_autoadd.isChecked():
-            self.db.add_to_stash(self.league, it.item_id, it.name, qty)
-            self.refresh_stash()
-            auto_note = " · Added to stash"
-            self.statusBar().showMessage(f"Auto-added {qty}× {it.name} to your stash")
+            # Auto-add only on an exact name match. The fuzzy fallback in
+            # match_market_item can mis-match a similarly-named item, and
+            # silently adding the wrong item to the stash is worse than not
+            # auto-adding (REVIEW M11).
+            exact = it.name.lower() in [n.lower() for n in parsed.lookup_names]
+            if exact:
+                self.db.add_to_stash(self.league, it.item_id, it.name, qty)
+                self.refresh_stash()
+                auto_note = " · Added to stash"
+                self.statusBar().showMessage(f"Auto-added {qty}× {it.name} to your stash")
+            else:
+                auto_note = " · Not auto-added (fuzzy match — add it yourself if this is the right item)"
         self.notify(f"{it.name}" + (f" ×{qty}" if qty > 1 else ""),
                     f"{fmt_ex(total)} Ex  ({fmt_ex(it.exalt_value)} each · {it.total_change_7d:+.0f}% 7d){auto_note}")
 
@@ -1472,7 +2526,7 @@ class MainWindow(QMainWindow):
     def _install_menu(self) -> None:
         desktop_integration.save_icon(app_icon().pixmap(64, 64))
         msg = desktop_integration.install_menu()
-        self.menu_btn.setText("✔ In application menu")
+        self.menu_btn.setText("In application menu")
         self.statusBar().showMessage(msg)
 
     def _install_collector(self) -> None:

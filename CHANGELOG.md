@@ -1,0 +1,395 @@
+# Changelog
+
+## 0.4.0 — 2026-12-20 (unreleased, branch `upgrade/0.4.0-profit-flips-farm-smoothness`)
+
+Adds a realised-profit ledger, better flip finding, and better per-act
+farm advice. ML forecasts stay info-only: with 2 days of local history
+the model reports `useful=False`. Tables used to rebuild on every
+refresh, so this release also updates them in place. 79 tests pass (was 63).
+
+### Functionality — realised-profit ledger
+- New **Profit** tab (before Settings): log a sale — item, qty, price
+  sold at (Ex each), cost basis if known, date, notes. Cost is a
+  three-way distinction, never guessed: a number (what you paid),
+  0 ("farmed for free", known), or unknown (checkbox, the default).
+- Shows total realised profit (known-cost sales only), total revenue,
+  sales count, profit by category, profit over the last 7 days, and
+  profit per item (best first). A sale with unknown cost contributes
+  revenue but its profit cell is blank, never 0.
+- Persisted in SQLite: new `sales_ledger` table, schema v2 -> v3
+  migration in `_migrate()` (runs in order after the v2 step, so
+  existing DBs migrate in place and keep stash/watchlist/settings).
+- CSV/JSON export, delete-selected, and "Log sale from plan" in the
+  Sell plan card: opens Profit with the first plan step pre-filled.
+  The user still confirms price/qty before anything is logged.
+
+### Functionality — Flip Finder ranking
+- Flips are now ranked by `Flip.rank_score`: profit × liquidity, with
+  gambles (Essence/Soul-Core rerolls, median outcome) halved and
+  flips whose estimated Gold fee is huge relative to their Ex profit
+  demoted. Gold fees are in Gold, not Exalts, and poe.ninja exposes
+  no Gold->Ex rate — so the fee is shown, never converted and deducted
+  from profit (that would invent a rate). The tooltip and export say so.
+- New columns: Spread %, Buy, Sell, Per hour (est). Per-hour is
+  estimated from units traded per day (volume in Divine / price in
+  Divine, capped at 10 flips/hour) and is blank when volume is too
+  thin to estimate, rather than a fake number.
+- Thresholds, configurable in Settings (defaults in config.py):
+  profit ≥ 0.5 Ex, spread ≥ 5%, liquidity ≥ 1, volume ≥ 0.01 Divine/day.
+  The defaults are modest: on live data (2026-12-20) most
+  recipe flips trade ~0.01–0.5 Divine/day with liquidity 0–5, so a
+  default of liquidity 12 / volume 0.5 would leave the tab empty.
+  Only 1 flip clears the defaults today, and the empty state
+  says which thresholds are hiding the rest. Stale prices (older than
+  1h, from `MarketData.category_ages`) are demoted in ranking and
+  labelled "Stale price — verify in-game", not hidden silently.
+
+### Functionality — farm advice per act
+- `Recommendation` now carries `where` and `farm_line`:
+  "Act 2 (Lv 17–32) · Drop (Act 2+) (estimate)" in the detail panel's
+  "Where to get" row, and a one-line ranking explanation in every
+  Advisor row's tooltip: "14.1 Ex · liquidity 100/100 · drop realism
+  1.05 · Drop (Act 2+) (estimate) · score 75.2" (value × liquidity ×
+  drop realism).
+- `drop_rules.json`: added Perfect Jeweller's Orb (endgame) and
+  Fracturing Orb (endgame/maps). Unknown drop sources are now labelled
+  "Unknown drop source — <category> (estimate)" instead of a generic
+  "Endgame <category> content" that sounded like knowledge.
+- Ranking no longer depends on a forecast being useful: when the model
+  has not proven itself, `forecast_pct` is forced to 0 in
+  `rank_for_stage` and the trend multiplier is exactly 1.0.
+
+### UI/UX — ML de-emphasised (not removed, no new model work)
+- Subtitle: "forecasts are info only, never a prediction". ML KPI card:
+  "Info only — not a prediction" with the history behind it ("no local
+  history yet — sparklines only" / "N day(s) of local history"), and
+  when the model is useful it says "(info only)" too. Advisor hint says
+  rankings do not use the forecast column.
+
+### UI/UX — smoothness
+- `RowModel.update_rows()`: when the item set is unchanged (same keys,
+  same order) the table updates in place without a model reset —
+  scroll position and selection survive. Advisor, Flip and Buy tables
+  use it; when rows are added/removed/reordered they fall back to a
+  rebuild that restores the saved scroll position and the selected item
+  (Advisor) instead of jumping to row 0. Stash table preserves its
+  scroll position across rebuilds too.
+- Context changes (Stage/Level/Goal) are debounced 250ms — dragging
+  the Level spinbox no longer rebuilds the Advisor table on every step.
+- No animations were added (they would slow the app down); polish is
+  selection/focus/scroll behaviour only.
+- Two bugs found while verifying: (1) `_load_settings` set the
+  flip-threshold spinboxes without blocking signals, so
+  `_save_flip_settings` wrote their initial 0 values into QSettings.
+  Signals are now blocked while loading. (2) The Profit tab's content is taller
+  than a 768px window, so its layout crushed the Log-a-sale form rows
+  to 15px tall and the spinbox text rendered as a dotted 1px line.
+  The tab now scrolls like the Settings tab, and the form is split
+  into two rows.
+
+### Tests
+- 79 tests, all passing (was 63): new `LedgerTests` (totals, unknown
+  cost is not zero profit, validation/delete, v2->v3 migration keeps
+  stash, export blank profit), `FlipRankingTests` (spread/per-hour,
+  thin volume hidden, low liquidity hidden, stale demotion, gamble
+  demotion), `FarmAdviceTests` (where names the act, unknown stays
+  unknown, ranking explains itself and ignores a useless forecast),
+  `InPlaceUpdateTests` (in-place vs fallback). Existing tests updated
+  for schema v3 and the Profit tab (Settings is now tab index 7).
+- `scripts/smoke_layout.py`: ALL CHECKS PASSED, plus new checks for
+  the Profit tab (profit/revenue KPIs, blank unknown-cost profit),
+  Flip columns + stale demotion, farm explanations, and the ML KPI
+  wording. No screenshots are generated; the owner provides real ones.
+
+## 0.3.3 — 2026-12-20 (unreleased, branch `fix/ml-closes-and-ui-smoothness`)
+
+The 0.3.2 split made the data load fast (0.1s) but the background ML
+step still took 30s: the user's log showed `get_daily_closes(...):
+1224 rows -> 613 items, 1224 points in 29.87s`, while training itself
+was 0.4s. The 30s was the closes query, not the model, and it bought
+nothing, because the user only had 1.5 days of local history and the
+model only uses closes with >= 8 days.
+
+### Performance — daily closes (root cause, with evidence)
+- Reproduced locally: the old JOIN query took **56.9s** on a realistic
+  20,196-row DB (33 pulls x 612 items). EXPLAIN QUERY PLAN showed the
+  join had no usable index (`SCAN last`): it re-scanned the ~1,200-row
+  GROUP BY subquery for every snapshot row.
+- `get_daily_closes()` is now a window function (`ROW_NUMBER() OVER
+  (PARTITION BY item_id, date(...))`), using `idx_snapshots_daily`:
+  **0.024s** on the same DB, identical results (verified by test).
+- `MLWorker` now checks the span first (`snapshot_distinct_days()`,
+  one cheap aggregate, ~5ms) and **skips the query entirely when
+  < 8 distinct days** exist — training on sparklines only, as
+  `ml_engine._series()` would have done with the result anyway.
+  The user's case (1.5 days) now logs `skipping daily closes: only
+  1–2 distinct day(s) (< 8)` and trains in ~0.5s.
+- Pure reads (`get_daily_closes`, `get_item_history`, span check) now
+  use a read-only autocommit connection (`_read_conn`, 5s busy
+  timeout) instead of the transactional `_connect()`, so a long read
+  no longer holds a WAL snapshot while the UI thread writes.
+
+### UI/UX — window fit (the main complaint)
+- The window opened at 1380x860 with a layout-driven minimum of
+  ~1198x1039 — the detail panel alone needed ~695px tall — so on a
+  1366x768 / 1280x800 screen it was taller than the screen, the status
+  bar and the detail panel's chart and Add to stash / Watch / Copy
+  buttons were off-screen, and Qt refused to shrink the window. That
+  is why the user "couldn't see what's down".
+- It now starts at a size that fits the available screen (capped at
+  1280x760), has an explicit minimum of 1000x600, and a geometry saved
+  on a bigger monitor is clamped back onto the current screen on
+  startup (`_clamp_to_screen()`).
+- The detail panel scrolls vertically inside its card, so its chart
+  and buttons are always reachable at any window height; the chart is
+  capped at 260px (was 220 minimum, ballooning to ~480 inside the
+  scroll area) and its minimum is 180px. The Settings tab — ~780px of
+  form content with no table to absorb a short window — scrolls too.
+  The other tabs are table-driven and already shrink/scroll.
+- Caught while verifying: a bare `background: transparent` stylesheet
+  on the detail scroll area cascaded to its children and wiped the
+  gold "Add to stash" button (it rendered as disabled). The rule is
+  now selector-scoped (`QScrollArea { ... }`).
+- Smoke script checks the window actually takes 1366x768, 1280x800
+  and 1000x600, the status bar sits at the bottom, the detail buttons
+  are reachable by scrolling to the panel bottom, and Settings
+  scrolls.
+
+### UI/UX — clipping and smoothness
+- 7d % column: `fmt_pct()` drops the decimal for |v| >= 100
+  (`+1106%` instead of `+1106.0%`) and the 7d % / 24h columns widened
+  68px -> 78px / 72px. Values like +692%, +1106%, +1272% are fully
+  visible at 1280px and 1600px (verified in the dark theme).
+- Detail panel: the value grid had no column stretch, so value labels
+  sized to their unwrapped text and ran past the panel edge ("1.00",
+  "FAST SELL", "217,829 Divine traded"). Column 1 now stretches and
+  value labels wrap inside the panel; "24h volume" is shortened to
+  "217,829 Divine" (the row label already says the unit). Also fixed a
+  double "(estimate)": `act_mapper` already appends it, and the detail
+  panel appended it again.
+- Smoke script (`scripts/smoke_layout.py`) now applies the real dark
+  `THEME`. The previous run never did, so it ran with light Qt and hid
+  the dark-theme clipping. It checks 7d % fit and detail
+  values fitting inside the panel at both widths.
+
+## 0.3.2 — 2026-12-20 (unreleased, branch `fix/ml-train-hang`)
+
+Fixes the cause of the stuck-loading report: the user's log
+stopped at `worker #1 training model on 612 items`. Fetch finished in
+0.0s, training took 40s+ on their machine (vs ~2s here), so the whole
+load looked stuck even though the UI thread was alive and prices were
+already in hand. The load does finish eventually; this makes prices
+show at once.
+
+### Reliability — prices never wait for the model
+- `DataWorker` no longer trains: it fetches and emits done with an
+  untrained forecaster, so the 612 cached/live prices show immediately.
+  `MLWorker` (new, `worker.py`) trains afterwards on its own thread and
+  swaps forecasts in via a second signal when/if it finishes.
+- Training is logged in separable stages: `ml #N … daily closes finished
+  (items, points, elapsed)` and per-step `train:` lines in
+  `ml_engine.py` (series built, samples, each walk-forward fold fit,
+  final fit). Closes vs. training can never again share one log line.
+- `get_daily_closes()` logs its own timing/count, and the snapshots table
+  gained an expression index `idx_snapshots_daily` on
+  `(league, item_id, date(fetched_at))`, which its GROUP BY previously
+  could not use (full scan + sort).
+- Training is bounded: local closes are truncated to the most recent 60
+  days (`ML_MAX_LOCAL_DAYS`), and sklearn runs single-threaded inside
+  the worker (`threadpoolctl`, now a declared dependency) — the usual
+  suspect for OpenMP stalls inside a QThread.
+- If training fails or is still running after 120s
+  (`ML_TRAIN_TIMEOUT_SECONDS`), the UI stays usable with forecasts
+  marked info-only; a late result is still accepted. A training failure
+  can never take the prices down with it.
+- Escape hatch: `POE2_ML=off` disables ML training entirely (prices load,
+  forecasts stay info-only). Default is on.
+
+### UI/UX — Advisor layout (from the user's screenshot)
+- Item names no longer elide at ordinary widths: every compact Advisor
+  column now has a fixed width (total ≈576px) and the Item column takes
+  the rest — "Soul Core of Quipolatl" and "Uncut Spirit Gem (Level 14)"
+  fit at 1280px and 1600px window widths (verified offscreen, see below).
+- The detail panel is no longer fixed at 360px: it is in a collapsible
+  `QSplitter` (drag the handle, or use the new "Details" checkbox in the
+  Advisor bar to hide it entirely); splitter state is saved/restored.
+- Sorting by Signal no longer leaves ranks reading 11, 12, 13, 23 …
+  unexplained: `#` now shows the row's position in the current sort
+  (`RankDelegate`) and the hint under the bar says so when sorted by a
+  column other than #.
+
+### Functionality — stash sorting
+- The "What you own" stash list is now sortable like Advisor/Flip/Buy:
+  click a header to sort (Item A–Z, Qty, Keep, Each, Total, Forecast),
+  click again to reverse, with a visible sort indicator (persisted).
+  Numeric columns sort descending on first click. Sorting sorts the
+  underlying entries and re-renders — never `QTableWidget.sortItems()`,
+  so Qty/Keep spinbox values cannot be mixed up between rows. The
+  Filter box keeps working with the sorted order, and the Sell plan
+  stays in sell order (not sortable — its order is the plan).
+
+### Tests
+- 54 tests, all passing (was 42): new `MlTrainSplitTests` (data worker
+  emits done untrained, ML worker trains/emits, training failure does
+  not block the data load, `POE2_ML` flag, closes counts + daily index,
+  60-day truncation), `AdvisorLayoutTests` (Item stretches, compact
+  columns fixed, rank delegate shows visual position), and
+  `StashSortTests` (Total desc, Item A–Z, Qty/Forecast, entries not
+  mutated or mixed).
+- `scripts/smoke_layout.py` (offscreen): all checks pass. Market loads
+  (612 items, ML trained in ~0.8s here), names fit at 1280x800 (Item
+  col 286px) and 1600x900 (518px), sort-by-Signal hint, Details toggle,
+  stash Total desc / Item A–Z / Qty edit after sorting updates the
+  right Total, sell plan non-sortable.
+
+### How to verify (on the reporter's machine)
+- `git checkout fix/ml-train-hang`, then `./run.sh`. Prices should appear
+  immediately; the ML forecast KPI shows "Learning…" while training runs
+  in the background, then updates.
+- If training still hangs there, the log will show exactly where
+  (`ml #N … daily closes finished` vs. `train: fold …`), and
+  `POE2_ML=off ./run.sh` loads the app with no training at all.
+
+## 0.3.1 — 2026-12-20 (unreleased, branch `fix/worker-stuck-loading`)
+
+Fixes a real stuck-loading report on 0.3.0: cache held all 12 poe.ninja
+categories, the direct fetcher returned 612 items in 450 ms, yet the app
+stayed on "Loading…" with Refresh disabled, diagnostics showing 0 items,
+and the log containing only the schema-migration line.
+
+### Reliability
+- Worker stage logging: every load now logs `load #N started`, `worker #N
+  started / database ready / fetch finished (items, errors, from_network)
+  / training model / train finished / emitting done` with elapsed times to
+  `cache/logs/poe2-market-ml.log`, so a load that never reports back can be
+  located instead of leaving only the migration line.
+- UI watchdog: if neither `done` nor `failed` arrives within 60s
+  (`WORKER_TIMEOUT_SECONDS`), Refresh is re-enabled and a plain-language
+  banner says the load seems stuck, with Retry. The worker thread is never
+  killed; a late result from it is ignored as stale, and Retry only starts
+  a fresh load once the old worker is confirmed finished (never two workers
+  at once). F5 / Retry while a load is running now says so in the status bar
+  instead of silently doing nothing.
+- Cached fallback: a fresh fetch that returns 0 items now shows usable
+  cached prices with a banner instead of failing with an empty UI
+  (`load_cached_market()` in `worker.py`, no network involved).
+- The fetcher no longer overwrites good cache with an empty-lines poe.ninja
+  response — that blip used to turn the next load into 0 items with no
+  fallback left.
+- `_on_loaded` / `_on_failed` are defensive: an exception while showing
+  loaded prices is logged and bannered instead of dying silently (Qt used
+  to print it to stderr only, leaving the UI half-updated).
+
+### Tests
+- 42 tests, all passing (was 35): new `StuckLoadingTests` cover the cached
+  fallback, worker emitting `failed` (not hanging) on 0 items with no cache,
+  worker using the cached fallback, worker stage-log lines, the fetcher not
+  overwriting good cache with empty lines, and the 60s watchdog timeout.
+- Offscreen smoke run: app loads 612 cached items, trains in ~1.0s, and
+  emits done in ~1.1s; the log now contains the `worker #1 …` stage lines.
+
+### How to verify (on the reporter's machine)
+- `git checkout fix/worker-stuck-loading` (or merge to main), then `./run.sh`.
+- If it loads, the log should contain `worker #1 … fetch finished … 612
+  items` and `emitting done after …`.
+- If it still hangs, wait 60s: the banner should appear and Refresh should
+  re-enable. Then paste back the last `worker #` lines from
+  `cache/logs/poe2-market-ml.log` — the stage where it stops (database
+  ready / fetch finished / training model / train finished) pinpoints the
+  stall.
+
+## 0.3.0 — 2026-12-19
+
+Full review + upgrade, driven by `docs/REVIEW-2026-12-19.md`. Local branch
+`upgrade/validity-reliability-scalability-ux`; 35 tests, all passing.
+
+### Validity
+- poe.ninja payloads are validated per category (`validate_payload`); a
+  malformed category is skipped and counted instead of crashing the load,
+  and partial data is still served. Non-numeric sparkline points are
+  skipped per point (they used to count as dropped lines).
+- `MarketData` now reports `rates_from_fallback` / `rates_live`: when the
+  live Exalted/Chaos anchor lines are missing, the app shows a banner
+  saying so and switches forecast signals off instead of silently pricing
+  everything from hard-coded fallback rates.
+- League handling: known-league list + `validate_league()` in `config.py`;
+  Settings uses a combo box (custom names allowed, validated). A bad
+  league name is flagged, not silently fetched.
+- `drop_rules.json` is schema-validated at load with a readable error
+  instead of an import-time crash; farm rankings are labelled "estimate".
+- Gold fees are labelled "rough estimate, NOT deducted from profit";
+  Essence/Soul-Core rerolls are labelled "median gamble, not expected value".
+- httpx client fix: bracketed IPv6 entries in `NO_PROXY` (`[::1]`) broke
+  httpx's env parsing, and certifi did not trust system proxy CAs. The
+  fetcher now reads the proxy itself, passes `trust_env=False`, and
+  verifies against the system CA store. Verified live against poe.ninja.
+
+### Reliability
+- SQLite schema versioning (`PRAGMA user_version = 2`) + migration runner
+  (alerts + net-worth history tables, unique watchlist index with duplicate
+  clean-up), `integrity_check()` on open, and snapshot pruning (90 days,
+  with `VACUUM`).
+- Logging: rotating file log under `cache/logs/` + "Copy diagnostics" in
+  Settings; fetcher errors, fallback-rate use, corrupt cache rows and
+  dropped lines are logged. `get_cached()` now handles corrupt JSON like
+  `get_cached_many()` already did.
+- `get_daily_closes()` tie-breaks same-second snapshots by row id.
+- Forced refreshes are throttled to at most once a minute; `Retry-After`
+  now parses the HTTP-date form as well as seconds.
+- Data banner: source (live/cached/fallback), cache age, error count and a
+  Retry button — errors no longer hide in the status bar. The status bar
+  shows the first line of an error only; the full traceback goes to the log.
+
+### Functionality
+- Net worth: total / sellable / kept stash value, per-category breakdown,
+  and a recorded history (at most one point an hour).
+- Export stash / sell plan / flips to CSV or JSON.
+- Alert history: fired alerts are persisted and listed in the Watchlist tab.
+- Price-history chart range: 7 days / 30 days / All history.
+- Filters on the Stash, Watchlist and Shopping List tables.
+- Watchlist duplicate guard: adding the same item + direction updates the
+  threshold instead of creating a duplicate.
+- Icon cache: host allowlist, 512 KB size cap, failed-URL set, 200 MB disk
+  pruning on startup.
+
+### Scalability
+- `DataWorker`/`LoadResult` moved to `worker.py`; theme moved to
+  `ui/theme.py`; tab helpers moved to `ui/tabs.py`.
+- Non-Advisor/Settings/Price-Check tabs are built lazily on first visit;
+  a load only refreshes tabs that have been built. Completers are rebuilt
+  only when the item set changes. `refresh_watchlist()` is no longer
+  called twice per load.
+- Dependencies: `pandas` dropped (never imported), `numpy` declared
+  explicitly. `run.sh` falls back to `python3` with a clear error when
+  the venv is missing.
+
+### UI/UX (taste-skill principles, adapted to Qt)
+- New design system in `ui/theme.py`: warm charcoal ground, one muted-gold
+  accent, serif title only, 14px base text, muted text at ≥ 4.5:1 contrast,
+  generous consistent spacing, no emoji icons, no glow.
+- Plain-language error/empty states.
+- Keyboard shortcuts: Ctrl+1..7 tabs, Ctrl+R refresh, Ctrl+E export,
+  Ctrl+Q quit (plus existing F5 / Ctrl+F). Accessible names on icon-only
+  remove buttons; badge text no smaller than 9pt.
+- Fixed: Advisor item names rendered blank at laptop widths (the name
+  column was squeezed to ~55px); fixed a `QFont` warning from a
+  pixel-size font.
+- Auto-add from Ctrl+C now requires an exact item-name match.
+
+### Deliberately not done
+- Full per-tab controller split of `main.py` (tab builders still live
+  there and share window state); `QTableWidget` tabs still rebuild rows.
+- Calendar-aligned ML folds (per-item sparkline "day 0" is not a shared
+  calendar date, so aligning them would be false precision).
+- `get_item_history()` on row selection still runs on the UI thread
+  (fast indexed query; moving it to the worker was deferred).
+- Multi-goal / saved named goals; app/collector shared fetch lock;
+  CI lint/type-check/coverage gates; offscreen Qt widget tests.
+- `goal_in_exalts()` still falls back to hard-coded defaults for a
+  partial rates dict (the app always passes the full dict from
+  `compute_rates()`).
+
+## 0.2.0 — 2026-12-19
+
+- Parallel poe.ninja fetch with retries, leaner SQLite layer, vectorised
+  ML features; UI polish, empty states, Suggest Keep / Reset Keep.

@@ -12,14 +12,19 @@ beats the baseline on average AND never loses badly on any fold; otherwise they 
 """
 from __future__ import annotations
 
+import logging
 import math
+import time
 from dataclasses import dataclass, field
 
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingRegressor
 
-from poe2_market_ml.domain.act_mapper import evaluate_for_stage
+from poe2_market_ml.config import ML_MAX_LOCAL_DAYS
+from poe2_market_ml.domain.act_mapper import evaluate_for_stage, farm_explanation, where_to_get
 from poe2_market_ml.data.fetcher import MarketItem
+
+log = logging.getLogger("poe2_market_ml.ml_engine")
 
 WINDOW = 3                 # past daily returns used as features
 TARGET_CLIP = 0.6          # winsorise daily returns at +/-60 %
@@ -43,6 +48,19 @@ class ModelReport:
     fold_gains: list = field(default_factory=list)   # % improvement per fold, newest first
     shrink: float = 1.0
     note: str = "Not trained yet"
+    # New in 0.3.0 — data-quality signals, so a forecast is never presented
+    # as more trustworthy than the history behind it.
+    distinct_days: int = 0  # longest local daily-close series (0 = sparklines only)
+    fold_maes: list = field(default_factory=list)  # (model MAE, naive MAE) per fold
+    confidence: str = "Low"  # Low | Limited | Moderate
+
+    @property
+    def confidence_note(self) -> str:
+        if self.local_history_items == 0:
+            return "Limited — trained on poe.ninja 7-day sparklines only, no local history yet"
+        if self.distinct_days < 14:
+            return f"Limited — only {self.distinct_days} days of local history"
+        return f"Moderate — {self.local_history_items} items with {self.distinct_days} days of local history"
 
     @property
     def improvement_pct(self) -> float:
@@ -68,6 +86,11 @@ class Recommendation:
     source_hint: str
     action: str
     extra: dict = field(default_factory=dict)
+    # 0.4.0: where it drops in *this* act, and one line explaining the
+    # ranking (value x liquidity x drop realism) — the Advisor shows both,
+    # so a rank is never just a number with no reason behind it.
+    where: str = ""
+    farm_line: str = ""
 
 
 def sparkline_returns(spark: list[float]) -> list[float]:
@@ -118,6 +141,9 @@ class PriceForecaster:
         for it in items:
             closes = local_closes.get(it.item_id, [])
             if len(closes) >= 8:
+                # Bound the work: only the most recent ML_MAX_LOCAL_DAYS days
+                # can influence tomorrow, however long the local DB is.
+                closes = closes[-ML_MAX_LOCAL_DAYS:]
                 series[it.item_id] = closes_returns(closes)
                 local_used += 1
             else:
@@ -133,11 +159,14 @@ class PriceForecaster:
         )
 
     def train(self, items: list[MarketItem], local_closes: dict[str, list[float]] | None = None) -> ModelReport:
+        started = time.monotonic()
         local_closes = local_closes or {}
         self.report = ModelReport()
         self.forecasts = {}
         series = self._series(items, local_closes)
         by_id = {it.item_id: it for it in items}
+        log.info("train: series built in %.1fs: %d items, %d with local history",
+                 time.monotonic() - started, len(series), self.report.local_history_items)
 
         # Build every sample once (vectorised per item), tagged with its age (0 = most recent day of that series)
         X_parts, y_parts, w_parts, age_parts = [], [], [], []
@@ -154,8 +183,10 @@ class PriceForecaster:
             age_parts.append(np.arange(n - 1 - WINDOW, -1, -1))
         y = np.concatenate(y_parts) if y_parts else np.empty(0)
         self.report.samples = len(y)
+        log.info("train: %d samples built in %.1fs", len(y), time.monotonic() - started)
         if len(y) < MIN_TRAIN_SAMPLES + 30:
             self.report.note = f"Not enough history ({len(y)} samples) - forecasts disabled"
+            log.info("train: not enough history (%d samples) - forecasts disabled", len(y))
             return self.report
         X_a, y_a = np.vstack(X_parts), y
         w_a, age_a = np.concatenate(w_parts), np.concatenate(age_parts)
@@ -165,12 +196,17 @@ class PriceForecaster:
         for k in range(MAX_FOLDS):
             tr, te = age_a > k, age_a == k
             if tr.sum() < MIN_TRAIN_SAMPLES or te.sum() < 30:
+                log.info("train: fold %d skipped (train=%d test=%d)", k, int(tr.sum()), int(te.sum()))
                 break
+            t_fold = time.monotonic()
+            log.info("train: fold %d fitting on %d samples", k, int(tr.sum()))
             m = self._new_model()
             m.fit(X_a[tr], y_a[tr], sample_weight=w_a[tr])
+            log.info("train: fold %d fit finished in %.1fs (test=%d)", k, time.monotonic() - t_fold, int(te.sum()))
             fold_preds.append((m.predict(X_a[te]), y_a[te], w_a[te]))
         if not fold_preds:
             self.report.note = f"Not enough history ({len(y)} samples) - forecasts disabled"
+            log.info("train: no walk-forward folds - forecasts disabled")
             return self.report
 
         def gains(shrink: float) -> list[float]:
@@ -181,12 +217,25 @@ class PriceForecaster:
                 out.append((1.0 - model / naive) * 100.0 if naive > 0 else 0.0)
             return out
 
+        self.report.distinct_days = max((len(v) for v in local_closes.values()), default=0)
+
         # choose the shrink with the best worst-case fold (conservative), tie-break on mean
         gains_by_shrink = {s: gains(s) for s in SHRINKS}
         best = max(SHRINKS, key=lambda s: (round(min(gains_by_shrink[s]), 2), float(np.mean(gains_by_shrink[s]))))
         g = gains_by_shrink[best]
         self.report.shrink = best
         self.report.fold_gains = [round(float(x), 2) for x in g]
+        # Per-fold error (with the chosen shrink), so diagnostics show every
+        # fold, not just fold 0.
+        self.report.fold_maes = [
+            (round(float(np.average(np.abs(p * best - yt), weights=wt)), 4),
+             round(float(np.average(np.abs(yt), weights=wt)), 4))
+            for p, yt, wt in fold_preds
+        ]
+        self.report.confidence = (
+            "Moderate" if self.report.local_history_items >= 5 and self.report.distinct_days >= 14
+            else "Limited"
+        )
         p0, y0, w0 = fold_preds[0]
         self.report.holdout = len(y0)
         self.report.mae_naive = float(np.average(np.abs(y0), weights=w0))
@@ -197,8 +246,11 @@ class PriceForecaster:
         self.report.useful = float(np.mean(g)) >= USEFUL_MEAN_GAIN and min(g) >= USEFUL_WORST_FOLD
 
         # ---- final model on all data, forecast tomorrow
+        t_final = time.monotonic()
+        log.info("train: final fit on %d samples", len(y_a))
         self.model = self._new_model()
         self.model.fit(X_a, y_a, sample_weight=w_a)
+        log.info("train: final fit finished in %.1fs", time.monotonic() - t_final)
         self.report.trained = True
         ids = [iid for iid, rets in series.items() if len(rets) >= WINDOW]
         if ids:
@@ -211,6 +263,9 @@ class PriceForecaster:
             self.report.note = f"Beats flat baseline on {len(g)} walk-forward days ({folds_txt})"
         else:
             self.report.note = f"Not reliable yet ({folds_txt} vs flat) - forecast is info only"
+        log.info("train: finished in %.1fs: trained=%s useful=%s samples=%d forecasts=%d",
+                 time.monotonic() - started, self.report.trained, self.report.useful,
+                 self.report.samples, len(self.forecasts))
         return self.report
 
     def forecast_pct(self, item_id: str) -> float:
@@ -272,7 +327,12 @@ def rank_for_stage(
         if prof.farm_weight <= 0:
             continue
         liq = liquidity_score(it, max_log_vol)
-        fc = forecaster.forecast_pct(it.item_id)
+        # 0.4.0: the ranking must not depend on a forecast being useful.
+        # When the model has not proven itself, fc is shown info-only and
+        # trend_mult is exactly 1.0 — value x liquidity x drop realism
+        # alone decide the order. (This was already the behaviour; it is
+        # now stated, and farm_line makes the three factors visible.)
+        fc = forecaster.forecast_pct(it.item_id) if useful else 0.0
         trend_mult = 1.0 + (max(-0.2, min(0.2, fc / 25.0)) if useful else 0.0)
         value_factor = math.log1p(it.exalt_value) * 18.0 + min(it.exalt_value, 40.0) * 0.6
         score = value_factor * (0.25 + liq / 100.0) * prof.farm_weight * trend_mult
@@ -286,6 +346,8 @@ def rank_for_stage(
                 units_for_goal=(goal_ex / it.exalt_value) if it.exalt_value > 0 else float("inf"),
                 source_hint=prof.source_hint,
                 action=action_label(fc, liq, useful),
+                where=where_to_get(it, act_label, player_level),
+                farm_line=farm_explanation(it, act_label, player_level, liq, score),
             )
         )
     out.sort(key=lambda r: r.score, reverse=True)

@@ -1,0 +1,309 @@
+"""Offscreen smoke check for the 0.3.2 layout + stash-sort work.
+
+Runs the real MainWindow offscreen (QT_QPA_PLATFORM=offscreen) and checks:
+  * Advisor item names are not truncated at 1280x800 and 1600x900.
+  * Sorting by Signal explains itself in the hint and # shows position.
+  * The Details toggle hides/shows the detail panel.
+  * Stash sorting: Total desc puts the highest total first, Item A-Z is
+    alphabetical, and editing Qty after sorting updates the right Total.
+
+Usage:  QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/smoke_layout.py
+No image files are written: the checks assert geometry and text fit
+directly. Screenshots are provided by the owner, not generated here.
+Exit code 0 = all checks passed.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication
+
+from poe2_market_ml.main import MainWindow
+from poe2_market_ml.ui.theme import THEME
+
+ROOT = Path(__file__).resolve().parents[1]
+
+failures: list[str] = []
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f" — {detail}" if detail else ""))
+    if not ok:
+        failures.append(name)
+
+
+def wait_for(cond, timeout: float = 30.0, label: str = "") -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        QApplication.processEvents()
+        if cond():
+            return True
+        time.sleep(0.05)
+    print(f"TIMEOUT waiting for {label}")
+    return False
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    # 0.3.3: the previous smoke run never applied the theme, so it ran
+    # with light/default Qt, which hid the dark-theme clipping in the
+    # detail panel. Real runs apply THEME in main().
+    app.setStyleSheet(THEME)
+    win = MainWindow()
+    win.show()
+    if not wait_for(lambda: win.market is not None, 30.0, "market load"):
+        check("market loads", False, "no market after 30s")
+        return 1
+    check("market loads", True, f"{len(win.market.items)} items")
+    # ML training is background-only now; wait briefly, do not require it.
+    wait_for(lambda: not win._ml_training, 15.0, "ML training")
+    print(f"ML trained={win.forecaster.report.trained} useful={win.forecaster.report.useful}")
+
+    # --- Window fits the screen (0.3.3) ------------------------------------
+    # The window used to open at 1380x860 with a ~1198x1039 minimum, so on
+    # a 1366x768 screen it was taller than the screen, the status bar and
+    # the detail panel's buttons were off-screen, and Qt refused to shrink
+    # it. Now: it must actually take the requested size, the status bar
+    # must sit at the bottom, and the detail buttons must be reachable by
+    # scrolling the panel to the bottom — at 1366x768, 1280x800 and even
+    # 1000x600 (the minimum).
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QPushButton
+    win.tabs.setCurrentIndex(0)
+    QApplication.processEvents()
+    win.adv_view.selectRow(0)
+    QApplication.processEvents()
+    for width, height in ((1366, 768), (1280, 800), (1000, 600)):
+        win.resize(width, height)
+        QApplication.processEvents()
+        time.sleep(0.2)
+        QApplication.processEvents()
+        check(f"window actually fits {width}x{height}",
+              win.width() == width and win.height() == height,
+              f"got {win.width()}x{win.height()}")
+        check(f"status bar visible at {width}x{height}",
+              win.statusBar().geometry().bottom() <= win.height(),
+              f"statusbar bottom={win.statusBar().geometry().bottom()}")
+        sc = win.det_scroll
+        bar = sc.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        QApplication.processEvents()
+        vp = sc.viewport()
+        unreachable = []
+        for b in sc.findChildren(QPushButton):
+            if b.text() not in ("Add to stash", "Watch", "Copy"):
+                continue
+            p = b.mapTo(vp, QPoint(0, 0))
+            if p.y() < 0 or p.y() + b.height() > vp.height():
+                unreachable.append(b.text())
+        check(f"detail buttons reachable by scrolling at {width}x{height}",
+              not unreachable, f"unreachable={unreachable} scroll_max={bar.maximum()}")
+    # Settings tab must scroll too (its content is ~780px tall).
+    # 0.4.0: Profit tab is 6, Settings is 7.
+    win.tabs.setCurrentIndex(7)
+    QApplication.processEvents()
+    win.resize(1366, 768)
+    QApplication.processEvents()
+    st = win.tabs.widget(7)
+    check("settings tab scrolls at 1366x768",
+          st.verticalScrollBar().maximum() > 0,
+          f"scroll_max={st.verticalScrollBar().maximum()}")
+    win.tabs.setCurrentIndex(0)
+    QApplication.processEvents()
+
+    # --- Advisor layout at two widths -------------------------------------
+    win.tabs.setCurrentIndex(0)
+    QApplication.processEvents()
+    for width, height in ((1280, 800), (1600, 900)):
+        win.resize(width, height)
+        QApplication.processEvents()
+        time.sleep(0.4)
+        QApplication.processEvents()
+        col_w = win.adv_view.columnWidth(1)
+        fm = win.adv_view.fontMetrics()
+        truncated = []
+        for r in range(min(win.adv_view.model().rowCount(), 20)):
+            idx = win.adv_view.model().index(r, 1)
+            name = win.adv_view.model().data(idx) or ""
+            # Icon (~30px) + cell padding; elision happens past this.
+            if fm.horizontalAdvance(name) + 34 > col_w:
+                truncated.append(name)
+        check(f"advisor names fit at {width}x{height}",
+              not truncated, f"item col={col_w}px truncated={truncated}")
+        # 0.3.3: 7d % values like "+1106.0%" truncated to "+1106...." in
+        # the 68px column. fmt_pct now drops the decimal for |v| >= 100
+        # and the column is 78px — every visible value must fit whole.
+        fm7 = win.adv_view.fontMetrics()
+        clipped_pct = []
+        for r in range(min(win.adv_view.model().rowCount(), 20)):
+            for col in (6, 7):
+                text = win.adv_view.model().data(win.adv_view.model().index(r, col)) or ""
+                if fm7.horizontalAdvance(text) + 10 > win.adv_view.columnWidth(col):
+                    clipped_pct.append((col, text))
+        check(f"7d % / 24h values fit at {width}x{height}",
+              not clipped_pct, f"clipped={clipped_pct}")
+
+    # --- Detail panel values fit inside the panel (dark theme) ----------
+    # Select the first row, then every value label's right edge must sit
+    # inside the detail card (16px card margin) — previously "1.00",
+    # "FAST SELL", "217,829 Divine traded" ran past the panel edge.
+    win.adv_view.selectRow(0)
+    QApplication.processEvents()
+    time.sleep(0.3)
+    QApplication.processEvents()
+    det = win.adv_detail
+    overflowing = []
+    for key, lbl in win.det_fields.items():
+        right = lbl.geometry().x() + lbl.width()
+        if right > det.width() - 16:
+            overflowing.append((key, lbl.text()[:30], right, det.width()))
+    check("detail panel values fit inside the panel",
+          not overflowing, f"overflowing={overflowing} panel_w={det.width()}")
+    check("detail 24h volume is shortened",
+          "Divine traded" not in win.det_fields["24h volume"].text(),
+          win.det_fields["24h volume"].text())
+
+    # --- Sorting by Signal: hint explains it, # is position ---------------
+    win.resize(1400, 860)
+    QApplication.processEvents()
+    win.adv_view.sortByColumn(2, Qt.AscendingOrder)
+    QApplication.processEvents()
+    check("sort by Signal explains rank in hint",
+          "Sorted by Signal" in win.adv_hint.text(), win.adv_hint.text()[:120])
+    # Rank delegate shows visual position: first visible row shows "1".
+    from poe2_market_ml.ui.widgets import RankDelegate
+    delegate = win.adv_view.itemDelegateForColumn(0)
+    check("rank delegate is RankDelegate", isinstance(delegate, RankDelegate))
+    if isinstance(delegate, RankDelegate):
+        check("rank shows position in current sort",
+              delegate.display_text(win.adv_view.model().index(0, 0)) == "1")
+
+    # --- Details toggle ----------------------------------------------------
+    win.adv_details.setChecked(False)
+    QApplication.processEvents()
+    check("details toggle hides panel", not win.adv_detail.isVisible())
+    table_w_hidden = win.adv_view.width()
+    win.adv_details.setChecked(True)
+    QApplication.processEvents()
+    check("details toggle shows panel again",
+          win.adv_detail.isVisible() and win.adv_view.width() < table_w_hidden)
+
+    # --- Stash sorting (seed, sort, edit, clean up) -----------------------
+    win.tabs.setCurrentIndex(1)
+    QApplication.processEvents()
+    league = win.league
+    seed = [("chaos", "Chaos Orb", 10, 0), ("exalted", "Exalted Orb", 1, 0),
+            ("divine", "Divine Orb", 2, 1)]
+    try:
+        for iid, name, qty, keep in seed:
+            win.db.upsert_stash(league, iid, name, qty, keep)
+        win.refresh_stash()
+        QApplication.processEvents()
+
+        def row_names():
+            return [win.stash_table.item(r, 0).text()
+                    for r in range(win.stash_table.rowCount())]
+
+        win._on_stash_sort(4)  # Total: first click sorts descending
+        QApplication.processEvents()
+        check("stash Total desc: highest total first",
+              row_names() == ["Divine Orb", "Chaos Orb", "Exalted Orb"], str(row_names()))
+        win._on_stash_sort(0)  # Item: A-Z
+        QApplication.processEvents()
+        check("stash Item A-Z alphabetical",
+              row_names() == ["Chaos Orb", "Divine Orb", "Exalted Orb"], str(row_names()))
+
+        # Edit Qty after sorting: find the Exalted Orb row, set qty 1 -> 5.
+        win._on_stash_sort(4)
+        QApplication.processEvents()
+        ex_row = row_names().index("Exalted Orb")
+        qty_w = win.stash_table.cellWidget(ex_row, 1)
+        qty_w.setValue(5)
+        QApplication.processEvents()
+        total_text = win.stash_table.item(ex_row, 4).text()
+        db_qty = {e.item_id: e.qty for e in win.db.get_stash(league)}["exalted"]
+        check("edit Qty after sorting updates the right Total",
+              db_qty == 5 and total_text == "5.00",
+              f"db_qty={db_qty} total_cell={total_text!r} row={ex_row}")
+        # Sell plan must stay in sell order, not sortable.
+        check("sell plan stays non-sortable", not win.plan_view.isSortingEnabled())
+    finally:
+        for iid, _name, _qty, _keep in seed:
+            win.db.delete_stash(league, iid)
+        win.refresh_stash()
+
+    # --- Profit ledger (0.4.0) -------------------------------------------
+    win.tabs.setCurrentIndex(6)
+    QApplication.processEvents()
+    check("profit tab exists", win.tabs.tabText(6) == "Profit", win.tabs.tabText(6))
+    league = win.league
+    try:
+        win.db.add_sale(league, "chaos", "Chaos Orb", "Currency", 10, 14.0, 12.0, sold_at=1700000000)
+        win.db.add_sale(league, "chaos", "Chaos Orb", "Currency", 5, 14.0, None, sold_at=1700003600)
+        win.refresh_ledger()
+        QApplication.processEvents()
+        check("ledger profit counts known-cost sales only",
+              "20.00" in win.k_profit.value.text() or "20" in win.k_profit.value.text(),
+              f"profit KPI={win.k_profit.value.text()!r}")
+        check("ledger revenue counts all sales",
+              "210" in win.k_revenue.value.text(), f"revenue KPI={win.k_revenue.value.text()!r}")
+        check("ledger table shows both sales", win.ledger_model.rowCount() == 2,
+              f"rows={win.ledger_model.rowCount()}")
+        # Unknown-cost sale: profit cell must be blank, never 0.
+        profit_cells = [win.ledger_model.data(win.ledger_model.index(r, 6)) or ""
+                        for r in range(win.ledger_model.rowCount())]
+        check("unknown-cost sale profit is blank", "" in profit_cells, str(profit_cells))
+    finally:
+        for sale in win.db.get_sales(league):
+            win.db.delete_sale(sale.sale_id)
+        win.refresh_ledger()
+
+    # --- Flip Finder (0.4.0) ----------------------------------------------
+    win.tabs.setCurrentIndex(2)
+    QApplication.processEvents()
+    win.refresh_flips()
+    QApplication.processEvents()
+    flip_cols = [c.title for c in win.flip_model.cols]
+    check("flip table has Spread and Per hour columns",
+          "Spread" in flip_cols and "Per hour (est)" in flip_cols, str(flip_cols))
+    check("flip rows carry spread/per-hour data",
+          all(win.flip_model.rows and True for _ in [0]) and
+          (not win.flip_model.rows or
+           all("spread" in r and "per_hr" in r for r in win.flip_model.rows)),
+          f"rows={len(win.flip_model.rows)}")
+    # Stale demotion: with 2h-old price ages, every shown flip must be stale-flagged.
+    from poe2_market_ml.domain.planner import find_flips as _ff
+    import time as _time
+    stale = _ff(win.market.items, min_liquidity=0.0, min_volume_divine=0.0,
+                category_ages={c: int(_time.time() - 7200)
+                               for c in win.market.category_ages},
+                now=_time.time())
+    check("stale prices demote flips", len(stale) > 0 and all(f.stale for f in stale),
+          f"stale={len(stale)} total")
+
+    # --- Advisor farm explanation (0.4.0) ----------------------------------
+    win.tabs.setCurrentIndex(0)
+    QApplication.processEvents()
+    win.refresh_advisor()
+    QApplication.processEvents()
+    check("advisor rows explain their rank",
+          bool(win.recs) and all(r.farm_line and r.where for r in win.recs[:5]),
+          f"recs={len(win.recs)} first={win.recs[0].farm_line if win.recs else ''}")
+    check("ML KPI says info only, not a prediction",
+          "Info only" in win.k_model.value.text(), win.k_model.value.text())
+
+    print()
+    print("FAILURES:" if failures else "ALL CHECKS PASSED", failures or "")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
