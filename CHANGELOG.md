@@ -8,6 +8,16 @@ The Advisor ranked Chaos Orb #1 FAST SELL — right for turning drops into Exalt
 - Items marked Keep in My Stash show the same tag, with the amount: "Kept in your stash (3) — sell only the surplus". The stash table is the single source of truth for that; the tag is read from it, never stored a second time. Changing a Keep amount in the stash updates the Advisor tag at once.
 - The tag is advice only: it never changes a rank, a score, a signal, or the sell plan. Chaos Orb still ranks #1 and still says FAST SELL — the KEEP badge next to it says to sell only the surplus.
 - Tests: 121 pass (was 116): 5 new KeepTagTests (core currency tagged, crafting staples tagged, other items not tagged, stash Keep tags an otherwise untagged item, ranking order/scores/actions unchanged with the tag on). Smoke: 46 checks, all pass (4 new: KEEP badge present, Chaos Orb tagged, detail note, keep-only filter). The Keep column first squeezed the Item column to 186px at 1280px and truncated long gem names, so the other compact columns give back ~56px in total and the Item column is back to 222px.
+## 0.5.3 — 2026-12-20 (unreleased, branch `upgrade/0.5.3-price-check`)
+
+Exiled Exchange 2-style features, as a desktop app — no in-game overlay, no game-memory reading, no OCR.
+
+- Price Check tab: paste item text by hand ("Check pasted item", or "Paste from clipboard") — the same valuation as the Ctrl+C watcher, which still works as before. The result now says how sure the match is: exact, or close match only (the price may be for a different item). It also shows the item's own modifiers as written; modifiers are never valued per-modifier, because the exchange data has no prices for them. Gear has no Currency Exchange price and the tab says so; Waystones and maps have none either.
+- Currency Exchange ratios in the same tab: what one unit of each currency costs in Chaos, Exalts and Divines, from the live data, ranked by 24h volume, with the anchor rates and the Gold fee note.
+- Map / fragment search in the same tab: fragments and boss keys (Simulacrum, Reliquary Keys) are in the exchange data and can be priced. Waystones and maps are not in the data — checked against the live cache (610 items, none are maps or Waystones) — so a Waystone search says so instead of returning a made-up price.
+- XP tracker (manual) in the same tab: type your level and XP % as shown in-game and log it; with two or more entries it shows levels gained and levels per hour. One entry cannot show a gain, and XP going backwards reports nothing.
+- Deliberately not built: an in-game overlay (the app is a desktop companion, not an overlay), OCR mode, and automatic XP tracking (both would need game-memory reading or screen reading).
+- Tests: 130 pass (was 116): 14 new price-check / exchange / map / XP tests. Smoke: 48 checks, all pass.
 
 ## Unreleased (branch `ci/windows-release-build`)
 
