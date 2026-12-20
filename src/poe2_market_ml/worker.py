@@ -212,6 +212,77 @@ class SnapshotSyncWorker(QThread):
             self.failed.emit(f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=3)}")
 
 
+class UpdateCheckWorker(QThread):
+    """Check GitHub for a newer release (0.7.5), on its own thread.
+
+    Runs at startup and at most once a day while the app is open.
+    A failure only reports via failed — the app never nags about an
+    update it could not check for.
+    """
+
+    done = Signal(object)  # ReleaseInfo | None (None = no newer release)
+    failed = Signal(str)
+
+    def __init__(self, current_version: str, seq: int = 0) -> None:
+        super().__init__()
+        self.current_version, self.seq = current_version, seq
+
+    def run(self) -> None:
+        from poe2_market_ml.domain.updater import fetch_latest_release, is_newer
+
+        started = time.monotonic()
+        log.info("update check #%d started: current=%s", self.seq, self.current_version)
+        try:
+            release = fetch_latest_release()
+            if release is None:
+                log.info("update check #%d finished in %.1fs: no release found",
+                         self.seq, time.monotonic() - started)
+                self.done.emit(None)
+                return
+            newer = is_newer(release.tag, self.current_version)
+            log.info("update check #%d finished in %.1fs: latest=%s newer=%s",
+                     self.seq, time.monotonic() - started, release.tag, newer)
+            self.done.emit(release if newer else None)
+        except Exception as exc:  # a failed check is not a failed app
+            log.warning("update check #%d failed after %.1fs: %s",
+                        self.seq, time.monotonic() - started, exc)
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
+class UpdateDownloadWorker(QThread):
+    """Download a release asset (0.7.5), on its own thread, with
+    progress. Verifies the archive opens before reporting done — a
+    truncated download must never reach the installer."""
+
+    progress = Signal(int, int)  # done bytes, total bytes
+    done = Signal(str)  # path to the downloaded asset
+    failed = Signal(str)
+
+    def __init__(self, url: str, dest: str, size: int = 0, seq: int = 0) -> None:
+        super().__init__()
+        self.url, self.dest, self.size, self.seq = url, dest, size, seq
+
+    def run(self) -> None:
+        from pathlib import Path
+
+        from poe2_market_ml.domain.updater import download_asset, verify_archive
+
+        started = time.monotonic()
+        log.info("update download #%d started: %s", self.seq, self.url)
+        try:
+            path = download_asset(self.url, Path(self.dest), size=self.size,
+                                  progress_cb=lambda d, t: self.progress.emit(d, t))
+            if not verify_archive(path):
+                raise IOError("Downloaded file is not a valid archive — it may be truncated")
+            log.info("update download #%d finished in %.1fs: %s (%d bytes)",
+                     self.seq, time.monotonic() - started, path, path.stat().st_size)
+            self.done.emit(str(path))
+        except Exception as exc:
+            log.warning("update download #%d failed after %.1fs: %s",
+                        self.seq, time.monotonic() - started, exc)
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
 class ScoutWorker(QThread):
     """poe2scout cross-check prices on their own thread (0.6.0).
 

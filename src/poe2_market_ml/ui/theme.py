@@ -81,6 +81,7 @@ QMainWindow, QWidget {{ background-color: {BG}; color: {TEXT}; }}
 QLabel, QCheckBox {{ background: transparent; }}
 QWidget#Transparent {{ background: transparent; }}
 QFrame#Card {{ background-color: {CARD}; border: 1px solid {CARD_EDGE}; border-top: 2px solid {GOLD}; border-radius: 6px; }}
+QFrame#UpdateBanner {{ background-color: {CARD}; border: 1px solid {CARD_EDGE}; border-left: 3px solid {GOLD}; border-radius: 6px; }}
 QFrame#HeaderBar {{ background-color: {INK}; border: 1px solid {INK}; border-radius: 6px; }}
 QLabel#Title {{ color: #e3c25a; font-family: Georgia, "Palatino Linotype", serif; font-size: 18px; font-weight: 700; }}
 QLabel#Subtle {{ color: {MUTED}; }}
