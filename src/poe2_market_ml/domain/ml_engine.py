@@ -21,9 +21,9 @@ import numpy as np
 from sklearn.ensemble import HistGradientBoostingRegressor
 
 from poe2_market_ml.config import ML_MAX_LOCAL_DAYS
+from poe2_market_ml.data.fetcher import EXCHANGE_CATEGORIES, MarketItem
 from poe2_market_ml.domain.act_mapper import evaluate_for_stage, farm_explanation, where_to_get
 from poe2_market_ml.domain.keep import keep_note
-from poe2_market_ml.data.fetcher import MarketItem
 
 log = logging.getLogger("poe2_market_ml.ml_engine")
 
@@ -54,6 +54,13 @@ class ModelReport:
     distinct_days: int = 0  # longest local daily-close series (0 = sparklines only)
     fold_maes: list = field(default_factory=list)  # (model MAE, naive MAE) per fold
     confidence: str = "Low"  # Low | Limited | Moderate
+    # Empirical 80% interval offsets from walk-forward residuals
+    # (10th/90th percentile of actual - predicted, as fractions). A point
+    # forecast without its recent miss size reads as more certain than
+    # it is; these let callers show the range recent misses imply.
+    # Both 0.0 = not measured yet (untrained / not enough history).
+    residual_p10: float = 0.0
+    residual_p90: float = 0.0
 
     @property
     def confidence_note(self) -> str:
@@ -117,17 +124,32 @@ def closes_returns(closes: list[float]) -> list[float]:
     return [(b / a - 1.0) if a > 0 else 0.0 for a, b in zip(closes[:-1], closes[1:])]
 
 
+# Fixed category order for the one-hot block below. It must not depend
+# on which categories happen to be present in one training run, or the
+# feature columns would shift meaning between runs. An item whose
+# category is not listed (a future poe.ninja category) gets all zeros.
+CATEGORY_FEATURES = tuple(EXCHANGE_CATEGORIES)
+
+
 def _feature_matrix(windows: np.ndarray, item: MarketItem) -> np.ndarray:
     """Vectorised features for many rolling windows of one item. ``windows`` has shape (n, WINDOW)."""
     w = np.clip(np.asarray(windows, dtype=float), -TARGET_CLIP, TARGET_CLIP)
     n = w.shape[0]
+    category = np.zeros((n, len(CATEGORY_FEATURES)))
+    if item.category in CATEGORY_FEATURES:
+        category[:, CATEGORY_FEATURES.index(item.category)] = 1.0
     return np.column_stack([
         w,                                                         # last WINDOW returns (oldest -> newest)
         w.mean(axis=1),
         w.std(axis=1),
         np.sign(w).sum(axis=1),                                    # streak direction
+        w.sum(axis=1),                                             # momentum over the window
+        w[:, -1] - w.mean(axis=1),                                 # latest move vs window mean (reversion)
+        w.max(axis=1) - w.min(axis=1),                             # range / realised volatility
+        np.minimum(w, 0.0).mean(axis=1),                           # downside moves only
         np.full(n, math.log1p(max(0.0, item.volume_divine))),      # liquidity
         np.full(n, math.log10(max(1e-6, item.exalt_value))),       # price level
+        category,                                                  # item category (one-hot)
     ])
 
 
@@ -238,6 +260,13 @@ class PriceForecaster:
              round(float(np.average(np.abs(yt), weights=wt)), 4))
             for p, yt, wt in fold_preds
         ]
+        # Empirical interval from the same walk-forward residuals the
+        # gate just judged: where actual returns landed relative to the
+        # (shrunk) predictions on unseen days. Percentiles, not a
+        # normal approximation — daily returns are fat-tailed.
+        residuals = np.concatenate([yt - p * best for p, yt, _wt in fold_preds])
+        self.report.residual_p10 = round(float(np.percentile(residuals, 10)), 4)
+        self.report.residual_p90 = round(float(np.percentile(residuals, 90)), 4)
         self.report.confidence = (
             "Moderate" if self.report.local_history_items >= 5 and self.report.distinct_days >= 14
             else "Limited"
@@ -276,6 +305,18 @@ class PriceForecaster:
 
     def forecast_pct(self, item_id: str) -> float:
         return self.forecasts.get(item_id, 0.0) * 100.0
+
+    def forecast_interval_pct(self, item_id: str) -> tuple[float, float]:
+        """80% range (low, high) in % around the point forecast.
+
+        Built from walk-forward residuals, so it reflects how far this
+        model actually missed on unseen days, not a theoretical sigma.
+        Before training (no residuals measured) it collapses to the
+        point forecast itself.
+        """
+        point = self.forecast_pct(item_id)
+        return (point + self.report.residual_p10 * 100.0,
+                point + self.report.residual_p90 * 100.0)
 
 
 def liquidity_score(item: MarketItem, max_log_vol: float) -> float:
