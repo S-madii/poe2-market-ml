@@ -13,7 +13,7 @@ import os
 import re
 from pathlib import Path
 
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.7.1"
 
 KNOWN_LEAGUES = [
     "Conquerors of Wraeclast",
@@ -101,22 +101,28 @@ MAX_ICON_BYTES = 512 * 1024
 ICON_CACHE_MAX_BYTES = 200 * 1024 * 1024
 ICON_ALLOWED_HOSTS = {"assets.poe.ninja", "web.poecdn.com"}
 
-LOG_DIR_NAME = "cache/logs"
+LOG_DIR_NAME = "logs"
 LOG_FILE_NAME = "poe2-market-ml.log"
 
 
-def setup_logging(app_dir: Path | None = None) -> logging.Logger:
-    """Rotating file log + console. Safe to call more than once."""
-    from poe2_market_ml.data.storage import APP_DIR as _APP_DIR
+def setup_logging(log_dir: Path | None = None) -> logging.Logger:
+    """Rotating file log + console. Safe to call more than once.
 
-    root = Path(app_dir) if app_dir is not None else _APP_DIR
-    log_dir = root / LOG_DIR_NAME
-    log_dir.mkdir(parents=True, exist_ok=True)
+    The log lives in the home cache folder (~/.cache/poe2-market-ml/logs),
+    never next to the binary: a root-owned /opt install must start as a
+    normal user. Runs the legacy database migration first, so the first
+    log line can already say the database was moved.
+    """
+    from poe2_market_ml.data.storage import LOG_DIR, migrate_legacy_database
+
+    migrate_legacy_database()
+    root = Path(log_dir) if log_dir is not None else LOG_DIR
+    root.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("poe2_market_ml")
     logger.setLevel(logging.INFO)
     if not logger.handlers:
         fh = logging.handlers.RotatingFileHandler(
-            log_dir / LOG_FILE_NAME, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+            root / LOG_FILE_NAME, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
         )
         fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
         logger.addHandler(fh)

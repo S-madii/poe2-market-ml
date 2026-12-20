@@ -98,10 +98,17 @@ class MarketMapTests(unittest.TestCase):
         items = [_item("a", "A", "Currency", 1, vol=0), _item("b", "B", "Currency", 1, vol=3)]
         self.assertEqual([t.item.item_id for t in treemap_tiles(items, "Currency")], ["b"])
 
-    def test_tile_color_bands(self):
-        self.assertEqual(tile_color(5.0), "#2e7d54")
-        self.assertEqual(tile_color(-5.0), "#b44434")
-        self.assertEqual(tile_color(0.5), "#8a7f6a")
+    def test_tile_color_scale(self):
+        # Capped scale: deep red at -15%, grey-brown at 0%, bright
+        # green at +15%; anything beyond the cap stays at the cap.
+        self.assertEqual(tile_color(15.0), "#1f9d55")
+        self.assertEqual(tile_color(300.0), "#1f9d55")
+        self.assertEqual(tile_color(-15.0), "#8f2d2d")
+        self.assertEqual(tile_color(-90.0), "#8f2d2d")
+        self.assertEqual(tile_color(0.0), "#6f665b")
+        # No change data is dark grey, grouped smaller items their own grey.
+        self.assertEqual(tile_color(None), "#3a3835")
+        self.assertEqual(tile_color(None, grouped=True), "#4a443c")
 
     def test_treemap_tiles_fill_area_without_overlap(self):
         from poe2_market_ml.domain.marketmap import layout_treemap
@@ -118,16 +125,57 @@ class MarketMapTests(unittest.TestCase):
                 oy = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
                 self.assertFalse(ox > 0.01 and oy > 0.01, f"tiles overlap: {a} {b}")
 
-    def test_treemap_area_is_proportional_to_volume(self):
+    def test_treemap_area_is_log_scaled_not_linear(self):
+        # Chaos trades ~200,000 Divine/day, most items under 100.
+        # Linear sizing gave the big item almost the whole map; log
+        # sizing must keep it under half and leave the small item a
+        # visible tile.
+        import math
+
         from poe2_market_ml.domain.marketmap import layout_treemap
 
-        items = [_item("big", "Big", "Currency", 1, vol=300),
+        items = [_item("big", "Big", "Currency", 1, vol=200_000),
+                 _item("mid", "Mid", "Currency", 1, vol=10_000),
                  _item("small", "Small", "Currency", 1, vol=100)]
         tiles = treemap_tiles(items, "Currency")
-        layout_treemap(tiles, 400, 400)
-        big = tiles[0].rect[2] * tiles[0].rect[3]
-        small = tiles[1].rect[2] * tiles[1].rect[3]
-        self.assertAlmostEqual(big / small, 3.0, delta=0.05)
+        layout_treemap(tiles, 1200, 500)
+        areas = [t.rect[2] * t.rect[3] for t in tiles]
+        total = 1200 * 500
+        self.assertLess(areas[0] / total, 0.5)
+        self.assertGreater(areas[2] / total, 0.05)
+        self.assertAlmostEqual(areas[0] / areas[2],
+                               math.log1p(200_000) / math.log1p(100), delta=0.05)
+
+    def test_small_items_grouped_into_other_tile(self):
+        from poe2_market_ml.domain.marketmap import MAP_TILE_LIMIT, layout_treemap
+
+        vols = [200_000, 190_000, 30_000, 26_000, 13_000, 9_000, 7_000,
+                6_500, 6_000, 4_500, 3_900, 3_300, 1_200, 1_100, 1_000,
+                900, 800, 700, 600, 500, 450, 400, 350, 300,
+                100, 90, 80, 70, 60, 50, 40, 30, 20]
+        assert len(vols) == MAP_TILE_LIMIT + 9
+        items = [_item(f"i{i}", f"Item {i}", "Currency", 1, vol=v)
+                 for i, v in enumerate(vols)]
+        tiles = treemap_tiles(items, "Currency")
+        self.assertEqual(len(tiles), MAP_TILE_LIMIT + 1)
+        group = tiles[-1]
+        self.assertTrue(group.is_group)
+        self.assertEqual(group.grouped_count, 9)
+        self.assertIsNone(group.item)
+        layout_treemap(tiles, 1200, 500)
+        # No slivers: every tile, grouped one included, is big enough
+        # to hold text at map size.
+        for t in tiles:
+            self.assertGreater(t.rect[2], 40, t.name)
+            self.assertGreater(t.rect[3], 30, t.name)
+
+    def test_no_sparkline_history_means_no_change_data(self):
+        short = _item("a", "A", "Currency", 1, vol=50, change=42.0, spark=[0.0, 1.0])
+        full = _item("b", "B", "Currency", 1, vol=60, change=42.0,
+                     spark=[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 42.0])
+        tiles = {t.item.item_id: t for t in treemap_tiles([short, full], "Currency")}
+        self.assertIsNone(tiles["a"].change_7d)
+        self.assertEqual(tiles["b"].change_7d, 42.0)
 
     def test_exalted_orb_tile_shows_zero_change(self):
         items = [_item("exalted", "Exalted Orb", "Currency", 1, vol=100, change=-66.25)]

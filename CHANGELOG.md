@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.1 — 2026-12-20 (branch `fix/0.7.1-user-data-dir`)
+
+- Data now lives in the home folder, not next to the binary: the database is `~/.local/share/poe2-market-ml/market_history.db`, logs are `~/.cache/poe2-market-ml/logs/`, icons are `~/.cache/poe2-market-ml/icons/`. Before this, a packaged install in `/opt` (root-owned, from `sudo cp -r`) crashed on startup for a normal user, because the app tried to create `cache/logs` in the install folder. Installing to `/opt` root-owned is now fine and needs no `chown` step. On first run, an existing database next to the binary (the release folder or the repo folder) is copied to the new location — copied, never moved or deleted — and the home copy is the one used from then on. Stash, sales ledger, watchlist and portfolio history come with it.
+- Market Map rebuilt: tile area is log-scaled 24h volume instead of raw volume. Chaos Orb and Divine Orb each trade about 200,000 Divine a day while most currency trades under 100, so linear sizing gave those two tiles almost the whole map. Now the top 24 items by volume get a tile, the rest are grouped into one hatched "smaller items" tile, each tile shows its orb icon above the name, and colour is a scale capped at ±15% with a legend. Items with no 7d change data are dark grey. Exalted Orb still shows 0.0%.
+- Movers rows show the item's orb icon next to its name, and the trend line shows the trend item's icon.
+- The hourly GitHub Actions collector keeps working: its workflow points the data folder at the checkout, so the database it restores and publishes stays at the repo root.
+
 ## 0.7.0 — 2026-12-20 (branch `fix/0.6.0-ui-movers`)
 
 0.6.0 was built but never released — its parchment theme and its Movers, Market Map and Price Check layout were broken, so the release and tag were removed and this version replaces it.

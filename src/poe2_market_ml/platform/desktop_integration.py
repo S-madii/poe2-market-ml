@@ -4,19 +4,21 @@ Linux-only: .desktop files do not exist on Windows, so every function
 here is a no-op there (checked at call time via sys.platform, so the
 app never writes ~/.local/share/applications on a Windows machine or
 claims the app is in a menu it is not in). save_icon() still works
-everywhere — the icon file is just a PNG under the data folder.
+everywhere — the icon file is just a PNG in the home cache folder.
 """
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-from poe2_market_ml.data.storage import APP_DIR
+from poe2_market_ml.data.storage import APP_DIR, CACHE_DIR
 
 APP_ID = "poe2-market-advisor"
 MENU_FILE = Path.home() / ".local" / "share" / "applications" / f"{APP_ID}.desktop"
 AUTOSTART_FILE = Path.home() / ".config" / "autostart" / f"{APP_ID}.desktop"
-ICON_FILE = APP_DIR / "cache" / "app_icon.png"
+# Home cache folder, not the install folder: save_icon() runs as a
+# normal user and the packaged install is root-owned.
+ICON_FILE = CACHE_DIR / "app_icon.png"
 
 WINDOWS_NOTE = ("Application-menu and login autostart are Linux-only "
                 "(.desktop files). On Windows, run poe2-market-advisor.exe "

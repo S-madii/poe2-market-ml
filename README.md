@@ -69,7 +69,7 @@ cp dist/poe2-market-advisor.desktop ~/.local/share/applications/
 
 Then launch "PoE 2 Market Advisor" from your application menu. If you installed the folder somewhere other than `/opt/poe2-market-advisor`, edit the `Exec=`, `Path=` and `Icon=` lines in the `.desktop` file to match.
 
-Your data lives next to the binary: `market_history.db` (prices, stash, watchlist, sales ledger), `cache/` (icons, logs). If you already used the app from source, copy your existing `market_history.db` from the repo folder into the release folder before the first run to keep your history.
+Your data lives in your home folder, not next to the binary: the database is `~/.local/share/poe2-market-ml/market_history.db` (prices, stash, watchlist, sales ledger), logs are `~/.cache/poe2-market-ml/logs/`, icons are `~/.cache/poe2-market-ml/icons/`. Installing the folder to `/opt` as root is fine — the app never writes into the install folder, so no `chown` step is needed. If you already used the app from source or from an older release, the app copies your existing `market_history.db` from the repo or release folder to the new location on first run (a copy; the old file is left in place), so your history, stash and ledger carry over.
 
 Prerequisites (already present on a normal Ubuntu desktop): the Qt 6 system libraries, e.g. `sudo apt install libegl1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-xkb1 libxkbcommon-x11-0`. The app fetches prices from poe.ninja, so it needs internet for fresh prices; cached prices load offline.
 
@@ -89,7 +89,7 @@ Then download the `poe2-market-advisor-v0.5.1-windows` artifact from the run and
 gh release upload v0.5.1 poe2-market-advisor-v0.5.1-windows.zip
 ```
 
-Future releases build automatically when a `v*` tag is pushed. To install: unzip the file, open the `poe2-market-advisor` folder, and run `poe2-market-advisor.exe` (or pin it to Start). Your data lives next to the exe, in the same folder: `market_history.db` (prices, stash, watchlist, sales ledger) and `cache/` (icons, logs). If you already used the app from source, copy your existing `market_history.db` into the folder before the first run to keep your history.
+Future releases build automatically when a `v*` tag is pushed. To install: unzip the file, open the `poe2-market-advisor` folder, and run `poe2-market-advisor.exe` (or pin it to Start). Your data lives in your home folder, not next to the exe: the database is `%USERPROFILE%\.local\share\poe2-market-ml\market_history.db` (prices, stash, watchlist, sales ledger), logs and icons are under `%USERPROFILE%\.cache\poe2-market-ml\`. If you already used the app from source or from an older release, the app copies your existing `market_history.db` from the repo or release folder to the new location on first run (a copy; the old file is left in place), so your history, stash and ledger carry over.
 
 Three things are Linux-only and do nothing on Windows: the hourly background collector (a systemd timer — the GitHub Actions collector covers this instead, and its snapshots are merged by Snapshot sync in Settings), the application-menu / login-autostart entries (freedesktop `.desktop` files), and the desktop notifications via `notify-send` (watchlist alerts still appear in the app). Everything else — prices, Advisor, stash and Sell plan, Profit ledger, Flip Finder, backfill, Ctrl+C price check — works the same.
 

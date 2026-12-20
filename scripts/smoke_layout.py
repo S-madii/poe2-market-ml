@@ -403,7 +403,8 @@ def main() -> int:
     QApplication.processEvents()
     win.refresh_marketmap()
     QApplication.processEvents()
-    mm_tiles = [w for w in win.mm_view.findChildren(QPushButton) if w.text() and w.isVisible()]
+    from PySide6.QtWidgets import QToolButton as _QTB
+    mm_tiles = [w for w in win.mm_view.findChildren(_QTB) if w.isVisible() and w.width() > 4]
     check("market map has tiles for the Currency category",
           len(mm_tiles) > 0, f"tiles={len(mm_tiles)}")
     # Treemap tiles must not overlap: the old grid layout put 2-row
@@ -418,6 +419,42 @@ def main() -> int:
     check("market map Exalted Orb tile shows 0.0%",
           any("Exalted Orb" in w.text() and "0.0%" in w.text() for w in mm_tiles),
           f"tiles={[w.text() for w in mm_tiles if 'Exalted' in w.text()]}")
+    # 0.7.1: log-scaled tiles — the top 10 by volume must be readable
+    # (name + price + % on the tile), the tail grouped into one
+    # smaller-items tile, and no tile may be a sliver.
+    readable = [w for w in mm_tiles if w.text().count("\n") >= 2 and " Ex" in w.text()]
+    check("market map top 10 tiles are readable", len(readable) >= 10,
+          f"readable={len(readable)} tiles={len(mm_tiles)}")
+    check("market map groups smaller items into one tile",
+          any(w.text().startswith("Other") for w in mm_tiles),
+          f"tiles={[w.text()[:24] for w in mm_tiles[-3:]]}")
+    check("market map has no sliver tiles",
+          bool(mm_tiles) and all(w.width() >= 40 and w.height() >= 30 for w in mm_tiles),
+          f"smallest={min((w.width() * w.height(), w.width(), w.height()) for w in mm_tiles) if mm_tiles else None}")
+    check("market map header shows category volume share",
+          "% of traded volume" in win.mm_header.text(), win.mm_header.text())
+    # 0.7.1: the map must hold at both window sizes and while
+    # resizing between them — no overlap, top 10 readable, legend
+    # clear of the tiles. (At 1000x600 the legend used to draw over
+    # the bottom tile row.)
+    for width, height in ((1280, 760), (1000, 600), (1280, 760)):
+        win.resize(width, height)
+        QApplication.processEvents()
+        time.sleep(0.2)
+        QApplication.processEvents()
+        tiles_now = [w for w in win.mm_view.findChildren(_QTB)
+                     if w.isVisible() and w.width() > 4]
+        rects_now = [w.geometry() for w in tiles_now]
+        overlap_now = any(a.intersects(b) for i, a in enumerate(rects_now)
+                          for b in rects_now[i + 1:])
+        readable_now = [w for w in tiles_now
+                        if w.text().count("\n") >= 2 and " Ex" in w.text()]
+        check(f"market map holds at {width}x{height}",
+              not overlap_now and len(readable_now) >= 10
+              and all(w.geometry().bottom() <= win.mm_view.height() for w in tiles_now),
+              f"overlap={overlap_now} readable={len(readable_now)} "
+              f"view_h={win.mm_view.height()}")
+    mm_tiles = [w for w in win.mm_view.findChildren(_QTB) if w.isVisible() and w.width() > 4]
     if mm_tiles:
         first = mm_tiles[0]
         first.click()
@@ -440,13 +477,18 @@ def main() -> int:
     win.refresh_advisor()
     QApplication.processEvents()
     check("movers list has rising and falling rows",
-          any("Ex" in c.text() for c in win.movers_rising)
-          and any("Ex" in c.text() for c in win.movers_falling),
-          f"rising={[c.text()[:40] for c in win.movers_rising]} falling={[c.text()[:40] for c in win.movers_falling]}")
+          any("Ex" in c[1].text() for c in win.movers_rising)
+          and any("Ex" in c[1].text() for c in win.movers_falling),
+          f"rising={[c[1].text()[:40] for c in win.movers_rising]} falling={[c[1].text()[:40] for c in win.movers_falling]}")
+    check("movers cells have icon slots next to the text",
+          all(c[0].width() == 24 and c[0].height() == 24
+              for c in list(win.movers_rising) + list(win.movers_falling))
+          and win.movers_trend_icon.width() == 20,
+          f"trend_icon={win.movers_trend_icon.width()}x{win.movers_trend_icon.height()}")
     # 0.7.0: movers must be liquid items with sane 24h moves — no thin
     # unique at +3020% and no -95% faller.
     import re as _re
-    mover_pcts = [_re.search(r"\(([-+][0-9.]+)%\)", c.text()) for c in
+    mover_pcts = [_re.search(r"\(([-+][0-9.]+)%\)", c[1].text()) for c in
                   list(win.movers_rising) + list(win.movers_falling)]
     mover_pcts = [float(m.group(1)) for m in mover_pcts if m]
     check("movers show no launch-week junk moves",
@@ -520,6 +562,7 @@ def main() -> int:
     # minimum height. Scroll areas are the fix for tall tabs, not
     # smaller fonts.
     from PySide6.QtWidgets import QLabel as _QL, QLineEdit as _LE, QPlainTextEdit as _PTE
+    from PySide6.QtWidgets import QToolButton as _TB
     for width, height in ((1280, 760), (1000, 600)):
         win.resize(width, height)
         QApplication.processEvents()
@@ -530,7 +573,7 @@ def main() -> int:
             win.tabs.setCurrentIndex(idx)
             QApplication.processEvents()
             tab = win.tabs.widget(idx)
-            for w in tab.findChildren(_PB):
+            for w in list(tab.findChildren(_PB)) + list(tab.findChildren(_TB)):
                 # Treemap tiles are sized by volume, not by content;
                 # tiny tiles carry no text (see TreemapView) and are
                 # checked for overlap separately, not for height.
@@ -541,7 +584,8 @@ def main() -> int:
                     # a 52px tile showed 3 lines that needed ~59px.)
                     if w.text():
                         lines = w.text().count("\n") + 1
-                        need = lines * w.fontMetrics().height() + 8
+                        icon_h = w.iconSize().height() if not w.icon().isNull() else 0
+                        need = lines * w.fontMetrics().height() + icon_h + 8
                         if w.height() < need - 1:
                             clipped.append(f"{win.tabs.tabText(idx)} tile {w.text()[:20]!r} h={w.height()} need={need}")
                     continue

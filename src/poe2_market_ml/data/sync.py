@@ -35,7 +35,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from poe2_market_ml.data.storage import APP_DIR, DB_PATH, MarketDatabase
+from poe2_market_ml.data.storage import APP_DIR, CACHE_DIR, DB_PATH, MarketDatabase
 
 log = logging.getLogger("poe2_market_ml.sync")
 
@@ -223,12 +223,13 @@ def pull_snapshots(local_db: Path = DB_PATH, repo_dir: Path = APP_DIR,
 
 
 @contextmanager
-def _single_instance_lock(repo_dir: Path):
+def _single_instance_lock(lock_dir: Path = CACHE_DIR):
     """Non-blocking lock file: yields True when this process holds it.
 
     Used at startup so a second app instance never merges while the
-    first one is running. The lock file lives under cache/ (gitignored)
-    and is released on exit from the context.
+    first one is running. The lock file lives in the home cache folder
+    (writable even when the install folder is root-owned) and is
+    released on exit from the context.
 
     Cross-platform: ``fcntl.flock`` on POSIX, ``msvcrt.locking`` on
     Windows (``fcntl`` does not exist there — importing it at module
@@ -237,7 +238,7 @@ def _single_instance_lock(repo_dir: Path):
     itself is idempotent and runs in one transaction, so the worst
     case is a wasted second run, not a corrupt database.
     """
-    lock_path = repo_dir / "cache" / "snapshot-sync.lock"
+    lock_path = lock_dir / "snapshot-sync.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     # Binary mode: msvcrt.locking on Windows requires it.
     handle = lock_path.open("w+b")
@@ -299,7 +300,7 @@ def maybe_auto_sync(local_db: Path = DB_PATH, repo_dir: Path = APP_DIR) -> SyncR
     if getattr(sys, "frozen", False):
         return None
     try:
-        with _single_instance_lock(repo_dir) as held:
+        with _single_instance_lock(CACHE_DIR) as held:
             if not held:
                 log.info("snapshot auto-sync skipped: another instance is running")
                 return None
