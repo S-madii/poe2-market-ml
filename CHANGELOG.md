@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.5.1 — 2026-12-20 (unreleased, branch `fix/snapshot-sync-merge`)
+
+Fixes a data-loss risk in the 0.5.0 collector docs: they told the user
+to pull the collected history with `git checkout origin/data/snapshots
+-- market_history.db`. That replaces the whole local database file
+with the runner's copy, which was built from scratch and holds only
+snapshots — the stash, sales ledger, watchlist and settings stored in
+the local DB would be wiped. Nothing in 0.5.0 ever ran that command
+itself; the risk was in the documented step.
+
+- `scripts/pull_snapshots.py` merges instead of replacing: it fetches
+  the `data/snapshots` branch database into a temp file, then copies
+  only price-history rows into the local database — snapshots (one row
+  per item per day, the latest remote row; a day the local DB already
+  has is skipped, so local data always wins) and `backfill_closes`
+  (`INSERT OR IGNORE`, so a local backfill row is never overwritten).
+  Stash, sales ledger, watchlist and every other local table are never
+  touched, and the local database file is never replaced. A second run
+  inserts nothing. `--dry-run` reports what would merge without
+  writing; `--force` merges even if the last sync was under 24h ago.
+- The app merges at startup, at most once a day, before the window
+  loads data. It skips in the packaged build (no git checkout there),
+  when another instance is running, and on any error — startup is
+  never blocked and the app always starts with the local DB. Settings
+  shows the last successful sync time and has a "Sync snapshots now"
+  button that merges on demand.
+- README and the workflow header now point at the merge script and
+  say plainly why a file checkout would wipe stash and ledger. The
+  workflow itself is unchanged: inside the runner, restoring the
+  branch DB into the disposable runner workspace is safe.
+- Tests: 104 pass (was 97): 7 new SnapshotSyncTests (local tables
+  preserved, idempotent, backfill never overwritten, remote DB without
+  a backfill table, corrupt remote rejected, missing branch handled,
+  once-a-day sync state). Smoke: 42 checks, all pass.
+
 ## 0.5.0 — 2026-12-20 (unreleased, branch `upgrade/0.5.0-packaging-one-click-sales`)
 
 Two things from using the app: logging a sale took a trip to the Profit
@@ -87,9 +122,10 @@ model trains on 9 days of prices instead of 2.
   exists, one snapshot is collected, then the DB is force-pushed as a
   single commit to `data/snapshots`. Main's history stays clean. The
   workflow only runs from main, so it starts after this branch merges.
-  Pull the collected DB with `git fetch origin data/snapshots` and
-  `git checkout origin/data/snapshots -- market_history.db` while the
-  app is closed.
+  Pull the collected history with `scripts/pull_snapshots.py` (0.5.1):
+  a plain `git checkout origin/data/snapshots -- market_history.db`
+  would replace the local database file with the runner's copy, which
+  holds only snapshots, and wipe the stash and sales ledger.
 
 ### Tests
 - 97 tests pass (was 79): 5 new OneClickSoldTests (log, partial sale,

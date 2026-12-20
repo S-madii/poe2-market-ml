@@ -5,10 +5,13 @@ name: Hourly price collector
 # is on. The database lives on a separate orphan branch (data/snapshots)
 # as a single commit, so main's history stays clean.
 #
-# To use the collected history on your own machine:
-#   git fetch origin data/snapshots
-#   git checkout origin/data/snapshots -- market_history.db
-# Do that while the app is closed.
+# To use the collected history on your own machine, merge it with
+#   .venv/bin/python scripts/pull_snapshots.py --force
+# (or let the app merge it at startup). Never replace the local
+# database file with the branch copy
+# (git checkout origin/data/snapshots -- market_history.db): the
+# branch database holds only snapshots, so that would wipe the
+# stash, sales ledger, watchlist and settings stored locally.
 
 on:
   schedule:

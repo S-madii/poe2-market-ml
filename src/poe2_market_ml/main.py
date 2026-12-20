@@ -86,7 +86,8 @@ from poe2_market_ml.ui.widgets import (
     liq_color,
     pct_color,
 )
-from poe2_market_ml.worker import BackfillWorker, DataWorker, LoadResult, MLWorker
+from poe2_market_ml.data.sync import maybe_auto_sync
+from poe2_market_ml.worker import BackfillWorker, DataWorker, LoadResult, MLWorker, SnapshotSyncWorker
 
 import sys as _sys
 _sys.path.insert(0, str(APP_DIR / "scripts"))
@@ -221,6 +222,8 @@ class MainWindow(QMainWindow):
         self._ml_worker: MLWorker | None = None
         self._backfill_worker: BackfillWorker | None = None
         self._backfill_seq = 0
+        self._sync_worker: SnapshotSyncWorker | None = None
+        self._sync_seq = 0
         self._ml_training = False
         self._ml_pending = False
         self._ml_pending_items: list = []
@@ -1495,6 +1498,22 @@ class MainWindow(QMainWindow):
         brow.addStretch()
         l.addLayout(brow)
         l.addSpacing(10)
+        l.addWidget(section("Snapshot sync"))
+        l.addWidget(subtle("The hourly GitHub Actions collector saves snapshots to the "
+                           "data/snapshots branch. The app merges those rows into your "
+                           "local database at startup, at most once a day — snapshots and "
+                           "backfill rows only, never your stash, sales ledger, watchlist "
+                           "or settings. A merge never replaces your database file."))
+        self.sync_status = subtle("")
+        l.addWidget(self.sync_status)
+        srow = QHBoxLayout()
+        self.sync_btn = QPushButton("Sync snapshots now")
+        self.sync_btn.setToolTip("Fetch the snapshots branch and merge its price history")
+        self.sync_btn.clicked.connect(self._start_snapshot_sync)
+        srow.addWidget(self.sync_btn)
+        srow.addStretch()
+        l.addLayout(srow)
+        l.addSpacing(10)
         l.addWidget(section("Desktop integration"))
         drow = QHBoxLayout()
         self.menu_btn = ghost("Add to application menu")
@@ -1608,6 +1627,7 @@ class MainWindow(QMainWindow):
             if state is not None:
                 self.adv_split.restoreState(state)
         self.col_status.setText("Status: " + collector.status())
+        self._refresh_sync_status()
         if hasattr(self, "flip_min_profit_s"):
             # Block signals while loading: otherwise setValue fires
             # _save_flip_settings, which would write the spinboxes' initial
@@ -2722,6 +2742,48 @@ class MainWindow(QMainWindow):
         self.backfill_status.setText("Backfill failed — prices are unaffected. See the log for details.")
         log.warning("backfill failed: %s", msg)
 
+    # ------------------------------------------------------------ snapshot sync
+    def _refresh_sync_status(self) -> None:
+        """Settings line showing the last successful snapshot merge."""
+        last = self.db.get_last_snapshot_sync()
+        if last:
+            when = datetime.datetime.fromtimestamp(last).strftime("%Y-%m-%d %H:%M")
+            self.sync_status.setText(f"Last snapshot sync: {when}")
+        else:
+            self.sync_status.setText("Last snapshot sync: never")
+
+    def _start_snapshot_sync(self) -> None:
+        """Manual snapshot merge (0.5.1), on its own thread."""
+        if self._sync_worker and self._sync_worker.isRunning():
+            return
+        self._sync_seq += 1
+        self.sync_btn.setEnabled(False)
+        self.sync_status.setText("Syncing snapshots from GitHub Actions…")
+        self._sync_worker = SnapshotSyncWorker(force=True, seq=self._sync_seq)
+        self._sync_worker.done.connect(self._on_snapshot_sync_done)
+        self._sync_worker.failed.connect(self._on_snapshot_sync_failed)
+        self._sync_worker.start()
+        log.info("snapshot sync #%d started from Settings", self._sync_seq)
+
+    def _on_snapshot_sync_done(self, result) -> None:
+        self.sync_btn.setEnabled(True)
+        if result is None:
+            self.sync_status.setText("Snapshot sync: nothing to merge (no snapshots branch yet).")
+            log.info("snapshot sync done: nothing to merge")
+        else:
+            self._refresh_sync_status()
+            self.statusBar().showMessage(result.summary())
+            log.info("snapshot sync done: %s", result.summary())
+        if self.market:
+            # New history changes what the model can train on.
+            self._start_ml_training(list(self.market.items), self.league)
+
+    def _on_snapshot_sync_failed(self, msg: str) -> None:
+        self.sync_btn.setEnabled(True)
+        self._refresh_sync_status()
+        self.statusBar().showMessage("Snapshot sync failed — your data is unchanged.")
+        log.warning("snapshot sync failed: %s", msg)
+
 
 def main() -> None:
     app = QApplication(sys.argv)
@@ -2729,6 +2791,17 @@ def main() -> None:
     app.setDesktopFileName("poe2-market-advisor")
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(THEME)
+    # 0.5.1: merge the GitHub Actions snapshots branch into the local
+    # DB before the window loads data — at most once a day, skipped in
+    # the packaged build (no git checkout there) and when another
+    # instance is running. Any failure is logged and the app starts
+    # with the local DB; the merge never replaces the local file.
+    try:
+        _sync = maybe_auto_sync()
+        if _sync is not None:
+            log.info("startup snapshot sync: %s", _sync.summary())
+    except Exception:
+        log.exception("startup snapshot sync failed, continuing with local data")
     win = MainWindow()
     desktop_integration.save_icon(app_icon().pixmap(64, 64))
     if not ("--tray" in sys.argv and QSystemTrayIcon.isSystemTrayAvailable()):

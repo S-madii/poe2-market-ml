@@ -248,6 +248,12 @@ def main() -> int:
           hasattr(win, "backfill_btn") and win.backfill_btn.isEnabled()
           and win.backfill_btn.text() == "Backfill history from league launch",
           getattr(win, "backfill_btn", None) and win.backfill_btn.text())
+    # 0.5.1: snapshot sync row in Settings shows the last merge time.
+    check("snapshot sync button and last-sync line exist in Settings",
+          hasattr(win, "sync_btn") and win.sync_btn.text() == "Sync snapshots now"
+          and hasattr(win, "sync_status")
+          and win.sync_status.text().startswith("Last snapshot sync:"),
+          getattr(win, "sync_status", None) and win.sync_status.text())
     league = win.league
     try:
         win.db.add_sale(league, "chaos", "Chaos Orb", "Currency", 10, 14.0, 12.0, sold_at=1700000000)

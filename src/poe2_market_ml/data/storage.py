@@ -258,11 +258,42 @@ class MarketDatabase:
                     qty INTEGER NOT NULL DEFAULT 1,
                     PRIMARY KEY (league, item_id)
                 );
+                -- Snapshot sync state (0.5.1): one row per key, e.g. the
+                -- last successful merge of the GitHub Actions snapshots
+                -- branch. A plain table, not a schema version bump: it
+                -- is created here for new and existing DBs alike.
+                CREATE TABLE IF NOT EXISTS sync_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
             )
             # Migrations run after the v1 tables exist (the v2 unique index
             # on watchlist needs that table to be there first).
             self._migrate(conn)
+
+    # snapshot sync state (0.5.1): when the snapshots branch was last
+    # merged into this DB. Stored in the DB (not QSettings) so the CLI
+    # script and the app share the same once-a-day record.
+    def get_last_snapshot_sync(self) -> int | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM sync_state WHERE key = 'last_snapshot_sync_at'"
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            return int(row[0])
+        except (TypeError, ValueError):
+            return None
+
+    def record_snapshot_sync(self, when: int | None = None) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO sync_state (key, value) VALUES ('last_snapshot_sync_at', ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(when if when is not None else int(time.time())),),
+            )
 
     # cache
     def get_cached(self, league: str, category: str, max_age_seconds: int | None = None) -> dict[str, Any] | None:
