@@ -23,6 +23,11 @@ DEFAULT_LEAGUE = "Conquerors of Wraeclast"
 
 _LEAGUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _'\-]{1,59}$")
 
+# Tab-switch shortcut keys, in tab order (Advisor .. Settings). There
+# are ten tabs, so the tenth (Settings) is Ctrl+0 — "Ctrl+10" is not a
+# valid key sequence and silently bound nothing.
+TAB_SHORTCUT_KEYS = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
+
 
 def validate_league(league: str) -> str:
     """Return a cleaned league name, or raise ValueError with a plain reason."""
@@ -64,10 +69,6 @@ ML_MAX_LOCAL_DAYS = 60
 # closes query buys nothing, so MLWorker skips it entirely.
 MIN_LOCAL_HISTORY_DAYS = 8
 
-# Flip Finder thresholds (0.4.0, configurable in Settings; these are the
-# defaults). A flip must clear all of them to be shown: enough profit in
-# Exalts, enough spread, enough liquidity, and enough daily volume that
-# the prices are real and repeatable — not one thin listing.
 # Flip Finder thresholds (0.4.0, configurable in Settings; these are the
 # defaults). A flip must clear all of them to be shown: enough profit in
 # Exalts, enough spread, enough liquidity, and enough daily volume that
