@@ -27,3 +27,14 @@ poe2_market_ml = ["domain/*.json", "ui/assets/*.svg"]
 # - numpy is used directly by domain/ml_engine.py (declared explicitly now).
 # - QtCharts is imported by ui/widgets.py and ships inside PySide6;
 #   it is not a separate package on PyPI.
+
+# Lint gate (CI "lint" job). Deliberately narrow to start: syntax errors
+# and pyflakes (unused imports/names, undefined names) — the classes of
+# bug that have actually bitten this codebase. Widen gradually (import
+# sorting, pyupgrade) in their own PRs so each diff stays reviewable.
+[tool.ruff]
+target-version = "py311"
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E9", "F"]
