@@ -2,7 +2,7 @@
 
 ## Overview
 
-`poe2-market-ml` is a local-first desktop application structured under `src/poe2_market_ml/` with a strict separation between **data ingestion/persistence (`data/`)**, **domain logic (`domain/`)**, **OS/platform adapters (`platform/`)**, and **Qt presentation (`ui/`, `main.py`)**.
+`poe2-market-ml` is a local-first desktop application structured under `src/poe2_market_ml/` with a separation between **data ingestion/persistence (`data/`)**, **domain logic (`domain/`)**, **OS/platform adapters (`platform/`)**, and **Qt presentation (`ui/`, `main.py`)**.
 
 ```text
 poe.ninja API ─▶ data/fetcher.py ─▶ data/storage.py (SQLite WAL: cache, snapshots, stash,

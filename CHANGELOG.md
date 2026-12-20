@@ -2,15 +2,12 @@
 
 ## 0.4.0 — 2026-12-20 (unreleased, branch `upgrade/0.4.0-profit-flips-farm-smoothness`)
 
-The user asked what I thought of the app, and the honest answer was: the
-core loop is right (live prices, farm/sell advice, stash plan) and the
-data honesty is good, but ML forecasts are the weakest part (currently
-`useful=False` with 2 days of local history), the UI is not smooth
-(tables rebuild on every refresh), and the missing pieces that matter
-most are a realised-profit ledger, better flip finding, and better
-per-act farm advice. This release does all of that. 79 tests pass (was 63).
+Adds a realised-profit ledger, better flip finding, and better per-act
+farm advice. ML forecasts stay info-only: with 2 days of local history
+the model reports `useful=False`. Tables used to rebuild on every
+refresh, so this release also updates them in place. 79 tests pass (was 63).
 
-### Functionality — realised-profit ledger (new, highest value)
+### Functionality — realised-profit ledger
 - New **Profit** tab (before Settings): log a sale — item, qty, price
   sold at (Ex each), cost basis if known, date, notes. Cost is a
   three-way distinction, never guessed: a number (what you paid),
@@ -18,15 +15,15 @@ per-act farm advice. This release does all of that. 79 tests pass (was 63).
 - Shows total realised profit (known-cost sales only), total revenue,
   sales count, profit by category, profit over the last 7 days, and
   profit per item (best first). A sale with unknown cost contributes
-  revenue but its profit cell is blank — never 0.
+  revenue but its profit cell is blank, never 0.
 - Persisted in SQLite: new `sales_ledger` table, schema v2 -> v3
   migration in `_migrate()` (runs in order after the v2 step, so
   existing DBs migrate in place and keep stash/watchlist/settings).
 - CSV/JSON export, delete-selected, and "Log sale from plan" in the
-  Sell plan card: opens Profit with the first plan step pre-filled —
-  the user still confirms price/qty before anything is logged.
+  Sell plan card: opens Profit with the first plan step pre-filled.
+  The user still confirms price/qty before anything is logged.
 
-### Functionality — Flip Finder, ranked honestly
+### Functionality — Flip Finder ranking
 - Flips are now ranked by `Flip.rank_score`: profit × liquidity, with
   gambles (Essence/Soul-Core rerolls, median outcome) halved and
   flips whose estimated Gold fee is huge relative to their Ex profit
@@ -39,15 +36,15 @@ per-act farm advice. This release does all of that. 79 tests pass (was 63).
   thin to estimate, rather than a fake number.
 - Thresholds, configurable in Settings (defaults in config.py):
   profit ≥ 0.5 Ex, spread ≥ 5%, liquidity ≥ 1, volume ≥ 0.01 Divine/day.
-  The defaults are deliberately modest: on live data (2026-12-20) most
+  The defaults are modest: on live data (2026-12-20) most
   recipe flips trade ~0.01–0.5 Divine/day with liquidity 0–5, so a
-  default of liquidity 12 / volume 0.5 would leave the tab permanently
-  empty — only 1 flip clears the defaults today, and the empty state
+  default of liquidity 12 / volume 0.5 would leave the tab empty.
+  Only 1 flip clears the defaults today, and the empty state
   says which thresholds are hiding the rest. Stale prices (older than
   1h, from `MarketData.category_ages`) are demoted in ranking and
   labelled "Stale price — verify in-game", not hidden silently.
 
-### Functionality — farm advice, genuinely per act
+### Functionality — farm advice per act
 - `Recommendation` now carries `where` and `farm_line`:
   "Act 2 (Lv 17–32) · Drop (Act 2+) (estimate)" in the detail panel's
   "Where to get" row, and a one-line ranking explanation in every
@@ -81,13 +78,13 @@ per-act farm advice. This release does all of that. 79 tests pass (was 63).
   the Level spinbox no longer rebuilds the Advisor table on every step.
 - No animations were added (they would slow the app down); polish is
   selection/focus/scroll behaviour only.
-- Two real bugs found while verifying: (1) `_load_settings` set the
+- Two bugs found while verifying: (1) `_load_settings` set the
   flip-threshold spinboxes without blocking signals, so
-  `_save_flip_settings` wrote their initial 0 values into QSettings —
-  now blocked while loading. (2) The Profit tab's content is taller
+  `_save_flip_settings` wrote their initial 0 values into QSettings.
+  Signals are now blocked while loading. (2) The Profit tab's content is taller
   than a 768px window, so its layout crushed the Log-a-sale form rows
-  to 15px tall and the spinbox text rendered as a dotted 1px line —
-  the tab now scrolls like the Settings tab, and the form is split
+  to 15px tall and the spinbox text rendered as a dotted 1px line.
+  The tab now scrolls like the Settings tab, and the form is split
   into two rows.
 
 ### Tests
@@ -102,16 +99,14 @@ per-act farm advice. This release does all of that. 79 tests pass (was 63).
 - `scripts/smoke_layout.py`: ALL CHECKS PASSED, plus new checks for
   the Profit tab (profit/revenue KPIs, blank unknown-cost profit),
   Flip columns + stale demotion, farm explanations, and the ML KPI
-  wording. Screenshots: `docs/screenshots/profit-1366.png`,
-  `docs/screenshots/flips-1366.png` (only 1 flip clears the defaults
-  on live data today — see above).
+  wording. No screenshots are generated; the owner provides real ones.
 
 ## 0.3.3 — 2026-12-20 (unreleased, branch `fix/ml-closes-and-ui-smoothness`)
 
 The 0.3.2 split made the data load fast (0.1s) but the background ML
 step still took 30s: the user's log showed `get_daily_closes(...):
 1224 rows -> 613 items, 1224 points in 29.87s`, while training itself
-was 0.4s. The 30s was the closes query, not the model — and it bought
+was 0.4s. The 30s was the closes query, not the model, and it bought
 nothing, because the user only had 1.5 days of local history and the
 model only uses closes with >= 8 days.
 
@@ -158,7 +153,7 @@ model only uses closes with >= 8 days.
 - Smoke script checks the window actually takes 1366x768, 1280x800
   and 1000x600, the status bar sits at the bottom, the detail buttons
   are reachable by scrolling to the panel bottom, and Settings
-  scrolls; new screenshot `docs/screenshots/advisor-1366x768.png`.
+  scrolls.
 
 ### UI/UX — clipping and smoothness
 - 7d % column: `fmt_pct()` drops the decimal for |v| >= 100
@@ -173,27 +168,28 @@ model only uses closes with >= 8 days.
   double "(estimate)": `act_mapper` already appends it, and the detail
   panel appended it again.
 - Smoke script (`scripts/smoke_layout.py`) now applies the real dark
-  `THEME` — the previous run never did, so its screenshots were light
-  Qt and hid the dark-theme clipping — and checks 7d % fit and detail
+  `THEME`. The previous run never did, so it ran with light Qt and hid
+  the dark-theme clipping. It checks 7d % fit and detail
   values fitting inside the panel at both widths.
 
 ## 0.3.2 — 2026-12-20 (unreleased, branch `fix/ml-train-hang`)
 
-Fixes the pinpointed cause of the stuck-loading report: the user's log
-stopped at `worker #1 training model on 612 items` — fetch finished in
+Fixes the cause of the stuck-loading report: the user's log
+stopped at `worker #1 training model on 612 items`. Fetch finished in
 0.0s, training took 40s+ on their machine (vs ~2s here), so the whole
 load looked stuck even though the UI thread was alive and prices were
-already in hand. It does eventually load; this makes it load at once.
+already in hand. The load does finish eventually; this makes prices
+show at once.
 
 ### Reliability — prices never wait for the model
 - `DataWorker` no longer trains: it fetches and emits done with an
   untrained forecaster, so the 612 cached/live prices show immediately.
   `MLWorker` (new, `worker.py`) trains afterwards on its own thread and
   swaps forecasts in via a second signal when/if it finishes.
-- Training is logged in separable stages — `ml #N … daily closes finished
+- Training is logged in separable stages: `ml #N … daily closes finished
   (items, points, elapsed)` and per-step `train:` lines in
   `ml_engine.py` (series built, samples, each walk-forward fold fit,
-  final fit) — so closes vs. training can never again share one log line.
+  final fit). Closes vs. training can never again share one log line.
 - `get_daily_closes()` logs its own timing/count, and the snapshots table
   gained an expression index `idx_snapshots_daily` on
   `(league, item_id, date(fetched_at))`, which its GROUP BY previously
@@ -240,13 +236,11 @@ already in hand. It does eventually load; this makes it load at once.
   columns fixed, rank delegate shows visual position), and
   `StashSortTests` (Total desc, Item A–Z, Qty/Forecast, entries not
   mutated or mixed).
-- `scripts/smoke_layout.py` (offscreen): all checks pass — market loads
+- `scripts/smoke_layout.py` (offscreen): all checks pass. Market loads
   (612 items, ML trained in ~0.8s here), names fit at 1280x800 (Item
   col 286px) and 1600x900 (518px), sort-by-Signal hint, Details toggle,
   stash Total desc / Item A–Z / Qty edit after sorting updates the
-  right Total, sell plan non-sortable. Screenshots:
-  `docs/screenshots/advisor-1280.png`, `docs/screenshots/advisor-1600.png`
-  (README screenshot refreshed from the 1280px run).
+  right Total, sell plan non-sortable.
 
 ### How to verify (on the reporter's machine)
 - `git checkout fix/ml-train-hang`, then `./run.sh`. Prices should appear
@@ -373,8 +367,7 @@ Full review + upgrade, driven by `docs/REVIEW-2026-12-19.md`. Local branch
 - New design system in `ui/theme.py`: warm charcoal ground, one muted-gold
   accent, serif title only, 14px base text, muted text at ≥ 4.5:1 contrast,
   generous consistent spacing, no emoji icons, no glow.
-- Plain-language error/empty states, a real screenshot in the README
-  (rendered offscreen from live poe.ninja data, 19 Dec 2026).
+- Plain-language error/empty states.
 - Keyboard shortcuts: Ctrl+1..7 tabs, Ctrl+R refresh, Ctrl+E export,
   Ctrl+Q quit (plus existing F5 / Ctrl+F). Accessible names on icon-only
   remove buttons; badge text no smaller than 9pt.

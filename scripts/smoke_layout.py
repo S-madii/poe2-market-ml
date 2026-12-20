@@ -8,7 +8,8 @@ Runs the real MainWindow offscreen (QT_QPA_PLATFORM=offscreen) and checks:
     alphabetical, and editing Qty after sorting updates the right Total.
 
 Usage:  QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/smoke_layout.py
-Screenshots: docs/screenshots/advisor-1280.png, advisor-1600.png
+No image files are written: the checks assert geometry and text fit
+directly. Screenshots are provided by the owner, not generated here.
 Exit code 0 = all checks passed.
 """
 from __future__ import annotations
@@ -29,8 +30,6 @@ from poe2_market_ml.main import MainWindow
 from poe2_market_ml.ui.theme import THEME
 
 ROOT = Path(__file__).resolve().parents[1]
-SHOTS = ROOT / "docs" / "screenshots"
-SHOTS.mkdir(parents=True, exist_ok=True)
 
 failures: list[str] = []
 
@@ -54,9 +53,9 @@ def wait_for(cond, timeout: float = 30.0, label: str = "") -> bool:
 
 def main() -> int:
     app = QApplication(sys.argv)
-    # 0.3.3: the previous smoke run never applied the theme, so its
-    # screenshots were light/default Qt — which hid the dark-theme
-    # clipping in the detail panel. Real runs apply THEME in main().
+    # 0.3.3: the previous smoke run never applied the theme, so it ran
+    # with light/default Qt, which hid the dark-theme clipping in the
+    # detail panel. Real runs apply THEME in main().
     app.setStyleSheet(THEME)
     win = MainWindow()
     win.show()
@@ -107,8 +106,6 @@ def main() -> int:
                 unreachable.append(b.text())
         check(f"detail buttons reachable by scrolling at {width}x{height}",
               not unreachable, f"unreachable={unreachable} scroll_max={bar.maximum()}")
-        if (width, height) == (1366, 768):
-            win.grab().save(str(SHOTS / "advisor-1366x768.png"))
     # Settings tab must scroll too (its content is ~780px tall).
     # 0.4.0: Profit tab is 6, Settings is 7.
     win.tabs.setCurrentIndex(7)
@@ -125,12 +122,11 @@ def main() -> int:
     # --- Advisor layout at two widths -------------------------------------
     win.tabs.setCurrentIndex(0)
     QApplication.processEvents()
-    for width, height, shot in ((1280, 800, "advisor-1280.png"), (1600, 900, "advisor-1600.png")):
+    for width, height in ((1280, 800), (1600, 900)):
         win.resize(width, height)
         QApplication.processEvents()
         time.sleep(0.4)
         QApplication.processEvents()
-        win.grab().save(str(SHOTS / shot))
         col_w = win.adv_view.columnWidth(1)
         fm = win.adv_view.fontMetrics()
         truncated = []
@@ -141,7 +137,7 @@ def main() -> int:
             if fm.horizontalAdvance(name) + 34 > col_w:
                 truncated.append(name)
         check(f"advisor names fit at {width}x{height}",
-              not truncated, f"item col={col_w}px truncated={truncated} shot={shot}")
+              not truncated, f"item col={col_w}px truncated={truncated}")
         # 0.3.3: 7d % values like "+1106.0%" truncated to "+1106...." in
         # the 68px column. fmt_pct now drops the decimal for |v| >= 100
         # and the column is 78px — every visible value must fit whole.

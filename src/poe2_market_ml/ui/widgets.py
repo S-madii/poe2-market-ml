@@ -201,11 +201,11 @@ class SparklineDelegate(QStyledItemDelegate):
 class RankDelegate(QStyledItemDelegate):
     """Shows the row's position in the *current sort* (1 = top row shown).
 
-    The stored rank (score order) is still what sorting uses — the proxy
-    sorts on SORT_ROLE, which this delegate does not touch — but displaying
-    the stored rank after sorting by another column looked broken: FAST SELL
-    rows first with ranks 11, 12, 13, 23, 27 … out of order. Position in
-    the list you are looking at is what "#" should mean.
+    The stored rank (score order) is still what sorting uses. The proxy
+    sorts on SORT_ROLE, which this delegate does not touch. Displaying
+    the stored rank after sorting by another column put FAST SELL
+    rows first with ranks 11, 12, 13, 23, 27 … out of order, so "#"
+    shows position in the list you are looking at instead.
     """
 
     def display_text(self, index) -> str:

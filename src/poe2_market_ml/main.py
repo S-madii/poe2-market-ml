@@ -134,8 +134,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("PoE 2 Market & Farm Advisor")
         self.setWindowIcon(app_icon())
         # 0.3.3: the window used to start at 1380x860 with a layout-driven
-        # minimum of ~1198x1039 — the detail panel alone needed ~695px
-        # tall — so on a 1366x768 / 1280x800 screen it opened taller than
+        # minimum of ~1198x1039. The detail panel alone needed ~695px
+        # tall, so on a 1366x768 / 1280x800 screen it opened taller than
         # the screen, the status bar and the detail panel's chart/buttons
         # were off-screen, and Qt refused to shrink the window below its
         # minimum. Start at a size that fits the available screen, with an
@@ -261,8 +261,7 @@ class MainWindow(QMainWindow):
         t = QLabel("PoE 2 Market & Farm Advisor")
         t.setObjectName("Title")
         titles.addWidget(t)
-        # 0.4.0: ML is secondary — the subtitle no longer sells forecasts
-        # as a headline feature. They are info only until proven useful.
+        # 0.4.0: ML is secondary. Forecasts are info only until proven useful.
         self.subtitle = subtle("poe.ninja live exchange · forecasts are info only, never a prediction", wrap=False)
         titles.addWidget(self.subtitle)
         h.addLayout(titles)
@@ -1098,8 +1097,8 @@ class MainWindow(QMainWindow):
 
         left, l = card()
         l.addWidget(section("Log a sale"))
-        l.addWidget(subtle("Record what you actually sold it for. Cost is what you paid — "
-                           "leave “Cost unknown” ticked if you farmed it and don't know, "
+        l.addWidget(subtle("Record what you sold it for. Cost is what you paid. "
+                           "Leave “Cost unknown” ticked if you farmed it and don't know, "
                            "or set cost to 0 if it was free."))
         # Two rows: one row squeezed every field until the text elided
         # to dots at ~1000px window width. Row 1 is the money, row 2 is
@@ -1744,7 +1743,7 @@ class MainWindow(QMainWindow):
         # Data banner: say plainly what the user is looking at.
         parts = []
         if res.market.rates_from_fallback:
-            parts.append("Warning: live Exalted/Chaos rates were unavailable — prices use fallback rates and forecast signals are off.")
+            parts.append("Warning: live Exalted/Chaos rates were unavailable. Prices use fallback rates and forecast signals are off.")
         if res.market.errors:
             parts.append(f"{len(res.market.errors)} categor{'y' if len(res.market.errors) == 1 else 'ies'} had problems: "
                          + "; ".join(res.market.errors[:3]))
@@ -2017,7 +2016,7 @@ class MainWindow(QMainWindow):
         useful = self.forecaster.report.useful
         text = (f"Best things to farm & sell at <b>{self.act_combo.currentText()}</b>, ranked by value × liquidity × "
                 f"how realistic they are to find at your level (hover a row for the breakdown). "
-                + ("Forecasts are active, info only." if useful else "Forecast column is info only, not a prediction — rankings do not use it."))
+                + ("Forecasts are active, info only." if useful else "Forecast column is info only. Rankings do not use it."))
         section, order = self.adv_view.horizontalHeader().sortIndicatorSection(), self.adv_view.horizontalHeader().sortIndicatorOrder()
         if section != 0:
             title = self.adv_model.cols[section].title
@@ -2365,8 +2364,8 @@ class MainWindow(QMainWindow):
         self.flip_empty.setText(
             "" if rows else
             f"No flips clear your thresholds (profit ≥ {mn_profit:g} Ex, spread ≥ {mn_roi:g}%, "
-            f"liquidity ≥ {mn_liq:g}, volume ≥ {mn_vol:g} Divine/day) — the market is efficient at the moment, "
-            "or prices are stale. Lower a threshold in Settings to see more.")
+            f"liquidity ≥ {mn_liq:g}, volume ≥ {mn_vol:g} Divine/day). "
+            "Lower a threshold in Settings to see more.")
 
     def _set_flip_rows(self, rows: list[dict]) -> None:
         """Set flip rows, preserving scroll position (see RowModel.update_rows)."""
