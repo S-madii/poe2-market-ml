@@ -275,6 +275,21 @@ def main() -> int:
               f"db_qty={db_qty} total_cell={total_text!r} row={ex_row}")
         # Sell plan must stay in sell order, not sortable.
         check("sell plan stays non-sortable", not win.plan_view.isSortingEnabled())
+        # 0.7.2: stash Qty/Keep spin-box step arrows must be visible.
+        # The theme styled the buttons without arrow images, so they
+        # rendered as blank dark bars. Count gold chevron pixels in
+        # the button strip of both spin boxes.
+        def gold_arrow_pixels(widget):
+            img = widget.grab().toImage()
+            return sum(
+                1 for x in range(max(0, img.width() - 20), img.width())
+                for y in range(img.height())
+                if (c := img.pixelColor(x, y)).red() > 150
+                and c.green() > 110 and c.blue() < 110)
+        keep_w = win.stash_table.cellWidget(ex_row, 2)
+        check("stash Qty/Keep spin-box arrows are visible",
+              gold_arrow_pixels(qty_w) > 4 and gold_arrow_pixels(keep_w) > 4,
+              f"qty_gold={gold_arrow_pixels(qty_w)} keep_gold={gold_arrow_pixels(keep_w)}")
     finally:
         for iid, _name, _qty, _keep in seed:
             win.db.delete_stash(league, iid)

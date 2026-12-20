@@ -316,6 +316,7 @@ def rank_for_stage(
     category_filter: str = "All",
     search: str = "",
     keep_by_item: dict[str, int] | None = None,
+    include_item_id: str | None = None,
 ) -> list[Recommendation]:
     # 0.5.2: item id -> keep_qty for items the player marked Keep in
     # the stash. Single source of truth is the stash table; this is
@@ -333,10 +334,16 @@ def rank_for_stage(
             continue
         if q and q not in it.name.lower():
             continue
-        if it.item_id == "exalted" and target_currency == "Exalted Orb":
+        # include_item_id: an item the user explicitly opened (Market
+        # Map tile click) always gets a row, even when it cannot drop
+        # at their stage yet (farm_weight 0, e.g. Perfect orbs at
+        # Lv 55) or is the goal currency (Exalted Orb). Category and
+        # search filters above still apply; the caller clears those.
+        forced = it.item_id == include_item_id
+        if it.item_id == "exalted" and target_currency == "Exalted Orb" and not forced:
             continue
         prof = evaluate_for_stage(it, act_label, player_level)
-        if prof.farm_weight <= 0:
+        if prof.farm_weight <= 0 and not forced:
             continue
         liq = liquidity_score(it, max_log_vol)
         # 0.4.0: the ranking must not depend on a forecast being useful.

@@ -91,7 +91,12 @@ def _to_float(value: Any) -> float:
         return 0.0
 
 
-def _http_client(transport: httpx.BaseTransport | None = None) -> httpx.Client:
+def _proxy_from_env() -> str | None:
+    return os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or None
+
+
+def _http_client(transport: httpx.BaseTransport | None = None,
+                 force_ipv4: bool = False) -> httpx.Client:
     """Build the httpx client with two environment fixes.
 
     1. httpx's own environment-proxy parsing chokes on bracketed IPv6
@@ -101,8 +106,16 @@ def _http_client(transport: httpx.BaseTransport | None = None) -> httpx.Client:
     2. Verification uses the system CA store (``ssl.create_default_context``)
        instead of certifi, so corporate / egress proxies whose CA is
        installed system-wide are trusted, as they are by curl and browsers.
+
+    force_ipv4 binds the socket to 0.0.0.0, so DNS answers are only
+    used over IPv4. It is the fallback for machines where poe.ninja
+    resolves to IPv6 addresses but the IPv6 route is broken (curl's
+    happy-eyeballs masks that; httpx does not). A configured proxy is
+    passed to the transport, so the fallback still goes through it —
+    local_address then applies to the connection to the proxy, and
+    the proxy resolves poe.ninja itself.
     """
-    if transport is not None:
+    if transport is not None and not force_ipv4:
         # Tests / offline use: a mock transport must see the real request,
         # not a proxy-wrapped one.
         return httpx.Client(
@@ -111,16 +124,46 @@ def _http_client(transport: httpx.BaseTransport | None = None) -> httpx.Client:
             transport=transport,
             follow_redirects=True,
         )
-    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or None
+    if force_ipv4:
+        if transport is None:
+            transport = httpx.HTTPTransport(
+                local_address="0.0.0.0",
+                verify=ssl.create_default_context(),
+                proxy=_proxy_from_env(),
+                trust_env=False,
+            )
+        return httpx.Client(
+            timeout=REQUEST_TIMEOUT,
+            headers={"User-Agent": USER_AGENT},
+            transport=transport,
+            follow_redirects=True,
+            trust_env=False,
+        )
     return httpx.Client(
         timeout=REQUEST_TIMEOUT,
         headers={"User-Agent": USER_AGENT},
         transport=transport,
         follow_redirects=True,
-        proxy=proxy,
+        proxy=_proxy_from_env(),
         trust_env=False,
         verify=ssl.create_default_context(),
     )
+
+
+def _describe_error(exc: BaseException) -> str:
+    """Full exception detail for the log: type, message, cause chain.
+
+    The user-facing error stays short ("Currency: ConnectError"), but
+    that alone is not diagnosable — the log needs the errno / DNS /
+    TLS detail underneath it."""
+    parts = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        parts.append(f"{type(current).__name__}: {current}")
+        current = current.__cause__ or current.__context__
+    return " <- ".join(parts)
 
 
 def _retry_delay(attempt: int, resp: httpx.Response | None) -> float:
@@ -265,16 +308,34 @@ class PoeNinjaFetcher:
         transport: httpx.BaseTransport | None = None,
         max_workers: int = MAX_WORKERS,
         sleep: Callable[[float], None] = time.sleep,
+        ipv4_transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.db = db
         self._transport = transport
+        self._ipv4_transport = ipv4_transport
         self._max_workers = max(1, max_workers)
         self._sleep = sleep
 
+    def _can_ipv4_fallback(self) -> bool:
+        # Production (no injected transport) builds a real IPv4
+        # transport on demand. Tests inject ipv4_transport to observe
+        # the fallback; a mock primary transport with no IPv4 mock
+        # must never fall back to the real network.
+        return self._ipv4_transport is not None or self._transport is None
+
     def _request(self, client: httpx.Client, league: str, category: str) -> tuple[dict[str, Any] | None, str | None]:
-        """GET one category with retry + exponential backoff on transient failures. Returns (payload, error)."""
+        """GET one category with retry + exponential backoff on transient failures. Returns (payload, error).
+
+        A connect-phase failure (ConnectError / ConnectTimeout) gets
+        one retry over forced IPv4 before the normal retries run out:
+        poe.ninja can resolve to IPv6-only answers on a machine whose
+        IPv6 route is broken, and then every category fails the same
+        way while curl (happy-eyeballs) works. HTTP error responses
+        do not trigger the fallback — the connection clearly worked.
+        """
         params = {"league": league, "type": category}
         err = f"{category}: unknown error"
+        tried_ipv4 = False
         for attempt in range(MAX_ATTEMPTS):
             resp: httpx.Response | None = None
             try:
@@ -286,11 +347,50 @@ class PoeNinjaFetcher:
                     return None, err
             except ValueError:  # bad JSON - retrying will not help
                 return None, f"{category}: invalid JSON"
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                err = f"{category}: {type(exc).__name__}"
+                log.warning("fetch failed: %s (attempt %d/%d): %s",
+                            category, attempt + 1, MAX_ATTEMPTS, _describe_error(exc))
+                if not tried_ipv4 and self._can_ipv4_fallback():
+                    tried_ipv4 = True
+                    payload, ipv4_err, give_up = self._request_ipv4(league, category)
+                    if payload is not None:
+                        return payload, None
+                    if ipv4_err:
+                        err = ipv4_err
+                    if give_up:
+                        return None, err
             except httpx.HTTPError as exc:  # network down, DNS, timeout ...
                 err = f"{category}: {type(exc).__name__}"
+                log.warning("fetch failed: %s (attempt %d/%d): %s",
+                            category, attempt + 1, MAX_ATTEMPTS, _describe_error(exc))
             if attempt < MAX_ATTEMPTS - 1:
                 self._sleep(_retry_delay(attempt, resp))
         return None, err
+
+    def _request_ipv4(self, league: str, category: str) -> tuple[dict[str, Any] | None, str | None, bool]:
+        """One GET over forced IPv4. Returns (payload, error, give_up).
+
+        give_up is True when IPv4 also fails to connect — retrying the
+        original route after that only burns the connect timeout
+        again. A retryable HTTP status over IPv4 is not give_up: the
+        normal retry loop continues."""
+        params = {"league": league, "type": category}
+        try:
+            with _http_client(self._ipv4_transport, force_ipv4=True) as client:
+                resp = client.get(BASE_URL, params=params)
+        except ValueError:
+            return None, f"{category}: invalid JSON", True
+        except httpx.HTTPError as exc:
+            log.warning("fetch failed over IPv4: %s: %s", category, _describe_error(exc))
+            return None, f"{category}: {type(exc).__name__}", True
+        if resp.status_code == 200:
+            try:
+                return resp.json(), None, False
+            except ValueError:
+                return None, f"{category}: invalid JSON", True
+        err = f"{category}: HTTP {resp.status_code}"
+        return None, err, resp.status_code not in RETRYABLE_STATUS
 
     def fetch_all(self, league: str = DEFAULT_LEAGUE, force_refresh: bool = False, cache_only: bool = False) -> MarketData:
         """cache_only=True: return whatever is cached (any age) instantly; only hits the network if nothing is cached."""
