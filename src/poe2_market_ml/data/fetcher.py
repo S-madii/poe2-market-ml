@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 import httpx
 
+from poe2_market_ml.certs import ensure_bundled_ca_bundle
 from poe2_market_ml.config import DEFAULT_LEAGUE
 from poe2_market_ml.data.storage import MarketDatabase
 
@@ -107,6 +108,14 @@ def _http_client(transport: httpx.BaseTransport | None = None,
        instead of certifi, so corporate / egress proxies whose CA is
        installed system-wide are trusted, as they are by curl and browsers.
 
+    3. The Linux release is built on Ubuntu, so the bundled OpenSSL
+       looks for Ubuntu's CA cert path and TLS fails on other distros
+       (Arch: SSLCertVerificationError on every request). Before
+       building the client, point SSL_CERT_FILE at the certifi bundle
+       shipped inside the app — unless the user set their own — so
+       this covers the collector and any other entry point, not just
+       the GUI startup in main.py.
+
     force_ipv4 binds the socket to 0.0.0.0, so DNS answers are only
     used over IPv4. It is the fallback for machines where poe.ninja
     resolves to IPv6 addresses but the IPv6 route is broken (curl's
@@ -115,6 +124,7 @@ def _http_client(transport: httpx.BaseTransport | None = None,
     local_address then applies to the connection to the proxy, and
     the proxy resolves poe.ninja itself.
     """
+    ensure_bundled_ca_bundle()
     if transport is not None and not force_ipv4:
         # Tests / offline use: a mock transport must see the real request,
         # not a proxy-wrapped one.

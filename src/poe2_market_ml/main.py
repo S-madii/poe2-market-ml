@@ -114,6 +114,16 @@ import collector
 
 log = setup_logging()
 
+# 0.7.3: the Linux release is built on Ubuntu, so the bundled OpenSSL
+# looks for Ubuntu's CA cert path and TLS fails on other distros
+# (Arch: SSLCertVerificationError on every request). Point
+# SSL_CERT_FILE at the certifi bundle shipped inside the app, unless
+# the user set their own. Runs here, at import, so it is in place
+# before any worker thread or fetcher can open a TLS connection.
+from poe2_market_ml.certs import ensure_bundled_ca_bundle
+
+ensure_bundled_ca_bundle()
+
 # Stash table columns (must match _build_stash_tab header order):
 # 0 Item / 1 Qty / 2 Keep / 3 Each (Ex) / 4 Total (Ex) / 5 Forecast / 6 remove.
 STASH_SORT_COLUMNS = ("Item", "Qty", "Keep", "Each (Ex)", "Total (Ex)", "Forecast")
@@ -3708,6 +3718,7 @@ class MainWindow(QMainWindow):
 
 
 def main() -> None:
+    ensure_bundled_ca_bundle()
     app = QApplication(sys.argv)
     app.setApplicationName("PoE 2 Market Advisor")
     app.setDesktopFileName("poe2-market-advisor")
