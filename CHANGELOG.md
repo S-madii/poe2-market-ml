@@ -18,6 +18,13 @@ Exiled Exchange 2-style features, as a desktop app — no in-game overlay, no ga
 - XP tracker (manual) in the same tab: type your level and XP % as shown in-game and log it; with two or more entries it shows levels gained and levels per hour. One entry cannot show a gain, and XP going backwards reports nothing.
 - Deliberately not built: an in-game overlay (the app is a desktop companion, not an overlay), OCR mode, and automatic XP tracking (both would need game-memory reading or screen reading).
 - Tests: 130 pass (was 116): 14 new price-check / exchange / map / XP tests. Smoke: 48 checks, all pass.
+## Unreleased (branch `fix/ci-311-qthread-abort`)
+
+CI fix, no version bump: the app behaviour is unchanged except that quitting while a background load, training run, backfill or sync is still going no longer risks aborting the process.
+
+- CI run 50565731324 (merge of PR #19) failed on Python 3.11 after all 116 tests passed: "QThread: Destroyed while thread '' is still running", exit 134. No test failed. MainWindow starts a real DataWorker thread in `__init__`, and the window tests closed it with `win.close()`, which only posts a close event — the window was garbage-collected, with its still-running worker, before the event was delivered, so closeEvent's waits never ran.
+- `MainWindow._stop_workers()` waits for every background thread (data, ML, backfill, sync) and reports whether all of them finished; it also sets a shutdown flag so a worker's queued done signal cannot start a fresh MLWorker on a window being torn down. `closeEvent` uses it, and if a worker is still running after the waits it hides the window and closes again once the workers finish, instead of destroying a running thread. The window tests stop the workers explicitly before closing.
+- Tests: 120 pass (was 116): 4 new WorkerTeardownTests. Full suite run 3 times, exit 0 each time, no "QThread: Destroyed" message. Smoke: all checks pass.
 
 ## Unreleased (branch `ci/windows-release-build`)
 

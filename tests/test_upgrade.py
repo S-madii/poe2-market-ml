@@ -658,6 +658,21 @@ class WindowFitTests(unittest.TestCase):
         QApplication.processEvents()
         return app, win
 
+    def _close_window(self, win):
+        """Stop the window's background threads before it can be destroyed.
+
+        CI run 50565731324 (Python 3.11): win.close() only posts a close
+        event, and the window — with its still-running DataWorker/MLWorker —
+        was garbage-collected before the event was delivered, so closeEvent's
+        waits never ran and Qt aborted the process ("QThread: Destroyed
+        while thread '' is still running", exit 134) after all 116 tests
+        had passed. Stopping the threads first removes the race.
+        """
+        from PySide6.QtWidgets import QApplication
+        self.assertTrue(win._stop_workers())
+        win.close()
+        QApplication.processEvents()
+
     def test_window_shrinks_to_1000x600_and_fits_1366x768(self):
         from PySide6.QtWidgets import QApplication
         app, win = self._window()
@@ -671,7 +686,7 @@ class WindowFitTests(unittest.TestCase):
                 self.assertLessEqual(win.statusBar().geometry().bottom(), win.height(),
                                      "status bar below the window bottom")
         finally:
-            win.close()
+            self._close_window(win)
 
     def test_detail_buttons_reachable_by_scrolling_at_1366x768(self):
         from PySide6.QtCore import QPoint
@@ -707,7 +722,7 @@ class WindowFitTests(unittest.TestCase):
                 self.assertLessEqual(p.y() + b.height(), vp.height(),
                                      f"{b.text()} still below the fold after scrolling")
         finally:
-            win.close()
+            self._close_window(win)
 
     def test_settings_tab_scrolls(self):
         from PySide6.QtWidgets import QApplication, QScrollArea
@@ -721,7 +736,121 @@ class WindowFitTests(unittest.TestCase):
             self.assertGreater(tab.verticalScrollBar().maximum(), 0,
                                "settings content (~780px) must scroll at 768px height")
         finally:
+            self._close_window(win)
+
+
+class WorkerTeardownTests(unittest.TestCase):
+    """CI run 50565731324 (Python 3.11): all 116 tests passed, then the
+    process aborted with "QThread: Destroyed while thread '' is still
+    running" (exit 134). MainWindow starts a real DataWorker thread in
+    __init__; win.close() only posts a close event, so a window dropped
+    while its worker is still running is destroyed mid-thread.
+    _stop_workers must finish the threads before the window can be
+    destroyed, and closeEvent must defer the close instead of destroying
+    a window whose thread is still running.
+    """
+
+    def _window_with_slow_fetch(self, delay=2.0, market=None):
+        import time as _time
+        from unittest import mock
+        from PySide6.QtWidgets import QApplication
+        from poe2_market_ml.data.fetcher import MarketData
+        from poe2_market_ml.main import MainWindow
+        app = QApplication.instance() or QApplication([])
+        if market is None:
+            market = MarketData(items=[], rates={}, from_network=False, errors=[])
+        fake = mock.Mock()
+
+        def slow_fetch(*a, **k):
+            _time.sleep(delay)
+            return market
+
+        fake.fetch_all.side_effect = slow_fetch
+        patcher = mock.patch("poe2_market_ml.worker.PoeNinjaFetcher", return_value=fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # No cached fallback: without this the window's load can succeed
+        # from the real cache on this machine and start ML training on
+        # hundreds of items, which makes these tests slow and flaky.
+        fallback = mock.patch("poe2_market_ml.worker.load_cached_market", return_value=None)
+        fallback.start()
+        self.addCleanup(fallback.stop)
+        win = MainWindow()
+        win.show()
+        QApplication.processEvents()
+        return app, win
+
+    def test_stop_workers_waits_for_running_data_worker(self):
+        from PySide6.QtWidgets import QApplication
+        app, win = self._window_with_slow_fetch(delay=2.0)
+        try:
+            self.assertTrue(win.worker.isRunning())
+            self.assertTrue(win._stop_workers())
+            self.assertFalse(win.worker.isRunning())
+        finally:
+            win._stop_workers()
             win.close()
+            QApplication.processEvents()
+
+    def test_stop_workers_reports_a_worker_it_could_not_stop(self):
+        from PySide6.QtWidgets import QApplication
+        app, win = self._window_with_slow_fetch(delay=5.0)
+        try:
+            self.assertTrue(win.worker.isRunning())
+            self.assertFalse(win._stop_workers(timeout_ms=50))
+            self.assertTrue(win.worker.isRunning())
+        finally:
+            win._stop_workers()
+            win.close()
+            QApplication.processEvents()
+
+    def test_close_waits_for_worker_instead_of_destroying_it(self):
+        import time as _time
+        from PySide6.QtWidgets import QApplication
+        app, win = self._window_with_slow_fetch(delay=2.0)
+        try:
+            self.assertTrue(win.worker.isRunning())
+            win.close()
+            QApplication.processEvents()
+            # closeEvent waited for the worker instead of destroying the
+            # window mid-thread: the window is closed and no thread runs.
+            self.assertFalse(win.isVisible())
+            deadline = _time.monotonic() + 10.0
+            while win.worker.isRunning() and _time.monotonic() < deadline:
+                QApplication.processEvents()
+                _time.sleep(0.05)
+            QApplication.processEvents()
+            self.assertFalse(win.worker.isRunning())
+        finally:
+            win._stop_workers()
+            win.close()
+            QApplication.processEvents()
+
+    def test_no_ml_worker_starts_after_stop_workers(self):
+        """The data worker's done signal is queued: it can be delivered
+        after _stop_workers() returns. Teardown must not start a fresh
+        MLWorker on a window about to be destroyed."""
+        from PySide6.QtWidgets import QApplication
+        from poe2_market_ml.data.fetcher import MarketData, compute_rates
+        rates, _fb, _live = compute_rates({
+            "lines": [{"id": "exalted", "primaryValue": 0.004},
+                      {"id": "chaos", "primaryValue": 0.048}], "items": []})
+        items = [_item(f"i{i}", f"Item {i}", "Currency", 1.0 + i, vol=5.0 + i,
+                       spark=[float(x) for x in range(10)]) for i in range(3)]
+        market = MarketData(items=items, rates=rates, from_network=False, errors=[])
+        app, win = self._window_with_slow_fetch(delay=0.5, market=market)
+        try:
+            self.assertTrue(win.worker.isRunning())
+            self.assertTrue(win._stop_workers())
+            self.assertFalse(win.worker.isRunning())
+            # Deliver the queued done signal now: _on_loaded runs, and it
+            # must not start ML training on a window being torn down.
+            QApplication.processEvents()
+            self.assertTrue(win._ml_worker is None or not win._ml_worker.isRunning())
+        finally:
+            win._stop_workers()
+            win.close()
+            QApplication.processEvents()
 
 
 class ClosesPerformanceTests(unittest.TestCase):
