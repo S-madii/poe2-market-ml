@@ -108,7 +108,7 @@ jobs:
           Compress-Archive -Path dist\poe2-market-advisor `
             -DestinationPath poe2-market-advisor-${{ steps.names.outputs.tag }}-windows.zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: poe2-market-advisor-${{ steps.names.outputs.tag }}-windows
           path: poe2-market-advisor-${{ steps.names.outputs.tag }}-windows.zip
