@@ -1,8 +1,17 @@
-"""SQLite persistence: API cache, price snapshots, stash, watchlist."""
+"""SQLite persistence: API cache, price snapshots, stash, watchlist.
+
+Writable data lives in the user's home folder, not next to the binary
+(0.7.1): the packaged install goes to /opt via ``sudo cp -r``, so the
+install folder is root-owned and a normal user cannot write there —
+the app crashed on startup creating ``cache/logs``. The install
+folder is now read-only data only (binary, libraries, shipped icon).
+"""
 from __future__ import annotations
 
 import json
 import logging
+import os
+import shutil
 import sqlite3
 import time
 from collections import defaultdict
@@ -13,8 +22,95 @@ from typing import Any, Iterable, Iterator, Mapping
 
 log = logging.getLogger("poe2_market_ml.storage")
 
+# Install folder: where this file lives (repo root in dev, the bundle
+# folder in a PyInstaller build). Read-only at runtime — never written.
 APP_DIR = Path(__file__).resolve().parents[3]
-DB_PATH = APP_DIR / "market_history.db"
+INSTALL_DIR = APP_DIR
+
+
+def _home_dir(env_name: str, default: Path) -> Path:
+    """One XDG base dir: the env var when it is set and absolute, else the default under $HOME."""
+    raw = os.environ.get(env_name, "").strip()
+    if raw:
+        candidate = Path(raw)
+        if candidate.is_absolute():
+            return candidate
+    return Path.home() / default
+
+
+def user_data_dir() -> Path:
+    """Where the database lives: $POE2_DATA_DIR, else $XDG_DATA_HOME, else ~/.local/share."""
+    override = os.environ.get("POE2_DATA_DIR", "").strip()
+    if override:
+        return Path(override)
+    return _home_dir("XDG_DATA_HOME", Path(".local") / "share") / "poe2-market-ml"
+
+
+def user_cache_dir() -> Path:
+    """Where logs and the icon cache live: $POE2_CACHE_DIR, else $XDG_CACHE_HOME, else ~/.cache."""
+    override = os.environ.get("POE2_CACHE_DIR", "").strip()
+    if override:
+        return Path(override)
+    return _home_dir("XDG_CACHE_HOME", Path(".cache")) / "poe2-market-ml"
+
+
+DATA_DIR = user_data_dir()
+CACHE_DIR = user_cache_dir()
+DB_PATH = DATA_DIR / "market_history.db"
+LOG_DIR = CACHE_DIR / "logs"
+ICON_DIR = CACHE_DIR / "icons"
+# Where the database lived before 0.7.1: next to the binary (repo root
+# in dev, the bundle folder in a packaged install).
+LEGACY_DB_PATH = INSTALL_DIR / "market_history.db"
+
+
+def ensure_user_data_dirs() -> None:
+    """Create the home data/cache folders. Never touches the install folder."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def migrate_legacy_database(new_path: Path = DB_PATH,
+                            legacy_path: Path = LEGACY_DB_PATH) -> bool:
+    """Copy a database from its old next-to-the-binary location to the new home location.
+
+    Runs only when the new location has no usable database yet: if the
+    new file already exists and is non-empty, the new one wins and the
+    old file is left alone. The old file is copied, never moved or
+    deleted, so running twice changes nothing and a failed copy leaves
+    the old database intact. Uses SQLite's backup API, so a database
+    in WAL mode is copied consistently (its -wal sidecar included).
+    Returns True when a database was copied.
+    """
+    try:
+        if new_path.resolve() == legacy_path.resolve():
+            return False
+    except OSError:
+        pass
+    if not legacy_path.is_file() or legacy_path.stat().st_size == 0:
+        return False
+    if new_path.is_file() and new_path.stat().st_size > 0:
+        return False
+    new_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        src = sqlite3.connect(f"file:{legacy_path}?mode=ro", uri=True, timeout=15)
+        try:
+            dst = sqlite3.connect(new_path, timeout=15)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+    except sqlite3.Error:
+        log.warning("legacy database copy failed, falling back to a plain file copy: %s", legacy_path)
+        try:
+            shutil.copyfile(legacy_path, new_path)
+        except OSError:
+            log.exception("could not migrate legacy database from %s", legacy_path)
+            return False
+    log.info("migrated database from %s to %s", legacy_path, new_path)
+    return True
 
 CACHE_TTL_SECONDS = 20 * 60
 SNAPSHOT_MIN_INTERVAL = 10 * 60
@@ -53,7 +149,12 @@ class ShoppingEntry:
 
 class MarketDatabase:
     def __init__(self, db_path: Path = DB_PATH, cache_ttl: int = CACHE_TTL_SECONDS) -> None:
-        self.db_path = db_path
+        self.db_path = Path(db_path)
+        if self.db_path == DB_PATH:
+            # First run after the 0.7.1 move: copy the old next-to-the-
+            # binary database into the home folder (copy, never move).
+            migrate_legacy_database()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.cache_ttl = cache_ttl
         self._init_db()
         if not self.integrity_check():

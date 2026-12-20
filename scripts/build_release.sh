@@ -8,17 +8,17 @@
 #         dist/poe2-market-advisor.desktop               (menu entry, copy to
 #                                                          ~/.local/share/applications/)
 #
-# Why onedir, not onefile: the app resolves its data folder from
+# Why onedir, not onefile: the install folder is still resolved from
 # src/poe2_market_ml/data/storage.py as APP_DIR =
-# Path(__file__).parents[3]. In a onefile bundle __file__ lives under the
-# temp extraction dir (sys._MEIPASS), so market_history.db, stash and the
-# sales ledger would be created in a fresh temp dir on every launch and
-# thrown away on exit. In an onedir bundle __file__ is
+# Path(__file__).parents[3], and the legacy-database migration looks
+# for an old market_history.db there. In a onefile bundle __file__
+# lives under the temp extraction dir (sys._MEIPASS), so a database a
+# user copied next to the binary would never be found and migrated.
+# In an onedir bundle __file__ is
 # <bundle>/_internal/poe2_market_ml/data/storage.py, so APP_DIR is the
-# bundle folder itself — the DB, cache and logs live next to the binary,
-# persist across launches, and a user can copy their existing
-# market_history.db into the release folder. No source change needed and
-# dev behaviour (APP_DIR = repo root) is untouched.
+# bundle folder itself. Since 0.7.1 writable data lives in the home
+# folder (~/.local/share/poe2-market-ml, ~/.cache/poe2-market-ml), so
+# a root-owned /opt install launches fine as a normal user.
 #
 # The script exits non-zero on build or smoke-test failure.
 set -euo pipefail
@@ -51,13 +51,16 @@ BUILD_SECS=$(( $(date +%s) - START ))
 BIN="$DIST/$APP"
 [ -x "$BIN" ] || { echo "BUILD FAILED: $BIN not produced" >&2; exit 1; }
 
-# Ship the in-app icon (drawn by the app itself, cache/app_icon.png) next to
-# the binary so the desktop file's Icon= path exists before the first run.
-# The app re-saves the same icon there on launch.
-if [ -f "$ROOT/cache/app_icon.png" ]; then
-    mkdir -p "$DIST/cache"
-    cp "$ROOT/cache/app_icon.png" "$DIST/cache/app_icon.png"
-fi
+# Ship the in-app icon next to the binary so the desktop file's Icon=
+# path exists before the first run. It is a read-only asset in the
+# bundle; the copy the app saves itself goes to the home cache folder.
+for icon_src in "$HOME/.cache/poe2-market-ml/app_icon.png" "$ROOT/cache/app_icon.png"; do
+    if [ -f "$icon_src" ]; then
+        mkdir -p "$DIST/cache"
+        cp "$icon_src" "$DIST/cache/app_icon.png"
+        break
+    fi
+done
 # Ship the menu entry with the release folder.
 cp "$ROOT/packaging/$APP.desktop" "$ROOT/dist/$APP.desktop"
 
@@ -80,14 +83,17 @@ cp -r "$DIST" "$SMOKE_DIR/app"
 cp "$REAL_DB" "$SMOKE_DIR/app/market_history.db"
 # The copied DB is ~1.5 MB and holds 12 cached categories from the last
 # fetch; the app's first load is cache-only, so no network is needed to
-# prove cached prices load.
+# prove cached prices load. It sits in the old next-to-the-binary
+# location, so the run also exercises the 0.7.1 migration into the
+# home data folder — pointed at a temp dir here, never the real home.
 
-SMOKE_LOG="$SMOKE_DIR/app/cache/logs/poe2-market-ml.log"
+SMOKE_LOG="$SMOKE_DIR/xdg-cache/poe2-market-ml/logs/poe2-market-ml.log"
 cd "$SMOKE_DIR/app"
 # The app is a GUI that runs until closed: timeout(124) is the expected
 # outcome. We judge success from the log, not the exit code.
 set +e
-QT_QPA_PLATFORM=offscreen timeout 120 "./$APP" >"$SMOKE_DIR/stdout.log" 2>&1
+XDG_DATA_HOME="$SMOKE_DIR/xdg-data" XDG_CACHE_HOME="$SMOKE_DIR/xdg-cache" \
+    QT_QPA_PLATFORM=offscreen timeout 120 "./$APP" >"$SMOKE_DIR/stdout.log" 2>&1
 RC=$?
 set -e
 cd "$ROOT"
@@ -122,6 +128,9 @@ if grep -q "database failed integrity check" "$SMOKE_LOG"; then
     exit 1
 fi
 
-echo "Smoke test passed: $APP started offscreen, cache-only load finished ($ITEMS), no tracebacks."
+[ -f "$SMOKE_DIR/xdg-data/poe2-market-ml/market_history.db" ] || {
+    echo "SMOKE FAILED: database was not migrated to the home data folder" >&2; exit 1; }
+
+echo "Smoke test passed: $APP started offscreen, cache-only load finished ($ITEMS), database migrated to the home data folder, no tracebacks."
 echo "  smoke log: $SMOKE_LOG (deleted with $SMOKE_DIR on exit)"
 echo "Release ready: $DIST"

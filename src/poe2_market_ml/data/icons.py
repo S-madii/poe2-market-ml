@@ -15,11 +15,11 @@ from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 from poe2_market_ml.config import ICON_ALLOWED_HOSTS, ICON_CACHE_MAX_BYTES, MAX_ICON_BYTES
-from poe2_market_ml.data.storage import APP_DIR
+from poe2_market_ml.data.storage import CACHE_DIR
 
 log = logging.getLogger("poe2_market_ml.icons")
 
-ICON_DIR = APP_DIR / "cache" / "icons"
+ICON_DIR = CACHE_DIR / "icons"
 
 
 def prune_icon_cache(max_bytes: int = ICON_CACHE_MAX_BYTES) -> int:

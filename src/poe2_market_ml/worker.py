@@ -5,7 +5,7 @@ never blocks on poe.ninja or scikit-learn. The worker reports a full
 traceback on failure (logged), not just a one-line message.
 
 Stuck-loading fix (0.3.1): every stage is logged with elapsed time, so a
-load that never reports back can be located from cache/logs/poe2-market-ml.log
+load that never reports back can be located from ~/.cache/poe2-market-ml/logs/poe2-market-ml.log
 instead of leaving only the "migrated database schema" line. A fresh fetch
 that returns 0 items falls back to usable cached data instead of failing
 with an empty UI, and the worker never emits nothing: it emits done or

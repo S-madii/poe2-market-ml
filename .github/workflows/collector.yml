@@ -50,6 +50,12 @@ jobs:
           ls -la market_history.db 2>/dev/null || echo "No previous database, starting fresh."
 
       - name: Collect one snapshot
+        # 0.7.1: the app keeps its database in the home folder by
+        # default, but this runner publishes market_history.db from
+        # the repo root — point the data dir at the checkout so the
+        # restored database is the one collected into and published.
+        env:
+          POE2_DATA_DIR: ${{ github.workspace }}
         run: python scripts/collector.py --league "Conquerors of Wraeclast"
 
       - name: Publish database to data/snapshots

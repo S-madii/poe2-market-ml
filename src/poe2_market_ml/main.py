@@ -87,7 +87,7 @@ from poe2_market_ml.domain.planner import GOLD_FEE_NOTE, Flip, SellStep, check_w
 from poe2_market_ml.domain.pricecheck import check_price, exchange_ratios, search_maps
 from poe2_market_ml.domain.xp_tracker import XpEntry, validate_entry, xp_summary
 from poe2_market_ml.platform.clipboard_watch import parse_item_text
-from poe2_market_ml.data.storage import APP_DIR, CACHE_TTL_SECONDS, MarketDatabase
+from poe2_market_ml.data.storage import APP_DIR, CACHE_TTL_SECONDS, DATA_DIR, MarketDatabase
 from poe2_market_ml.platform import desktop_integration
 from poe2_market_ml.ui.tabs import card, ghost, make_view, notify_send, section, set_empty_hint, subtle
 from poe2_market_ml.ui.theme import GOLD, GREEN, MUTED, RED
@@ -216,6 +216,7 @@ class MainWindow(QMainWindow):
         except Exception:
             log.exception("snapshot pruning failed on startup")
         self.icons = IconCache(self)
+        self.icons.icon_ready.connect(self._on_icon_ready)
         self._last_forced_refresh = 0.0
         self._last_item_names: list[str] = []
         self._built_tabs: set[int] = set()
@@ -670,6 +671,9 @@ class MainWindow(QMainWindow):
         mhead = QHBoxLayout()
         mhead.addWidget(section("Movers — liquid items, 24h change"))
         mhead.addStretch()
+        self.movers_trend_icon = QLabel()
+        self.movers_trend_icon.setFixedSize(20, 20)
+        mhead.addWidget(self.movers_trend_icon)
         self.movers_trend = subtle("", wrap=False)
         mhead.addWidget(self.movers_trend)
         m.addLayout(mhead)
@@ -678,15 +682,26 @@ class MainWindow(QMainWindow):
         grid.setVerticalSpacing(4)
         grid.addWidget(subtle("Rising", wrap=False), 0, 0)
         grid.addWidget(subtle("Falling", wrap=False), 1, 0)
-        self.movers_rising: list[QLabel] = []
-        self.movers_falling: list[QLabel] = []
+        # Each mover cell is an orb icon next to its name/price text,
+        # using the same icon cache as the Advisor table.
+        self.movers_rising: list[tuple[QLabel, QLabel]] = []
+        self.movers_falling: list[tuple[QLabel, QLabel]] = []
+        self._movers_items: tuple[list, list] = ([], [])
         for i in range(5):
             for row, lst in ((0, self.movers_rising), (1, self.movers_falling)):
-                cell = QLabel("—")
-                cell.setObjectName("Small")
-                cell.setWordWrap(True)
+                cell = QWidget()
+                cell_lay = QHBoxLayout(cell)
+                cell_lay.setContentsMargins(0, 0, 0, 0)
+                cell_lay.setSpacing(6)
+                icon = QLabel()
+                icon.setFixedSize(24, 24)
+                text = QLabel("—")
+                text.setObjectName("Small")
+                text.setWordWrap(True)
+                cell_lay.addWidget(icon)
+                cell_lay.addWidget(text, stretch=1)
                 grid.addWidget(cell, row, i + 1)
-                lst.append(cell)
+                lst.append((icon, text))
         for c in range(1, 6):
             grid.setColumnStretch(c, 1)
         m.addLayout(grid)
@@ -1762,18 +1777,77 @@ class MainWindow(QMainWindow):
         self.mm_cat.setCurrentText("Currency")
         self.mm_cat.currentTextChanged.connect(self.refresh_marketmap)
         bar.addWidget(self.mm_cat)
-        bar.addWidget(subtle("Tile size is 24h traded volume; colour is the 7d price change "
-                             "(green up, red down). Click a tile to open the item in the Advisor."), stretch=1)
+        bar.addWidget(subtle("Click a tile to open the item in the Advisor."), stretch=1)
         lay.addLayout(bar)
+        self.mm_header = section("")
+        lay.addWidget(self.mm_header)
         self.mm_view = TreemapView()
         lay.addWidget(self.mm_view, stretch=1)
+        # Legend: colour scale capped at +/-15%, dark grey for items
+        # with no change data, hatched for the grouped smaller items.
+        legend = QHBoxLayout()
+        legend.setSpacing(6)
+        legend.addWidget(subtle("-15%", wrap=False))
+        scale = QLabel()
+        scale.setFixedSize(180, 10)
+        scale.setStyleSheet(
+            "background: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+            "stop:0 #8f2d2d, stop:0.5 #6f665b, stop:1 #1f9d55); border-radius: 2px;")
+        legend.addWidget(scale)
+        legend.addWidget(subtle("+15%", wrap=False))
+        no_data = QLabel("■")
+        no_data.setStyleSheet("color: #3a3835;")
+        legend.addWidget(no_data)
+        legend.addWidget(subtle("no change data", wrap=False))
+        legend.addWidget(subtle("▨", wrap=False))
+        legend.addWidget(subtle("smaller items", wrap=False))
+        legend.addStretch()
+        lay.addLayout(legend)
+        lay.addWidget(subtle(
+            "Tile size: log-scaled 24h volume from poe.ninja; colour: "
+            "7d change capped at ±15%. Top 24 by volume; the rest are grouped."))
         return w
 
     def refresh_marketmap(self, *_):
         if not self.market or not hasattr(self, "mm_view"):
             return
-        tiles = treemap_tiles(self.market.items, self.mm_cat.currentText())
-        self.mm_view.set_tiles(tiles, self._open_marketmap_item)
+        category = self.mm_cat.currentText()
+        tiles = treemap_tiles(self.market.items, category)
+        self.mm_view.set_tiles(tiles, self._open_marketmap_item, self.icons.get)
+        # Group header: the selected category's share of all traded
+        # volume. The map itself stays single-category — the app's
+        # categories have no sub-groups to draw headers for.
+        total_vol = sum(it.volume_divine for it in self.market.items)
+        cat_vol = sum(it.volume_divine for it in self.market.items
+                      if it.category == category)
+        share = (100.0 * cat_vol / total_vol) if total_vol > 0 else 0.0
+        self.mm_header.setText(f"{category.upper()}  {share:.1f}% of traded volume")
+
+    def _on_icon_ready(self, _url: str) -> None:
+        """An orb icon finished downloading: fill it into the Movers
+        cells and the Market Map tiles. Cheap — only existing widgets
+        get their pixmap/icon set, nothing is rebuilt."""
+        if hasattr(self, "movers_rising"):
+            self._refresh_mover_icons()
+        if hasattr(self, "mm_view"):
+            self.mm_view.refresh_icons()
+
+    def _set_icon_label(self, label: QLabel, item, size: int = 24) -> None:
+        icon = self.icons.get(item.image_url) if item is not None and item.image_url else None
+        if icon is not None and not icon.isNull():
+            label.setPixmap(icon.pixmap(size, size))
+        else:
+            label.clear()
+
+    def _refresh_mover_icons(self) -> None:
+        rising, falling = getattr(self, "_movers_items", ([], []))
+        for cells, items in ((self.movers_rising, rising),
+                             (self.movers_falling, falling)):
+            for i, (icon_label, _text) in enumerate(cells):
+                self._set_icon_label(icon_label, items[i] if i < len(items) else None)
+        if hasattr(self, "movers_trend_icon"):
+            self._set_icon_label(self.movers_trend_icon,
+                                 rising[0] if rising else None, size=20)
 
     def _open_marketmap_item(self, item_id: str) -> None:
         it = self.by_id.get(item_id)
@@ -1995,7 +2069,7 @@ class MainWindow(QMainWindow):
         diag_row.addStretch()
         l.addLayout(diag_row)
         l.addSpacing(10)
-        l.addWidget(subtle(f"Data folder: {APP_DIR}"))
+        l.addWidget(subtle(f"Data folder: {DATA_DIR}"))
         l.addStretch()
         lay.addWidget(left, stretch=1)
 
@@ -2211,7 +2285,8 @@ class MainWindow(QMainWindow):
         QApplication.quit()
 
     def _copy_diagnostics(self) -> None:
-        from poe2_market_ml.config import APP_VERSION, LOG_DIR_NAME, LOG_FILE_NAME
+        from poe2_market_ml.config import APP_VERSION, LOG_FILE_NAME
+        from poe2_market_ml.data.storage import LOG_DIR
 
         lines = [
             f"poe2-market-ml {APP_VERSION}",
@@ -2220,7 +2295,7 @@ class MainWindow(QMainWindow):
             f"Rates live: {self.market.rates_live if self.market else '—'}",
             f"Errors: {self.market.errors if self.market else '—'}",
         ]
-        log_path = APP_DIR / LOG_DIR_NAME / LOG_FILE_NAME
+        log_path = LOG_DIR / LOG_FILE_NAME
         if log_path.exists():
             try:
                 tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
@@ -2301,14 +2376,14 @@ class MainWindow(QMainWindow):
         elapsed = time.monotonic() - self._load_started_at
         log.warning("load #%d timed out after %.0fs with no result — worker may be stuck "
                     "(fetch / SQLite lock); model training runs separately now and cannot "
-                    "block a load. Check the last 'worker #' lines in cache/logs/poe2-market-ml.log",
+                    "block a load. Check the last 'worker #' lines in ~/.cache/poe2-market-ml/logs/poe2-market-ml.log",
                     self._load_seq, elapsed)
         self._load_timed_out = True
         self.refresh_btn.setEnabled(True)
         self.refresh_btn.setText("Refresh")
         self._show_banner(f"Still loading after {WORKER_TIMEOUT_SECONDS}s — the price load seems stuck. "
                           "Try Refresh; if it stays stuck, restart the app and paste the last "
-                          "'worker #' lines from cache/logs/poe2-market-ml.log.")
+                          "'worker #' lines from ~/.cache/poe2-market-ml/logs/poe2-market-ml.log.")
         self.statusBar().showMessage(f"Load timed out after {WORKER_TIMEOUT_SECONDS}s — try Refresh.")
 
     def _show_banner(self, text: str, show_retry: bool = True) -> None:
@@ -2759,13 +2834,15 @@ class MainWindow(QMainWindow):
         if not self.market or not hasattr(self, "movers_rising"):
             return
         rising, falling, hidden = liquid_movers(self.market.items)
+        self._movers_items = (rising, falling)
         for cells, items in ((self.movers_rising, rising), (self.movers_falling, falling)):
-            for i, cell in enumerate(cells):
+            for i, (_icon, cell) in enumerate(cells):
                 if i < len(items):
                     it = items[i]
                     cell.setText(f"{it.name}\n{fmt_ex(it.exalt_value)} Ex ({change_24h(it.sparkline):+.1f}%)")
                 else:
                     cell.setText("—")
+        self._refresh_mover_icons()
         if hasattr(self, "movers_trend"):
             if rising:
                 top = rising[0]

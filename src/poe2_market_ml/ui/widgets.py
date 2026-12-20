@@ -16,8 +16,8 @@ from PySide6.QtCharts import (
     QValueAxis,
 )
 from PySide6.QtCore import (QAbstractTableModel, QDateTime, QEvent, QMargins, QModelIndex, QObject, QPointF, QRectF,
-                            QSortFilterProxyModel, Qt)
-from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
+                            QSortFilterProxyModel, QSize, Qt)
+from PySide6.QtGui import QFontMetrics, QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QStyle,
     QStyledItemDelegate,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -557,22 +558,50 @@ def liq_color(v: Any) -> str | None:
 
 
 # ------------------------------------------------------------------- treemap
+class _TreemapTileButton(QToolButton):
+    """One market-map tile. The grouped smaller-items tile is hatched;
+    every other tile is a plain colour-scale fill."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.hatched = False
+        self.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        self.setAutoRaise(False)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if not self.hatched:
+            return
+        painter = QPainter(self)
+        painter.setClipRect(self.rect().adjusted(1, 1, -1, -1))
+        painter.setPen(QPen(QColor("#8a7f6a"), 1))
+        step = 9
+        # Diagonal hatch. Tile count is small (25), so this is cheap
+        # even while the window is being resized.
+        for x in range(-self.height(), self.width(), step):
+            painter.drawLine(x, self.height(), x + self.height(), 0)
+        painter.end()
+
+
 class TreemapView(QWidget):
-    """A treemap of buttons: each tile's area is proportional to its
-    item's 24h volume, tiles fill the whole view with no overlap and no
-    gap (a 2px inset on each tile leaves the thin dark gaps between
-    them). Text is elided to the tile it sits in — a small tile shows a
-    shortened name, never text drawn outside its bounds. The layout is
-    recomputed on every resize, so it holds at 1000x600 and 1280x760."""
+    """A treemap of tile buttons: each tile's area is proportional to
+    its item's log 24h volume (see domain/marketmap), tiles fill the
+    whole view with no overlap, and a 2px inset leaves thin dark gaps.
+    Each tile shows the orb icon centred above the name where it fits;
+    text is elided to the tile it sits in, never drawn outside its
+    bounds. The layout is recomputed on every resize, so it holds at
+    1000x600 and 1280x760 and while dragging between them."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.tiles: list = []
         self._on_open: Callable[[str], None] | None = None
-        self._buttons: list[QPushButton] = []
-        self.setMinimumSize(600, 300)
+        self._icon_getter: Callable[[str], QIcon | None] | None = None
+        self._buttons: list[_TreemapTileButton] = []
+        self.setMinimumSize(480, 170)
 
-    def set_tiles(self, tiles: list, on_open: Callable[[str], None]) -> None:
+    def set_tiles(self, tiles: list, on_open: Callable[[str], None],
+                  icon_getter: Callable[[str], QIcon | None] | None = None) -> None:
         from poe2_market_ml.domain.marketmap import tile_color
 
         # Buttons are reused, not deleted and recreated: deleteLater only
@@ -581,30 +610,81 @@ class TreemapView(QWidget):
         # ones. Unused pool buttons are hidden.
         self.tiles = list(tiles)
         self._on_open = on_open
+        self._icon_getter = icon_getter
         while len(self._buttons) < len(self.tiles):
-            btn = QPushButton(self)
+            btn = _TreemapTileButton(self)
             btn.clicked.connect(self._on_tile_clicked)
             self._buttons.append(btn)
         for i, tile in enumerate(self.tiles):
             btn = self._buttons[i]
-            btn.setProperty("item_id", tile.item.item_id)
-            btn.setStyleSheet(
-                f"QPushButton {{ background-color: {tile_color(tile.change_7d)}; color: #fffdf7; "
-                f"border: none; border-radius: 4px; padding: 4px; font-weight: 700; text-align: center; }}"
-            )
-            btn.setToolTip(f"{tile.item.name} — {fmt_ex(tile.item.exalt_value)} Ex, "
-                           f"{tile.item.volume_divine:,.0f} Divine traded in 24h, "
-                           f"7d change {tile.change_7d:+.1f}%")
+            btn.hatched = bool(getattr(tile, "is_group", False))
+            btn.setProperty("item_id", tile.item.item_id if tile.item else "")
+            btn.tile_color = tile_color(tile.change_7d, grouped=btn.hatched)
+            self._style_tile(btn, 13)
+            if tile.item is None:
+                btn.setToolTip(
+                    f"Smaller items — {tile.grouped_count} items grouped, "
+                    f"{tile.grouped_volume:,.0f} Divine traded in 24h combined")
+            elif tile.change_7d is None:
+                btn.setToolTip(f"{tile.item.name} — {fmt_ex(tile.item.exalt_value)} Ex, "
+                               f"{tile.item.volume_divine:,.0f} Divine traded in 24h, "
+                               f"no 7d change data")
+            else:
+                btn.setToolTip(f"{tile.item.name} — {fmt_ex(tile.item.exalt_value)} Ex, "
+                               f"{tile.item.volume_divine:,.0f} Divine traded in 24h, "
+                               f"7d change {tile.change_7d:+.1f}%")
             btn.show()
         for btn in self._buttons[len(self.tiles):]:
             btn.hide()
             btn.setGeometry(0, 0, 0, 0)
         self._relayout()
 
+    @staticmethod
+    def _style_tile(btn: _TreemapTileButton, font_px: int) -> None:
+        # Font size goes in the stylesheet: the app theme sets a
+        # global 14px font that overrides setFont(), which stopped
+        # small tiles shrinking their text to fit.
+        btn.setStyleSheet(
+            f"QToolButton {{ background-color: {getattr(btn, 'tile_color', '#3a3835')}; "
+            f"color: #fffdf7; border: none; border-radius: 2px; padding: 3px; "
+            f"font-size: {font_px}px; font-weight: 700; text-align: center; }}"
+        )
+
+    def refresh_icons(self) -> None:
+        """Re-apply orb icons. Called when the icon cache reports a new
+        icon, so tiles fill in as icons arrive without rebuilding."""
+        for tile, btn in zip(self.tiles, self._buttons):
+            if btn.isVisible():
+                self._apply_icon(btn, tile, btn.width(), btn.height())
+
+    def _apply_icon(self, btn: _TreemapTileButton, tile, w: int, h: int) -> int:
+        """Set the tile's orb icon for its current size. Returns the
+        icon height in px (0 when no icon fits or none is cached)."""
+        if tile.item is None or self._icon_getter is None or not tile.item.image_url:
+            btn.setIcon(QIcon())
+            return 0
+        # Icon only where it leaves room for name + price + % below
+        # it. At 1000x600 a tile row is ~65px tall; an icon there
+        # would push the price line out, so small tiles keep the
+        # three text lines and drop the icon.
+        if w < 64 or h < 88:
+            btn.setIcon(QIcon())
+            return 0
+        icon = self._icon_getter(tile.item.image_url)
+        if icon is None or icon.isNull():
+            btn.setIcon(QIcon())
+            return 0
+        size = 40 if h >= 118 and w >= 110 else 28
+        btn.setIcon(icon)
+        btn.setIconSize(QSize(size, size))
+        return size
+
     def _on_tile_clicked(self) -> None:
         btn = self.sender()
         if btn is not None and self._on_open is not None:
-            self._on_open(str(btn.property("item_id")))
+            item_id = str(btn.property("item_id") or "")
+            if item_id:
+                self._on_open(item_id)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -622,29 +702,51 @@ class TreemapView(QWidget):
             btn.setGeometry(int(x) + 1, int(y) + 1, max(4, int(w) - 2), max(4, int(h) - 2))
             self._label_button(btn, tile, int(w) - 2, int(h) - 2)
 
-    def _label_button(self, btn: QPushButton, tile, w: int, h: int) -> None:
-        name = tile.item.name
-        price = f"{fmt_ex(tile.item.exalt_value)} Ex"
-        pct = f"{tile.change_7d:+.1f}%"
-        if h < 22:
+    def _label_button(self, btn: _TreemapTileButton, tile, w: int, h: int) -> None:
+        if h < 22 or w < 34:
             # Too small for any text: a bare coloured tile, with the
-            # name and price in the tooltip. Text would clip otherwise.
+            # details in the tooltip. Text would clip otherwise.
+            btn.setIcon(QIcon())
             btn.setText("")
             return
+        icon_h = self._apply_icon(btn, tile, w, h)
+        # Text space left under the icon (plus the button padding).
+        text_h = h - (icon_h + 4 if icon_h else 0)
+        if tile.item is None:
+            name = "Other"
+            lines = [name, f"{tile.grouped_count} items",
+                     f"{tile.grouped_volume:,.0f} Div"]
+            pct = None
+        else:
+            name = tile.item.name
+            price = f"{fmt_ex(tile.item.exalt_value)} Ex"
+            pct = "no data" if tile.change_7d is None else f"{tile.change_7d:+.1f}%"
+            lines = [name, price, pct]
         # Line counts are gated on the button's own measured font
         # heights, not guesses: a tile shows only as many lines as fit
-        # inside it with the button padding. A 3-line tile at 1000x600
-        # was showing its % line half-clipped before this.
-        btn.setFont(self._sized_font(13))
-        if w >= 110 and h >= 3 * btn.fontMetrics().height() + 8:
-            btn.setText(f"{btn.fontMetrics().elidedText(name, Qt.ElideRight, max(10, w - 8))}\n{price}\n{pct}")
+        # inside it with the icon and padding.
+        fm = QFontMetrics(self._sized_font(13))
+        if w >= 104 and text_h >= 3 * fm.height() + 4:
+            self._style_tile(btn, 13)
+            shown = [fm.elidedText(lines[0], Qt.ElideRight, max(10, w - 8)),
+                     lines[1], lines[2]]
+            btn.setText("\n".join(shown))
             return
-        btn.setFont(self._sized_font(11))
-        if w >= 60 and h >= 2 * btn.fontMetrics().height() + 8:
-            btn.setText(f"{btn.fontMetrics().elidedText(name, Qt.ElideRight, max(10, w - 8))}\n{pct}")
+        fm = QFontMetrics(self._sized_font(11))
+        if w >= 72 and text_h >= 3 * fm.height() + 4:
+            self._style_tile(btn, 11)
+            shown = [fm.elidedText(lines[0], Qt.ElideRight, max(10, w - 8)),
+                     lines[1], lines[2]]
+            btn.setText("\n".join(shown))
             return
-        btn.setFont(self._sized_font(10))
-        btn.setText(btn.fontMetrics().elidedText(name, Qt.ElideRight, max(10, w - 8)))
+        if w >= 58 and text_h >= 2 * fm.height() + 4:
+            self._style_tile(btn, 11)
+            second = lines[2] if pct is not None else lines[1]
+            btn.setText(f"{fm.elidedText(name, Qt.ElideRight, max(10, w - 8))}\n{second}")
+            return
+        self._style_tile(btn, 10)
+        fm = QFontMetrics(self._sized_font(10))
+        btn.setText(fm.elidedText(name, Qt.ElideRight, max(10, w - 8)))
 
     @staticmethod
     def _sized_font(px: int) -> QFont:
@@ -652,3 +754,4 @@ class TreemapView(QWidget):
         f.setPixelSize(px)
         f.setBold(True)
         return f
+

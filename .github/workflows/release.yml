@@ -65,6 +65,8 @@ jobs:
         # in the checkout, so the first load is cache-only with 0 items and
         # the live poe.ninja refresh follows). Passes when the app stays
         # running, a load finishes, and the log has no traceback.
+        # 0.7.1: the log lives in the user's home cache folder, not next
+        # to the exe, so the smoke check reads it from there.
         shell: pwsh
         run: |
           $smoke = Join-Path $env:TEMP "poe2-smoke"
@@ -72,7 +74,7 @@ jobs:
           Copy-Item -Recurse dist\poe2-market-advisor $smoke
           $exe = Join-Path $smoke "poe2-market-advisor.exe"
           $proc = Start-Process -FilePath $exe -PassThru
-          $log = Join-Path $smoke "cache\logs\poe2-market-ml.log"
+          $log = Join-Path $env:USERPROFILE ".cache\poe2-market-ml\logs\poe2-market-ml.log"
           $deadline = (Get-Date).AddSeconds(180)
           $done = $false
           while ((Get-Date) -lt $deadline) {
