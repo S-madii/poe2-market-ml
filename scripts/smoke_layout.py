@@ -244,6 +244,10 @@ def main() -> int:
     win.tabs.setCurrentIndex(6)
     QApplication.processEvents()
     check("profit tab exists", win.tabs.tabText(6) == "Profit", win.tabs.tabText(6))
+    check("backfill button exists in Settings and is enabled",
+          hasattr(win, "backfill_btn") and win.backfill_btn.isEnabled()
+          and win.backfill_btn.text() == "Backfill history from league launch",
+          getattr(win, "backfill_btn", None) and win.backfill_btn.text())
     league = win.league
     try:
         win.db.add_sale(league, "chaos", "Chaos Orb", "Currency", 10, 14.0, 12.0, sold_at=1700000000)
@@ -264,6 +268,54 @@ def main() -> int:
     finally:
         for sale in win.db.get_sales(league):
             win.db.delete_sale(sale.sale_id)
+        win.refresh_ledger()
+
+    # --- One-click Sold (0.5.0) -------------------------------------------
+    # Seed a sellable stash, check the plan step is selectable and the
+    # Sold/Undo buttons exist, then exercise the domain flow the button
+    # calls (the dialog itself is a manual confirm step, so it is not
+    # auto-accepted here — the domain tests cover log/undo in full).
+    win.tabs.setCurrentIndex(1)
+    QApplication.processEvents()
+    try:
+        win.db.upsert_stash(league, "chaos", "Chaos Orb", 4, 0)
+        win.refresh_stash()
+        win.refresh_plan()
+        QApplication.processEvents()
+        check("sell plan has a step for the seeded stash",
+              win.plan_model.rowCount() >= 1, f"rows={win.plan_model.rowCount()}")
+        win.plan_view.selectRow(0)
+        QApplication.processEvents()
+        step = win._selected_plan_step()
+        check("selected plan step is readable for Sold",
+              step is not None and step.item.name == "Chaos Orb",
+              f"step={getattr(step, 'item', None)}")
+        from poe2_market_ml.domain.ledger import log_plan_sale, undo_sale
+        step_qty = step.qty
+        sale = log_plan_sale(win.db, league, step, step.qty, 14.0)
+        win.refresh_stash()
+        win.refresh_plan()
+        win.refresh_ledger()
+        QApplication.processEvents()
+        # The sold step is gone; any plan left is smaller than the step
+        # sold (goal 50 Ex at ~14 Ex each makes the step all 4 units,
+        # so the plan is usually empty after this sale).
+        remaining = [r["qty"] for r in win.plan_model.rows]
+        check("Sold flow logs the sale and shrinks the plan step",
+              len(win.db.get_sales(league)) == 1 and sum(remaining) < step_qty,
+              f"sales={len(win.db.get_sales(league))} step_qty={step_qty} plan_qtys={remaining}")
+        win._last_sale = sale
+        win._undo_last_sale()
+        QApplication.processEvents()
+        check("Undo restores the stash and the plan step",
+              win.db.get_sales(league) == [] and win.plan_model.rowCount() >= 1,
+              f"sales={len(win.db.get_sales(league))} plan_rows={win.plan_model.rowCount()}")
+    finally:
+        for sale in win.db.get_sales(league):
+            win.db.delete_sale(sale.sale_id)
+        win.db.delete_stash(league, "chaos")
+        win.refresh_stash()
+        win.refresh_plan()
         win.refresh_ledger()
 
     # --- Flip Finder (0.4.0) ----------------------------------------------

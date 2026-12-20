@@ -5,6 +5,7 @@ fallback-rate flagging, league validation, ML confidence / noise gate,
 gold-fee labelling, alert history, snapshot retention, net worth, export,
 drop-rules validation and corrupt-cache handling.
 """
+import os
 import sys
 import tempfile
 import unittest
@@ -1029,6 +1030,277 @@ class InPlaceUpdateTests(unittest.TestCase):
         m.set_rows([{"name": "A", "ex": 1.0}])
         self.assertFalse(m.update_rows([{"name": "A", "ex": 1.0}, {"name": "C", "ex": 3.0}]))
         self.assertFalse(m.update_rows([{"name": "B", "ex": 1.0}]))
+
+
+class OneClickSoldTests(unittest.TestCase):
+    """0.5.0: Sold from the sell plan — log, reduce stash, undo."""
+
+    def _setup(self):
+        from poe2_market_ml.domain.planner import plan_sales
+        db = _db()
+        db.upsert_stash("L", "chaos", "Chaos Orb", 5, 1)  # 5 owned, 1 kept -> 4 sellable
+        items = {"chaos": _item("chaos", "Chaos Orb", "Currency", 14.0)}
+        plan = plan_sales(db.get_stash("L"), items, PriceForecaster(), 100.0)
+        self.assertEqual(len(plan.steps), 1)
+        return db, plan.steps[0]
+
+    def test_sold_logs_sale_reduces_stash_and_drops_step(self):
+        from poe2_market_ml.domain.ledger import log_plan_sale
+        from poe2_market_ml.domain.planner import plan_sales
+        db, step = self._setup()
+        sale = log_plan_sale(db, "L", step, 4, 14.0)
+        self.assertEqual(sale.qty, 4)
+        self.assertIsNone(sale.cost_each_ex)  # unknown cost, never invented
+        self.assertIsNone(sale.profit_ex)
+        self.assertEqual(len(db.get_sales("L")), 1)
+        stash = db.get_stash("L")
+        self.assertEqual(stash[0].qty, 1)  # only the kept unit is left
+        self.assertEqual(stash[0].keep_qty, 1)
+        items = {"chaos": _item("chaos", "Chaos Orb", "Currency", 14.0)}
+        self.assertEqual(plan_sales(db.get_stash("L"), items, PriceForecaster(), 100.0).steps, [])
+
+    def test_partial_sale_shrinks_step(self):
+        from poe2_market_ml.domain.ledger import log_plan_sale
+        from poe2_market_ml.domain.planner import plan_sales
+        db, step = self._setup()
+        log_plan_sale(db, "L", step, 2, 13.5)
+        items = {"chaos": _item("chaos", "Chaos Orb", "Currency", 14.0)}
+        steps = plan_sales(db.get_stash("L"), items, PriceForecaster(), 100.0).steps
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0].qty, 2)
+        self.assertEqual(db.get_stash("L")[0].qty, 3)
+
+    def test_oversell_raises_and_stash_unchanged(self):
+        from poe2_market_ml.domain.ledger import log_plan_sale
+        db, step = self._setup()
+        with self.assertRaises(ValueError):
+            log_plan_sale(db, "L", step, 5, 14.0)  # step is 4, sellable is 4
+        with self.assertRaises(ValueError):
+            log_plan_sale(db, "L", step, 0, 14.0)
+        self.assertEqual(db.get_stash("L")[0].qty, 5)
+        self.assertEqual(db.get_sales("L"), [])
+
+    def test_undo_restores_stash_and_removes_sale(self):
+        from poe2_market_ml.domain.ledger import log_plan_sale, undo_sale
+        db, step = self._setup()
+        sale = log_plan_sale(db, "L", step, 4, 14.0)
+        restored = undo_sale(db, "L", sale.sale_id)
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored.qty, 4)
+        self.assertEqual(db.get_sales("L"), [])
+        self.assertEqual(db.get_stash("L")[0].qty, 5)
+        self.assertIsNone(undo_sale(db, "L", sale.sale_id))  # already undone
+
+    def test_get_sale_by_id(self):
+        db = _db()
+        sid = db.add_sale("L", "chaos", "Chaos Orb", "Currency", 1, 14.0, None)
+        self.assertEqual(db.get_sale(sid).name, "Chaos Orb")
+        self.assertIsNone(db.get_sale(sid + 99))
+
+
+class PackagingTests(unittest.TestCase):
+    """0.5.0: packaged release files exist and are valid."""
+
+    def test_spec_exists_and_names_the_app(self):
+        spec = Path(__file__).resolve().parents[1] / "poe2-market-advisor.spec"
+        self.assertTrue(spec.is_file(), "PyInstaller spec is missing")
+        text = spec.read_text()
+        self.assertIn("poe2-market-advisor", text)
+        self.assertIn("main.py", text)
+
+    def test_desktop_entry_is_valid(self):
+        import configparser
+        desk = Path(__file__).resolve().parents[1] / "packaging" / "poe2-market-advisor.desktop"
+        self.assertTrue(desk.is_file(), "desktop entry is missing")
+        cfg = configparser.ConfigParser(interpolation=None)
+        cfg.read(desk)
+        self.assertTrue(cfg.has_section("Desktop Entry"))
+        self.assertEqual(cfg.get("Desktop Entry", "Type"), "Application")
+        self.assertEqual(cfg.get("Desktop Entry", "Terminal"), "false")
+        self.assertIn("poe2-market-advisor", cfg.get("Desktop Entry", "Exec"))
+        self.assertIn("Game", cfg.get("Desktop Entry", "Categories"))
+
+    def test_build_script_exists_and_is_executable(self):
+        script = Path(__file__).resolve().parents[1] / "scripts" / "build_release.sh"
+        self.assertTrue(script.is_file(), "build script is missing")
+        self.assertTrue(os.access(script, os.X_OK), "build script is not executable")
+        self.assertIn("pyinstaller", script.read_text().lower())
+
+
+class BackfillTests(unittest.TestCase):
+    """0.5.0: league-launch backfill parsing, validation, storage, training."""
+
+    DAYS = ["2026-12-11", "2026-12-12", "2026-12-13", "2026-12-14", "2026-12-15",
+            "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-19"]
+    DIVINE = [0.050, 0.055, 0.052, 0.060, 0.058, 0.062, 0.060, 0.057, 0.055]
+
+    def _payload(self, divine=None, drop_day=None, duplicate=False):
+        divine = self.DIVINE if divine is None else divine
+        hist = []
+        for day, rate in zip(self.DAYS, divine):
+            if day == drop_day:
+                continue
+            hist.append({"timestamp": day + "T00:00:00Z", "rate": rate,
+                         "volumePrimaryValue": 1000})
+            if duplicate and day == "2026-12-15":
+                hist.append({"timestamp": day + "T00:00:00Z", "rate": rate,
+                             "volumePrimaryValue": 1000})
+        return {
+            "item": {"id": "chaos", "name": "Chaos Orb", "detailsId": "chaos-orb"},
+            "pairs": [
+                {"id": "divine", "rate": divine[-1], "history": hist},
+                {"id": "exalted", "rate": divine[-1] * 250,
+                 "history": [{"timestamp": d + "T00:00:00Z", "rate": r * 250,
+                              "volumePrimaryValue": 100} for d, r in zip(self.DAYS, divine)]},
+                {"id": "chaos", "rate": divine[-1] * 22,
+                 "history": [{"timestamp": d + "T00:00:00Z", "rate": r * 22,
+                              "volumePrimaryValue": 100} for d, r in zip(self.DAYS, divine)]},
+            ],
+            "core": {"rates": {"exalted": 250.0, "chaos": 22.0}, "primary": "divine"},
+        }
+
+    def _item(self):
+        # Sparkline from the divine closes, last 7 days: cumulative % vs day 0.
+        closes = self.DIVINE[-7:]
+        spark = [(c / closes[0] - 1.0) * 100.0 for c in closes]
+        return _item("chaos", "Chaos Orb", "Currency", self.DIVINE[-1] * 250,
+                     vol=200000.0, spark=spark)
+
+    def test_parse_and_validate_ok(self):
+        from datetime import date
+
+        from poe2_market_ml.data.backfill import parse_details, validate_series
+        series, reason = parse_details(self._payload(), self._item())
+        self.assertIsNotNone(series, reason)
+        self.assertEqual(series.days, self.DAYS)
+        self.assertEqual(len(series), 9)
+        self.assertIsNone(validate_series(self._item(), series, today=date(2026, 12, 20)))
+
+    def test_validate_rejects_gap(self):
+        from datetime import date
+
+        from poe2_market_ml.data.backfill import parse_details, validate_series
+        series, _ = parse_details(self._payload(drop_day="2026-12-15"), self._item())
+        self.assertIn("missing day", validate_series(self._item(), series, today=date(2026, 12, 20)))
+
+    def test_validate_rejects_duplicate_day(self):
+        from datetime import date
+
+        from poe2_market_ml.data.backfill import parse_details, validate_series
+        series, _ = parse_details(self._payload(duplicate=True), self._item())
+        self.assertIn("duplicate", validate_series(self._item(), series, today=date(2026, 12, 20)))
+
+    def test_validate_rejects_impossible_jump(self):
+        from datetime import date
+
+        from poe2_market_ml.data.backfill import parse_details, validate_series
+        jumped = list(self.DIVINE)
+        jumped[5] = jumped[4] * 20.0  # +1900% in one day
+        series, _ = parse_details(self._payload(divine=jumped), self._item())
+        self.assertIn("impossible", validate_series(self._item(), series, today=date(2026, 12, 20)))
+
+    def test_validate_rejects_sparkline_mismatch(self):
+        from datetime import date
+
+        from poe2_market_ml.data.backfill import parse_details, validate_series
+        # Divine series that moves nothing like the sparkline (and neither
+        # do the exalted/chaos pairs, which track the same divine rates).
+        flat = [0.050] * 9
+        flat[-1] = self.DIVINE[-1]
+        series, _ = parse_details(self._payload(divine=flat), self._item())
+        self.assertIn("sparkline", validate_series(self._item(), series, today=date(2026, 12, 20)))
+
+    def test_divine_item_has_no_divine_pair(self):
+        from poe2_market_ml.data.backfill import parse_details
+        item = _item("divine", "Divine Orb", "Currency", 250.0, vol=200000.0)
+        payload = {"item": {"id": "divine"}, "pairs": [
+            {"id": "exalted", "rate": 250.0, "history": [
+                {"timestamp": d + "T00:00:00Z", "rate": 250.0, "volumePrimaryValue": 1}
+                for d in self.DAYS]}]}
+        series, reason = parse_details(payload, item)
+        self.assertIsNone(series)
+        self.assertIn("primary currency", reason)
+
+    def test_store_and_get_daily_closes(self):
+        import sqlite3
+
+        from poe2_market_ml.data.backfill import parse_details
+        db = _db()
+        item = self._item()
+        series, _ = parse_details(self._payload(), item)
+        db.save_backfill("Conquerors of Wraeclast", series)
+        self.assertEqual(db.backfill_status("Conquerors of Wraeclast", "chaos"), (9, "2026-12-19"))
+        self.assertEqual(db.snapshot_distinct_days("Conquerors of Wraeclast"), 9)
+        closes = db.get_daily_closes("Conquerors of Wraeclast")
+        self.assertEqual(closes["chaos"], self.DIVINE)
+        # A live snapshot for a backfilled day wins over the backfill row.
+        with sqlite3.connect(db.db_path) as conn:
+            conn.execute(
+                "INSERT INTO snapshots (fetched_at, league, category, item_id, name, primary_value,"
+                " exalt_value, chaos_value, volume_divine, total_change_7d, sparkline_json)"
+                " VALUES (1797292800, 'Conquerors of Wraeclast', 'Currency', 'chaos', 'Chaos Orb',"
+                " 0.099, 24.0, 2.0, 1000, 0, '[]')")
+        closes = db.get_daily_closes("Conquerors of Wraeclast")
+        self.assertEqual(closes["chaos"][4], 0.099)  # 2026-12-15, live value kept
+        self.assertEqual(closes["chaos"][0], self.DIVINE[0])
+
+    def test_training_picks_up_backfilled_days(self):
+        from poe2_market_ml.data.backfill import parse_details
+        db = _db()
+        item = self._item()
+        series, _ = parse_details(self._payload(), item)
+        db.save_backfill("Conquerors of Wraeclast", series)
+        closes = db.get_daily_closes("Conquerors of Wraeclast")
+        self.assertEqual(len(closes["chaos"]), 9)
+        # 2 live days would never reach the 8-day threshold; 9 backfilled
+        # days do. Train with 50 items on the same 9-day series so the
+        # sample count clears the model's minimum (230).
+        items = [_item(f"item{i}", f"Item {i}", "Currency", 10.0, vol=100.0)
+                 for i in range(50)]
+        closes = {f"item{i}": list(self.DIVINE) for i in range(50)}
+        fc = PriceForecaster()
+        report = fc.train(items, closes)
+        self.assertEqual(report.local_history_items, 50)
+        self.assertEqual(report.distinct_days, 9)
+
+    def test_details_id_map_from_cache(self):
+        from poe2_market_ml.data.backfill import details_id_map
+        db = _db()
+        db.save_cache("Conquerors of Wraeclast", "Currency", {
+            "lines": [], "items": [
+                {"id": "chaos", "name": "Chaos Orb", "detailsId": "chaos-orb"},
+                {"id": "exalted", "name": "Exalted Orb", "detailsId": "exalted-orb"},
+                {"id": "nodetails", "name": "No Details"},
+            ]})
+        self.assertEqual(details_id_map(db, "Conquerors of Wraeclast"),
+                         {"chaos": "chaos-orb", "exalted": "exalted-orb"})
+
+    def test_backfill_history_with_mock_transport(self):
+        import httpx
+
+        from poe2_market_ml.data.backfill import backfill_history
+        db = _db()
+        item = self._item()
+        second = _item("exalted", "Exalted Orb", "Currency", 1.0, vol=1000.0,
+                       spark=[0.0] * 7)
+        calls = {"n": 0}
+
+        def handler(request):
+            calls["n"] += 1
+            # First request for chaos-orb gets a 429, then succeeds.
+            if "chaos-orb" in str(request.url) and calls["n"] == 1:
+                return httpx.Response(429, headers={"Retry-After": "0"})
+            return httpx.Response(200, json=self._payload())
+
+        transport = httpx.MockTransport(handler)
+        result = backfill_history(db, "Conquerors of Wraeclast", [item, second],
+                                  {"chaos": "chaos-orb", "exalted": "exalted-orb"},
+                                  limit=2, sleep=lambda s: None, transport=transport)
+        self.assertEqual(result.stored, 1)
+        self.assertEqual(result.stored_days, 9)
+        self.assertEqual(len(result.failed), 1)  # exalted payload is for chaos
+        closes = db.get_daily_closes("Conquerors of Wraeclast")
+        self.assertEqual(closes["chaos"], self.DIVINE)
 
 
 if __name__ == "__main__":

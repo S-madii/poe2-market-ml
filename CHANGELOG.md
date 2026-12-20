@@ -1,5 +1,105 @@
 # Changelog
 
+## 0.5.0 — 2026-12-20 (unreleased, branch `upgrade/0.5.0-packaging-one-click-sales`)
+
+Two things from using the app: logging a sale took a trip to the Profit
+tab, and running the app took a terminal. This release fixes both. A
+third part, added after: history backfill from league launch, so the
+model trains on 9 days of prices instead of 2.
+
+### Functionality — one-click Sold from the Sell plan
+- Each sell-plan step has a Sold action: select a step (or double-click
+  it) and press Sold. One dialog confirms qty and price, then the sale
+  is logged to the Profit ledger, the units leave the stash, and the
+  step drops out of the plan (or shrinks, if only part of it was sold).
+- Cost stays unknown unless the sale knows it. A plan step has no cost
+  basis, so Sold sales log cost unknown and their profit stays blank.
+- Undo last sale (Sell plan card and Profit tab): removes the last sale
+  logged from the plan and puts its units back in the stash.
+- The old "Log sale from plan" route stays: it opens the Profit tab
+  with the first step pre-filled for a manual log.
+- Selling more than the sellable units (qty minus Keep) is refused,
+  and stash qty never goes below 0.
+- New storage helper `get_sale()` by id, used by Undo. No schema
+  change: sales still go to the `sales_ledger` table (schema v3).
+
+### Packaging — packaged release (Linux)
+- PyInstaller 6.16.0 (in `requirements-dev.txt`; runtime deps
+  unchanged). Onedir, not onefile: the app finds its data folder from
+  `__file__`, and in a onefile bundle that is a temp dir, so the DB,
+  stash and ledger would be created fresh on every launch and thrown
+  away on exit. In onedir the DB, `cache/` and logs live next to the
+  binary and persist. No source change was needed for this.
+- `poe2-market-advisor.spec` (entry `src/poe2_market_ml/main.py`,
+  console off), `scripts/build_release.sh` (builds, then smoke-tests
+  the binary offscreen against a temp copy of the DB; the real DB is
+  checksummed before and after), `packaging/poe2-market-advisor.desktop`
+  (menu entry, Exec/Path/Icon under `/opt/poe2-market-advisor`), and
+  a `Makefile` with `make release` and `make test`. `./run.sh` still
+  works as the dev path.
+- Build verified here: 45 s, binary 17 MB, whole bundle 347 MB.
+  Smoke test passed: the built binary started offscreen, cache-only
+  load finished with 611 items and 0 errors, live refresh 610 items,
+  ML training applied, no tracebacks. The first build failed at
+  startup on a missed scipy lazy import
+  (`scipy._external.array_api_compat.numpy.fft`); the spec now
+  collects that subpackage explicitly.
+- The background collector Install button refuses in the packaged
+  build: its systemd unit would point at a scripts folder and venv
+  Python that do not exist in the bundle. Source installs are
+  unaffected.
+
+### Functionality — history backfill from league launch
+- Settings has "Backfill history from league launch". It fetches daily
+  prices back to 11 Dec 2026 from poe.ninja's details endpoint (an
+  undocumented endpoint, found via network inspection), for the top 50
+  items by daily volume, one request every 0.4s, in the background.
+  It never runs on load. A full 612-item backfill was not done: 50
+  items is about 35 seconds and covers the items the advisor ranks.
+- Each item is checked before it is stored: consecutive days, no
+  duplicates, no daily move outside -95% to +1000%, latest day within
+  2 days, and the series must reproduce the 7-day sparkline's daily
+  returns within 1 percentage point from at least one pair (divine,
+  exalted or chaos). Items that fail are skipped with a logged reason.
+  Live testing showed the sparkline tracks the divine pair for some
+  items and the chaos pair for others, because the three rates move
+  against each other in the first days of a league — requiring the
+  divine pair alone to match would reject good data.
+- Backfilled days go into a new `backfill_closes` table. `get_daily_closes()`
+  reads them for days with no live snapshot; a live snapshot for the
+  same day always wins, so backfill data never overwrites a locally
+  collected close. No model changes: the 8-day threshold still applies.
+- Verified live on 20 Dec 2026: 49 of the top 50 items stored, 412
+  days, 1 failed (Divine Orb has no divine price series — it is the
+  primary currency). Training then used 47 items with 10 distinct days
+  (9 backfilled + today), 1926 samples, trained. An earlier version
+  also compared the backfilled latest rate to today's overview price
+  and rejected 11 of 50 items; that check was wrong (the series ends
+  yesterday, prices move 5-16% overnight) and was removed.
+- After a backfill finishes, the model retrains so forecasts pick up
+  the new history.
+
+### GitHub Actions — hourly price collector
+- `.github/workflows/collector.yml` runs `scripts/collector.py` once
+  an hour (cron `17 * * * *`, plus manual run) on GitHub's runners,
+  so snapshots keep accumulating when no machine at home is on. The
+  database is restored from the orphan branch `data/snapshots` if it
+  exists, one snapshot is collected, then the DB is force-pushed as a
+  single commit to `data/snapshots`. Main's history stays clean. The
+  workflow only runs from main, so it starts after this branch merges.
+  Pull the collected DB with `git fetch origin data/snapshots` and
+  `git checkout origin/data/snapshots -- market_history.db` while the
+  app is closed.
+
+### Tests
+- 97 tests pass (was 79): 5 new OneClickSoldTests (log, partial sale,
+  oversell refused, undo, get by id), 3 new PackagingTests (spec,
+  desktop entry, build script), and 10 new BackfillTests (parse and
+  validation, gaps/duplicates/jumps/sparkline mismatch rejected,
+  storing and live-snapshot precedence, training on 9 days, detailsId
+  map, mock-transport backfill run with a 429 retry). Smoke script: 40
+  checks, all pass, including the new Sold flow checks.
+
 ## 0.4.0 — 2026-12-20 (unreleased, branch `upgrade/0.4.0-profit-flips-farm-smoothness`)
 
 Adds a realised-profit ledger, better flip finding, and better per-act

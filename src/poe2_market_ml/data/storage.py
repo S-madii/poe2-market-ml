@@ -215,6 +215,24 @@ class MarketDatabase:
                 -- a full scan + sort. Added in 0.3.2.
                 CREATE INDEX IF NOT EXISTS idx_snapshots_daily
                     ON snapshots (league, item_id, date(fetched_at, 'unixepoch'));
+                -- League-launch backfill (0.5.0): daily closes fetched
+                -- from poe.ninja's details endpoint, one row per item per
+                -- day. Kept in its own table so a backfilled row can never
+                -- overwrite a live snapshot: get_daily_closes() reads this
+                -- table only for days with no live snapshot.
+                CREATE TABLE IF NOT EXISTS backfill_closes (
+                    league TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    primary_value REAL NOT NULL,
+                    exalt_value REAL NOT NULL,
+                    chaos_value REAL NOT NULL,
+                    volume_divine REAL NOT NULL,
+                    fetched_at INTEGER NOT NULL,
+                    PRIMARY KEY (league, item_id, day)
+                );
                 CREATE TABLE IF NOT EXISTS stash (
                     league TEXT NOT NULL,
                     item_id TEXT NOT NULL,
@@ -387,20 +405,74 @@ class MarketDatabase:
         finally:
             conn.close()
 
+    # backfill (0.5.0): daily closes fetched from league launch via the
+    # poe.ninja details endpoint — see data/backfill.py.
+    def save_backfill(self, league: str, series: Any) -> None:
+        """Store one validated backfill series (one row per day)."""
+        now = int(time.time())
+        rows = [
+            (league, series.item_id, series.name, series.category, day,
+             float(pv), float(ev), float(cv), float(vol), now)
+            for day, pv, ev, cv, vol in zip(
+                series.days, series.primary, series.exalt, series.chaos, series.volumes)
+        ]
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO backfill_closes (
+                    league, item_id, name, category, day, primary_value,
+                    exalt_value, chaos_value, volume_divine, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(league, item_id, day) DO UPDATE SET
+                    primary_value = excluded.primary_value,
+                    exalt_value = excluded.exalt_value,
+                    chaos_value = excluded.chaos_value,
+                    volume_divine = excluded.volume_divine,
+                    fetched_at = excluded.fetched_at
+                """,
+                rows,
+            )
+
+    def backfill_status(self, league: str, item_id: str) -> tuple[int, str | None]:
+        """(distinct backfilled days, latest backfilled day) for one item."""
+        with self._read_conn() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*), MAX(day) FROM backfill_closes WHERE league = ? AND item_id = ?",
+                (league, item_id),
+            ).fetchone()
+        return (int(row[0]), str(row[1])) if row and row[0] else (0, None)
+
+    def get_backfill_closes(self, league: str) -> dict[str, dict[str, float]]:
+        """{item_id: {day: primary (divine) value}} for backfilled days, oldest first."""
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                "SELECT item_id, day, primary_value FROM backfill_closes "
+                "WHERE league = ? ORDER BY item_id, day",
+                (league,),
+            ).fetchall()
+        out: dict[str, dict[str, float]] = defaultdict(dict)
+        for item_id, day, pv in rows:
+            out[item_id][day] = float(pv)
+        return out
+
     def snapshot_distinct_days(self, league: str) -> int:
-        """How many distinct calendar days of snapshots exist for a league.
+        """How many distinct calendar days of history exist for a league.
 
         Cheap (one aggregate over the league/time index, ~5ms on a 20k-row
         table): MLWorker uses it to decide whether daily closes are even
-        usable before running the full query.
+        usable before running the full query. Backfilled days count too:
+        without them the worker would skip closes for a user with 2 live
+        days and 9 backfilled ones.
         """
         with self._read_conn() as conn:
-            row = conn.execute(
-                "SELECT COUNT(DISTINCT date(fetched_at, 'unixepoch'))"
-                " FROM snapshots WHERE league = ?",
+            live = conn.execute(
+                "SELECT date(fetched_at, 'unixepoch') FROM snapshots WHERE league = ?",
                 (league,),
-            ).fetchone()
-        return int(row[0]) if row and row[0] else 0
+            ).fetchall()
+            backfilled = conn.execute(
+                "SELECT day FROM backfill_closes WHERE league = ?", (league,)
+            ).fetchall()
+        return len({r[0] for r in live} | {r[0] for r in backfilled})
 
     def get_daily_closes(self, league: str) -> dict[str, list[float]]:
         """Last primary (divine) value per item per calendar day, ordered oldest -> newest.
@@ -437,6 +509,13 @@ class MarketDatabase:
         per_item: dict[str, dict[str, float]] = defaultdict(dict)
         for item_id, day, pv in rows:
             per_item[item_id][day] = float(pv)  # dict keeps insertion (chronological) order
+        # 0.5.0 backfill: fill days with no live snapshot from
+        # backfill_closes. A live close for the same day always wins —
+        # backfill data never overwrites a locally collected close.
+        for item_id, days in self.get_backfill_closes(league).items():
+            merged = dict(days)
+            merged.update(per_item.get(item_id, {}))
+            per_item[item_id] = dict(sorted(merged.items()))
         out = {iid: list(days.values()) for iid, days in per_item.items()}
         log.info("get_daily_closes(%r): %d rows -> %d items, %d points in %.2fs",
                  league, len(rows), len(out), sum(len(v) for v in out.values()),
@@ -609,6 +688,21 @@ class MarketDatabase:
             ).fetchall()
         return [SaleRecord(int(r[0]), int(r[1]), r[2], r[3], r[4], r[5], int(r[6]),
                            float(r[7]), None if r[8] is None else float(r[8]), r[9]) for r in rows]
+
+    def get_sale(self, sale_id: int):
+        """One sale by id, or None. Used by the Sold undo (0.5.0)."""
+        from poe2_market_ml.domain.ledger import SaleRecord
+
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, sold_at, league, item_id, name, category, qty, price_each_ex,"
+                " cost_each_ex, notes FROM sales_ledger WHERE id = ?",
+                (sale_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return SaleRecord(int(row[0]), int(row[1]), row[2], row[3], row[4], row[5], int(row[6]),
+                          float(row[7]), None if row[8] is None else float(row[8]), row[9])
 
     def delete_sale(self, sale_id: int) -> None:
         with self._connect() as conn:

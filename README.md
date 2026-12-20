@@ -14,7 +14,7 @@ Screenshots will be added by the owner.
 - **My Stash & Sell Plan:** Track what you own, mark items as **Keep** (protected for your build), and get an ordered sell plan to hit your currency target. Includes your **net worth** (total / sellable / kept, with a per-category breakdown and history) and **CSV/JSON export** of your stash and sell plan.
 - **BUY DIP Screener & Shopping List → Sell Plan:** Flags high-liquidity Currency-Exchange items trading below their 7-day median (`STRONG DIP` / `DIP`), totals your shopping list in Exalts & Chaos, and sends the total straight to your **Goal & Sell Plan** in one click.
 - **Walk-Forward ML Price Forecaster:** Trains a `HistGradientBoostingRegressor` (`scikit-learn`) on daily returns and validates it walk-forward against a flat baseline with automatic shrinkage. Forecast badges (`SELL NOW` / `HOLD`) only activate when the model beats the baseline on unseen days. The diagnostics panel now reports a confidence label (`Limited` / `Moderate`), per-fold errors, and how many days of your own history the model has. Forecasts trained only on 7-day sparklines are labelled as such. Training runs in the background after prices load, so a slow model can never block the app; if training still hangs on your machine, run with `POE2_ML=off` to disable it (prices still load, forecasts stay info-only).
-- **Realised-Profit Ledger (Profit tab):** Log sales you actually made — item, qty, price sold at, cost if known (or "cost unknown", or 0 if farmed for free). Shows total realised profit (known-cost sales only), revenue, profit by category / day / item, with CSV/JSON export. Profit is never guessed for unknown-cost sales. Log a sale straight from the Sell plan in one click (pre-filled, still confirmed by you).
+- **Realised-Profit Ledger (Profit tab):** Log sales you actually made — item, qty, price sold at, cost if known (or "cost unknown", or 0 if farmed for free). Shows total realised profit (known-cost sales only), revenue, profit by category / day / item, with CSV/JSON export. Profit is never guessed for unknown-cost sales. Log a sale straight from the Sell plan: select a step (or double-click it) and press **Sold** — one dialog confirms qty and price, the sale is logged, the units leave the stash, and the step drops out of the plan. **Undo last sale** reverses it. The older "Log sale from plan" button still opens the Profit tab pre-filled for a manual log.
 - **Flip Finder (with `~Gold` Fee Estimates):** Scans live prices for profitable `10 → 1` Shard-to-Orb conversions, `3 → 1` Reforging Bench Rune upgrades, and Essence / Soul Core reroll EVs alongside estimated Currency Exchange Gold fees. Gold fees are shown as rough estimates and are **not** deducted from the profit shown; Essence/Soul Core rerolls are labelled as median gambles, not expected value. Flips are ranked by profit after realistic costs (liquidity-weighted, gambles and stale prices demoted) and must clear configurable thresholds in Settings (profit, spread, liquidity, daily volume). New columns: Spread %, Buy, Sell, Per hour (est). Flips can be exported to CSV/JSON.
 - **Watchlist & Desktop Alerts:** Set price thresholds (`rises above` / `drops below`) with desktop notifications (`6h` cooldown). Duplicate alerts are merged instead of stacking up, and fired alerts are kept in an **alert history**.
 - **League selector:** Pick your league from a list in Settings (or type a new one exactly as poe.ninja spells it). A bad league name is flagged instead of silently fetching the wrong prices. Update it when a new league starts.
@@ -46,6 +46,31 @@ Or run the module directly:
 PYTHONPATH=src .venv/bin/python -m poe2_market_ml.main
 ```
 
+---
+
+## Linux release (no terminal, no venv)
+
+Build it (needs Python 3.12 and the repo venv):
+
+```bash
+make release
+```
+
+This produces `dist/poe2-market-advisor/` — a self-contained folder you can move anywhere. It contains the `poe2-market-advisor` binary plus its Qt and Python libraries (~350 MB total). No terminal window opens when you run it, and no Python or virtualenv is needed on the machine that runs it.
+
+Install:
+
+```bash
+sudo cp -r dist/poe2-market-advisor /opt/
+cp dist/poe2-market-advisor.desktop ~/.local/share/applications/
+```
+
+Then launch "PoE 2 Market Advisor" from your application menu. If you installed the folder somewhere other than `/opt/poe2-market-advisor`, edit the `Exec=`, `Path=` and `Icon=` lines in the `.desktop` file to match.
+
+Your data lives next to the binary: `market_history.db` (prices, stash, watchlist, sales ledger), `cache/` (icons, logs). If you already used the app from source, copy your existing `market_history.db` from the repo folder into the release folder before the first run to keep your history.
+
+Prerequisites (already present on a normal Ubuntu desktop): the Qt 6 system libraries, e.g. `sudo apt install libegl1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-xkb1 libxkbcommon-x11-0`. The app fetches prices from poe.ninja, so it needs internet for fresh prices; cached prices load offline.
+
 Run tests:
 
 ```bash
@@ -53,6 +78,23 @@ Run tests:
 ```
 
 On Linux, Qt needs the system EGL/OpenGL libraries (the CI workflow installs `libegl1 libgl1 libxkbcommon0`).
+
+---
+
+## History backfill (from league launch)
+
+The model trains on the 7-day sparkline plus your own daily closes, which need 8 days of local history. If you started the app recently, use **Settings → Backfill history from league launch**: it fetches daily prices back to league launch for the top 50 items by volume from poe.ninja's details endpoint, checks each item against the 7-day sparkline before storing it, and skips items that fail. It runs once, in the background, and never runs on load. After it finishes, the model retrains on the new history.
+
+## Hourly price collector (GitHub Actions)
+
+`.github/workflows/collector.yml` runs `scripts/collector.py` once an hour (cron `17 * * * *`, plus a manual run) on GitHub's runners, so snapshots keep accumulating even when no machine at home is on. It restores `market_history.db` from the orphan branch `data/snapshots` if it exists, collects one snapshot, then force-pushes the DB as a single commit to `data/snapshots` — main's history stays clean. Scheduled workflows only run from `main`, so this starts working after the branch merges.
+
+To pull the collected history onto your machine (close the app first):
+
+```bash
+git fetch origin data/snapshots
+git checkout origin/data/snapshots -- market_history.db
+```
 
 ---
 
