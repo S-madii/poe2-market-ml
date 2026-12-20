@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from poe2_market_ml.data import fetcher as fetcher_mod
 from poe2_market_ml.data.fetcher import EXCHANGE_CATEGORIES, MarketData, PoeNinjaFetcher
 from poe2_market_ml.data.storage import MarketDatabase
-from poe2_market_ml.domain.ml_engine import WINDOW, PriceForecaster, _feature_matrix, _features
+from poe2_market_ml.domain.ml_engine import CATEGORY_FEATURES, WINDOW, PriceForecaster, _feature_matrix, _features
 from poe2_market_ml.data.fetcher import MarketItem
 
 
@@ -199,7 +199,7 @@ class ModelTests(unittest.TestCase):
         it = make_item("a", "A", "Currency", 3.0, vol=7.0)
         windows = np.array([[0.1, -0.2, 0.9], [0.0, 0.0, -0.7]])
         mat = _feature_matrix(windows, it)
-        self.assertEqual(mat.shape, (2, WINDOW + 5))
+        self.assertEqual(mat.shape, (2, WINDOW + 9 + len(CATEGORY_FEATURES)))
         for row, w in zip(mat, windows):
             np.testing.assert_allclose(row, _features(w.tolist(), it))
         self.assertAlmostEqual(mat[0, 2], 0.6)  # clipped to TARGET_CLIP
