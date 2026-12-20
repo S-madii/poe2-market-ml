@@ -133,4 +133,11 @@ fi
 
 echo "Smoke test passed: $APP started offscreen, cache-only load finished ($ITEMS), database migrated to the home data folder, no tracebacks."
 echo "  smoke log: $SMOKE_LOG (deleted with $SMOKE_DIR on exit)"
+
+# Make the bundle world-readable before it is tarred up. A strict
+# umask (027) leaves the folders drwxr-x---, and after the documented
+# sudo cp -r into /opt a normal user cannot read _internal/ at all:
+# "Failed to load Python shared library ... Permission denied".
+chmod -R a+rX "$DIST"
+
 echo "Release ready: $DIST"
