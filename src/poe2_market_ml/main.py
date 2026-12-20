@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import math
 import sys
 import time
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QScrollArea,
@@ -69,6 +71,9 @@ from poe2_market_ml.data.fetcher import EXCHANGE_CATEGORIES, MarketData, MarketI
 from poe2_market_ml.data.icons import IconCache
 from poe2_market_ml.domain.ml_engine import PriceForecaster, Recommendation, goal_in_exalts, liquidity_score, rank_for_stage
 from poe2_market_ml.domain.planner import GOLD_FEE_NOTE, Flip, SellStep, check_watchlist, compute_net_worth, find_flips, plan_sales
+from poe2_market_ml.domain.pricecheck import check_price, exchange_ratios, search_maps
+from poe2_market_ml.domain.xp_tracker import XpEntry, validate_entry, xp_summary
+from poe2_market_ml.platform.clipboard_watch import parse_item_text
 from poe2_market_ml.data.storage import APP_DIR, CACHE_TTL_SECONDS, MarketDatabase
 from poe2_market_ml.platform import desktop_integration
 from poe2_market_ml.ui.tabs import card, ghost, make_view, notify_send, section, set_empty_hint, subtle
@@ -413,7 +418,8 @@ class MainWindow(QMainWindow):
         self._update_completers()
         if self.market:
             for refresh in (self.refresh_stash, self.refresh_flips, self.refresh_buy,
-                            self.refresh_shopping, self.refresh_watchlist, self.refresh_ledger):
+                            self.refresh_shopping, self.refresh_watchlist, self.refresh_ledger,
+                            self.refresh_exchange):
                 try:
                     refresh()
                 except AttributeError:
@@ -1077,9 +1083,11 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ price check
     def _build_pricecheck_tab(self) -> QWidget:
         w = QWidget()
-        lay = QHBoxLayout(w)
+        lay = QVBoxLayout(w)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(10)
+        top = QHBoxLayout()
+        top.setSpacing(10)
 
         left, l = card(margins=(18, 16, 18, 16))
         l.addWidget(section("In-game price check"))
@@ -1125,8 +1133,29 @@ class MainWindow(QMainWindow):
         pb.addWidget(self.pc_watch)
         pb.addStretch()
         l.addLayout(pb)
+        # 0.5.3: paste item text by hand. The Ctrl+C watcher reads the
+        # clipboard while the game is focused; this is the same check for
+        # text copied earlier, or copied on a machine where the watcher
+        # cannot see the clipboard. Nothing is read until the button is
+        # pressed — the app never polls the clipboard in the background.
+        l.addSpacing(6)
+        l.addWidget(subtle("Or paste item text"))
+        self.pc_paste = QPlainTextEdit()
+        self.pc_paste.setPlaceholderText("Paste item text copied with Ctrl+C in-game…")
+        self.pc_paste.setMaximumHeight(90)
+        l.addWidget(self.pc_paste)
+        prow = QHBoxLayout()
+        b_pc_check = QPushButton("Check pasted item")
+        b_pc_check.setToolTip("Value the pasted item text against live exchange prices")
+        b_pc_check.clicked.connect(self._pc_check_pasted)
+        b_pc_clip = ghost("Paste from clipboard")
+        b_pc_clip.clicked.connect(lambda: self.pc_paste.setPlainText(QGuiApplication.clipboard().text()))
+        prow.addWidget(b_pc_check)
+        prow.addWidget(b_pc_clip)
+        prow.addStretch()
+        l.addLayout(prow)
         l.addStretch()
-        lay.addWidget(left, stretch=2)
+        top.addWidget(left, stretch=2)
 
         right, r = card()
         rh = QHBoxLayout()
@@ -1147,8 +1176,148 @@ class MainWindow(QMainWindow):
         v, _ = make_view(self.pc_hist_model, sortable=False)
         set_empty_hint(v, "Items you Ctrl+C in-game show up here.")
         r.addWidget(v, stretch=1)
-        lay.addWidget(right, stretch=3)
+        top.addWidget(right, stretch=3)
+
+        # 0.5.3: Currency Exchange ratios and the manual XP tracker sit
+        # under the price check, in the same tab — they are the desktop
+        # version of the Exiled Exchange 2 features. No in-game overlay,
+        # no game-memory reading, no OCR.
+        bottom = QHBoxLayout()
+        bottom.setSpacing(10)
+        exch, e = card(margins=(18, 16, 18, 16))
+        e.addWidget(section("Currency Exchange — best ratios"))
+        e.addWidget(subtle("What one unit of each currency costs, from the live exchange data, "
+                           "ranked by 24h volume. " + GOLD_FEE_NOTE))
+        self.ex_anchors = subtle("")
+        e.addWidget(self.ex_anchors)
+        self.ex_model = RowModel([
+            Col("name", "Currency", "name"),
+            Col("chaos", "Chaos each", "num", fmt_ex),
+            Col("ex", "Ex each", "num", fmt_ex),
+            Col("div", "Divine each", "num", fmt_ex),
+            Col("vol", "24h volume (Div)", "num", fmt_ex),
+        ], self.icons)
+        ev, _ = make_view(self.ex_model, sortable=False)
+        set_empty_hint(ev, "Load prices to see exchange ratios.")
+        e.addWidget(ev, stretch=1)
+        # 0.5.3: map / fragment search. Fragments and boss keys
+        # (Simulacrum, Reliquary Keys) are in the exchange data and can
+        # be priced; Waystones and maps are not in the data at all, so a
+        # Waystone search says so instead of returning a made-up price.
+        mrow = QHBoxLayout()
+        self.map_search = QLineEdit()
+        self.map_search.setPlaceholderText("Search maps & fragments… (e.g. Simulacrum, Waystone)")
+        self.map_search.setClearButtonEnabled(True)
+        self.map_search.textChanged.connect(self._on_map_search)
+        mrow.addWidget(subtle("Map search", wrap=False))
+        mrow.addWidget(self.map_search, stretch=1)
+        e.addLayout(mrow)
+        self.map_result = subtle("")
+        e.addWidget(self.map_result)
+        bottom.addWidget(exch, stretch=3)
+
+        xp, x = card(margins=(18, 16, 18, 16))
+        x.addWidget(section("XP tracker (manual)"))
+        x.addWidget(subtle("Type your level and XP % as shown in-game. The app never reads "
+                           "the game, so it cannot track XP on its own — with two or more "
+                           "entries it shows how fast you are levelling."))
+        xrow = QHBoxLayout()
+        self.xp_level = QSpinBox()
+        self.xp_level.setRange(1, 100)
+        self.xp_level.setValue(1)
+        self.xp_pct = QDoubleSpinBox()
+        self.xp_pct.setRange(0.0, 99.9)
+        self.xp_pct.setDecimals(1)
+        self.xp_pct.setSuffix(" %")
+        b_xp = QPushButton("Log XP")
+        b_xp.setToolTip("Record your current level and XP %")
+        b_xp.clicked.connect(self._xp_log_clicked)
+        xrow.addWidget(subtle("Level", wrap=False))
+        xrow.addWidget(self.xp_level)
+        xrow.addWidget(subtle("XP", wrap=False))
+        xrow.addWidget(self.xp_pct)
+        xrow.addWidget(b_xp)
+        xrow.addStretch()
+        x.addLayout(xrow)
+        self.xp_summary = subtle("")
+        x.addWidget(self.xp_summary)
+        self._xp_entries: list[XpEntry] = self._load_xp_entries()
+        self._refresh_xp_summary()
+        bottom.addWidget(xp, stretch=2)
+
+        lay.addLayout(top, stretch=1)
+        lay.addLayout(bottom, stretch=1)
         return w
+
+    def refresh_exchange(self, *_):
+        """Fill the Currency Exchange table from the loaded market data."""
+        if not hasattr(self, "ex_model") or not self.market:
+            return
+        anchors, rows = exchange_ratios(self.market.items, self.market.rates)
+        self.ex_anchors.setText(
+            f"1 Divine = {fmt_ex(anchors['exalts_per_divine'])} Ex = "
+            f"{fmt_ex(anchors['chaos_per_divine'])} Chaos · "
+            f"1 Ex = {fmt_ex(anchors['exalts_per_chaos'])} Chaos")
+        self.ex_model.set_rows([
+            {"name": r.name, "chaos": r.chaos_each, "ex": r.ex_each,
+             "div": r.divine_each, "vol": r.volume_divine, "_obj": r}
+            for r in rows
+        ])
+
+    def _on_map_search(self, text: str) -> None:
+        """Price a map/fragment name from the fetched exchange items."""
+        if not self.market:
+            self.map_result.setText("Load prices first.")
+            return
+        hits = search_maps(self.market.items, text)
+        if not text.strip():
+            self.map_result.setText("")
+        elif hits:
+            first = hits[0]
+            extra = f" (+{len(hits) - 1} more)" if len(hits) > 1 else ""
+            self.map_result.setText(
+                f"{first.name}: {fmt_ex(first.exalt_value)} Ex each "
+                f"({fmt_ex(first.chaos_value)} Chaos){extra}")
+        elif "waystone" in text.lower() or "map" in text.lower():
+            self.map_result.setText(
+                "Waystones and maps are not traded on the Currency Exchange — "
+                "poe.ninja exchange data has no map prices. Use the official trade site.")
+        else:
+            self.map_result.setText("No exchange item matches that name.")
+
+    def _load_xp_entries(self) -> list[XpEntry]:
+        try:
+            raw = json.loads(self.settings.value("xp_entries", "[]"))
+            return [XpEntry(int(e[0]), float(e[1]), float(e[2])) for e in raw
+                    if isinstance(e, list) and len(e) == 3]
+        except (TypeError, ValueError):
+            return []
+
+    def _save_xp_entries(self) -> None:
+        self.settings.setValue("xp_entries", json.dumps(
+            [[e.level, e.xp_pct, e.at] for e in self._xp_entries]))
+
+    def _refresh_xp_summary(self) -> None:
+        s = xp_summary(self._xp_entries)
+        if s is None:
+            self.xp_summary.setText(
+                "Log your level and XP % twice, at different times, to see your levelling rate.")
+        else:
+            rate = f"{s.levels_per_hour:.2f} levels/hour" if s.levels_per_hour is not None else "—"
+            self.xp_summary.setText(
+                f"{s.levels_gained:.2f} levels gained over {s.hours:.1f}h "
+                f"({s.entries} entries) — {rate}.")
+
+    def _xp_log_clicked(self) -> None:
+        err = validate_entry(self.xp_level.value(), self.xp_pct.value())
+        if err:
+            self.statusBar().showMessage(err)
+            return
+        self._xp_entries.append(XpEntry(self.xp_level.value(), self.xp_pct.value(), time.time()))
+        self._save_xp_entries()
+        self._refresh_xp_summary()
+        self.statusBar().showMessage(
+            f"Logged level {self.xp_level.value()} at {self.xp_pct.value():.1f}% XP")
 
     # ------------------------------------------------------------ profit (0.4.0)
     def _build_profit_tab(self) -> QWidget:
@@ -1905,7 +2074,8 @@ class MainWindow(QMainWindow):
         # when first visited); the visible tab is always built.
         self.refresh_advisor()
         for refresh in (self.refresh_stash, self.refresh_flips, self.refresh_buy,
-                        self.refresh_shopping, self.refresh_watchlist, self.refresh_ledger):
+                        self.refresh_shopping, self.refresh_watchlist, self.refresh_ledger,
+                        self.refresh_exchange):
             try:
                 refresh()
             except AttributeError:
@@ -2659,13 +2829,39 @@ class MainWindow(QMainWindow):
             self.clip.set_enabled(on)
         self.settings.setValue("clipboard_on", on)
 
+    def _pc_check_pasted(self) -> None:
+        """Value item text pasted by hand — same check as the Ctrl+C watcher.
+
+        Nothing is read until this button is pressed: the app never polls
+        the clipboard in the background.
+        """
+        text = self.pc_paste.toPlainText()
+        parsed = parse_item_text(text)
+        if parsed is None:
+            self.pc_name.setText("Nothing checked yet")
+            self.pc_price.setText("")
+            self.pc_details.setText(
+                f"<span style='color:{MUTED}'>That text does not look like a PoE item. "
+                f"Copy an item in-game with Ctrl+C and paste the text here.</span>")
+            self.pc_add.setEnabled(False)
+            self.pc_watch.setEnabled(False)
+            return
+        self._show_price_check(parsed)
+
     def on_item_copied(self, parsed: ParsedItem) -> None:
+        self._show_price_check(parsed)
+
+    def _show_price_check(self, parsed: ParsedItem) -> None:
         self.last_parsed = parsed
         if not self.market:
             self.pc_name.setText(parsed.lookup_names[0])
             self.pc_price.setText("Prices loading…")
             return
-        it = match_market_item(parsed, self.market.items) if self.market else None
+        # 0.5.3: check_price() is the honest verdict — exact match, close
+        # match only (the price may be for a different item), or no
+        # exchange price at all (gear, maps, Waystones).
+        res = check_price(parsed, self.market.items)
+        it = res.item
         self.last_parsed_item = it
         qty = parsed.stack_size
         if not it:
@@ -2675,8 +2871,7 @@ class MainWindow(QMainWindow):
             self.pc_icon.hide()
             self.pc_details.setText(
                 f"<span style='color:{MUTED}'>Rarity: {parsed.rarity or '?'} · {parsed.item_class or ''}<br>"
-                f"Only Currency-Exchange items (currency, gems, runes, cores, essences, omens…) have prices here. "
-                f"For gear use the official trade site.</span>")
+                f"{res.confidence_note}</span>")
             self.pc_add.setEnabled(False)
             self.pc_watch.setEnabled(False)
             self.notify("Price check", f"{parsed.lookup_names[0]}: no exchange price")
@@ -2690,11 +2885,19 @@ class MainWindow(QMainWindow):
         max_log_vol = max((math.log1p(max(0.0, i.volume_divine)) for i in self.market.items), default=1.0)
         liq = liquidity_score(it, max_log_vol)
         fc = self.forecaster.forecast_pct(it.item_id)
-        self.pc_details.setText(
+        # 0.5.3: say how sure the match is, and show the item's own
+        # modifiers as written — a fuzzy match must not look exact, and
+        # modifiers are shown, never valued per-modifier (the exchange
+        # data has no prices for individual modifiers).
+        details = (
             f"Each: <b>{fmt_ex(it.exalt_value)} Ex</b> · {fmt_ex(it.chaos_value)} Chaos<br>"
             f"7 days: <span style='color:{GREEN if it.total_change_7d >= 0 else RED}'>{it.total_change_7d:+.1f}%</span> · "
             f"Liquidity {liq:.0f}/100 · Forecast {fc:+.1f}%"
-            + ("" if self.forecaster.report.useful else " (info only)"))
+            + ("" if self.forecaster.report.useful else " (info only)")
+            + f"<br><span style='color:{MUTED}'>{res.confidence_note}</span>")
+        if res.modifiers:
+            details += "<br><span style='color:" + MUTED + "'>On the item: " + " · ".join(res.modifiers) + "</span>"
+        self.pc_details.setText(details)
         self.pc_add.setEnabled(True)
         self.pc_add.setText(f"Add {qty} to stash")
         self.pc_watch.setEnabled(True)

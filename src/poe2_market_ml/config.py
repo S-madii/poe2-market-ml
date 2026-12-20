@@ -13,7 +13,7 @@ import os
 import re
 from pathlib import Path
 
-APP_VERSION = "0.5.2"
+APP_VERSION = "0.5.3"
 
 KNOWN_LEAGUES = [
     "Conquerors of Wraeclast",

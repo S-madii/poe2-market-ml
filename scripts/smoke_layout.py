@@ -392,6 +392,55 @@ def main() -> int:
     check("ML KPI says info only, not a prediction",
           "Info only" in win.k_model.value.text(), win.k_model.value.text())
 
+    # --- Price Check: paste, exchange ratios, map search, XP (0.5.3) -----
+    win.tabs.setCurrentIndex(5)
+    QApplication.processEvents()
+    win.pc_paste.setPlainText(
+        "Item Class: Currency\nRarity: Currency\nChaos Orb\n--------\nStack Size: 3/20\n")
+    # Find the "Check pasted item" button and press it.
+    from PySide6.QtWidgets import QPushButton as _PB
+    for b in win.findChildren(_PB):
+        if b.text() == "Check pasted item":
+            b.click()
+            break
+    QApplication.processEvents()
+    check("pasted Chaos Orb is priced",
+          "Chaos Orb" in win.pc_name.text() and "Ex" in win.pc_price.text(),
+          f"name={win.pc_name.text()} price={win.pc_price.text()}")
+    check("price check says how sure the match is",
+          "Exact match" in win.pc_details.text(), win.pc_details.text()[:80])
+    win.refresh_exchange()
+    QApplication.processEvents()
+    check("exchange table has currency rows",
+          win.ex_model.rowCount() > 0, f"rows={win.ex_model.rowCount()}")
+    check("exchange anchors show Divine rate",
+          "1 Divine =" in win.ex_anchors.text(), win.ex_anchors.text())
+    win.map_search.setText("Waystone")
+    QApplication.processEvents()
+    check("Waystone search says no map prices",
+          "not traded on the Currency Exchange" in win.map_result.text(),
+          win.map_result.text())
+    win.map_search.setText("Chaos Orb")
+    QApplication.processEvents()
+    check("map search prices a matching exchange item",
+          "Chaos Orb" in win.map_result.text() and "Ex" in win.map_result.text(),
+          win.map_result.text())
+    # QSettings persists XP entries between runs, so reset them first:
+    # otherwise a second smoke run starts with entries already logged.
+    win._xp_entries = []
+    win._save_xp_entries()
+    win._refresh_xp_summary()
+    win.xp_level.setValue(55)
+    win.xp_pct.setValue(10.0)
+    for b in win.findChildren(_PB):
+        if b.text() == "Log XP":
+            b.click()
+            break
+    QApplication.processEvents()
+    check("XP log records one entry and asks for a second",
+          len(win._xp_entries) == 1 and "twice" in win.xp_summary.text(),
+          f"entries={len(win._xp_entries)} summary={win.xp_summary.text()}")
+
     print()
     print("FAILURES:" if failures else "ALL CHECKS PASSED", failures or "")
     return 1 if failures else 0
