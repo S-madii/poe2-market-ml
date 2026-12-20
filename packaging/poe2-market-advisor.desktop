@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=PoE 2 Market Advisor
+Comment=poe.ninja prices, sell planner and Ctrl+C price check for Path of Exile 2
+Exec=/opt/poe2-market-advisor/poe2-market-advisor
+Path=/opt/poe2-market-advisor
+Icon=/opt/poe2-market-advisor/cache/app_icon.png
+Terminal=false
+Categories=Game;Utility;
+StartupWMClass=poe2-market-advisor

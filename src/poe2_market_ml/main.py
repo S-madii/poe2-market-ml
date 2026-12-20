@@ -16,6 +16,8 @@ from PySide6.QtWidgets import (
     QComboBox,
     QCompleter,
     QDateTimeEdit,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -61,12 +63,12 @@ from poe2_market_ml.config import (
 from poe2_market_ml.domain.act_mapper import ACTS
 from poe2_market_ml.domain.buy_advisor import BuyOpportunity, find_buy_opportunities, summarize_shopping_list
 from poe2_market_ml.domain.exporter import export_rows, flip_rows, ledger_rows, sell_plan_rows, stash_rows
-from poe2_market_ml.domain.ledger import SaleRecord, profit_per_item, summarize_sales
+from poe2_market_ml.domain.ledger import SaleRecord, log_plan_sale, profit_per_item, summarize_sales, undo_sale
 from poe2_market_ml.platform.clipboard_watch import ClipboardWatcher, ParsedItem, match_market_item
 from poe2_market_ml.data.fetcher import EXCHANGE_CATEGORIES, MarketData, MarketItem
 from poe2_market_ml.data.icons import IconCache
 from poe2_market_ml.domain.ml_engine import PriceForecaster, Recommendation, goal_in_exalts, liquidity_score, rank_for_stage
-from poe2_market_ml.domain.planner import GOLD_FEE_NOTE, Flip, check_watchlist, compute_net_worth, find_flips, plan_sales
+from poe2_market_ml.domain.planner import GOLD_FEE_NOTE, Flip, SellStep, check_watchlist, compute_net_worth, find_flips, plan_sales
 from poe2_market_ml.data.storage import APP_DIR, CACHE_TTL_SECONDS, MarketDatabase
 from poe2_market_ml.platform import desktop_integration
 from poe2_market_ml.ui.tabs import card, ghost, make_view, notify_send, section, set_empty_hint, subtle
@@ -84,7 +86,7 @@ from poe2_market_ml.ui.widgets import (
     liq_color,
     pct_color,
 )
-from poe2_market_ml.worker import DataWorker, LoadResult, MLWorker
+from poe2_market_ml.worker import BackfillWorker, DataWorker, LoadResult, MLWorker
 
 import sys as _sys
 _sys.path.insert(0, str(APP_DIR / "scripts"))
@@ -125,6 +127,43 @@ def sort_stash_entries(entries, prices: dict, forecasts: dict, col: int, order) 
         return e.name.lower()
 
     return sorted(entries, key=key, reverse=(order == _Qt.DescendingOrder))
+
+
+class SoldDialog(QDialog):
+    """One confirmation for the one-click Sold flow (0.5.0).
+
+    Qty defaults to the plan step, price to the current Exalt value.
+    Cost is not asked here: a plan step has no cost basis, so the sale
+    is logged with cost unknown and its profit stays blank.
+    """
+
+    def __init__(self, parent, step: SellStep) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Sold: {step.item.name}")
+        self.step = step
+        form = QFormLayout(self)
+        form.addRow("Item:", QLabel(f"{step.qty}× {step.item.name} (plan step)"))
+        self.qty = QSpinBox()
+        self.qty.setRange(1, step.qty)
+        self.qty.setValue(step.qty)
+        form.addRow("Qty sold:", self.qty)
+        self.price = QDoubleSpinBox()
+        self.price.setRange(0, 1000000)
+        self.price.setDecimals(2)
+        self.price.setSuffix(" Ex each")
+        self.price.setValue(round(step.item.exalt_value, 2))
+        form.addRow("Sold at:", self.price)
+        self.notes = QLineEdit()
+        self.notes.setPlaceholderText("Notes (optional)")
+        form.addRow("Notes:", self.notes)
+        form.addRow("", QLabel("Cost: unknown — profit will be blank, not guessed."))
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def values(self) -> tuple[int, float, str]:
+        return self.qty.value(), float(self.price.value()), self.notes.text().strip()
 
 
 # ================================================================= main window
@@ -180,6 +219,8 @@ class MainWindow(QMainWindow):
         # Prices must never wait for it, so it has its own worker, timeout
         # and "pending retrain" flag instead of sharing the load watchdog.
         self._ml_worker: MLWorker | None = None
+        self._backfill_worker: BackfillWorker | None = None
+        self._backfill_seq = 0
         self._ml_training = False
         self._ml_pending = False
         self._ml_pending_items: list = []
@@ -193,6 +234,8 @@ class MainWindow(QMainWindow):
         self.last_parsed_item: MarketItem | None = None
         self._really_quit = False
         self._stash_loading = False
+        # 0.5.0: the last sale logged from the Sell plan, for Undo.
+        self._last_sale: SaleRecord | None = None
         # Stash sort (0.3.2): get_stash() returns name order, so the default
         # sort is Item ascending. Clicking a header sorts the underlying
         # entries and re-renders; see sort_stash_entries().
@@ -625,7 +668,11 @@ class MainWindow(QMainWindow):
         ], self.icons)
         self.plan_view, _ = make_view(self.plan_model, stretch_col=4, sortable=False)
         set_empty_hint(self.plan_view, "Add sellable items to your stash to get a sell plan.")
+        # 0.5.0: double-click a step to log it as sold (same as Sold below).
+        self.plan_view.doubleClicked.connect(lambda _idx: self._sold_clicked())
         r.addWidget(self.plan_view, stretch=1)
+        r.addWidget(subtle("Double-click a step, or select it and press Sold, to log it as sold. "
+                           "Sold units leave the stash and the step drops out of the plan."))
         self.plan_result = QLabel("")
         self.plan_result.setWordWrap(True)
         self.plan_result.setTextFormat(Qt.RichText)
@@ -644,9 +691,19 @@ class MainWindow(QMainWindow):
         b_log_sale = QPushButton("Log sale from plan")
         b_log_sale.setToolTip("Open the Profit tab with the first sell-plan step pre-filled")
         b_log_sale.clicked.connect(lambda: self._log_sale_from_plan())
+        # 0.5.0: one-click Sold — logs the selected step (or the first
+        # step when nothing is selected) after one confirmation dialog.
+        b_sold = QPushButton("Sold")
+        b_sold.setToolTip("Log the selected sell-plan step as sold (double-click a step works too)")
+        b_sold.clicked.connect(lambda: self._sold_clicked())
+        b_undo = ghost("Undo last sale")
+        b_undo.setToolTip("Remove the last sale logged from the plan and put its units back in the stash")
+        b_undo.clicked.connect(self._undo_last_sale)
         exp_row.addWidget(b_exp_stash)
         exp_row.addWidget(b_exp_plan)
         exp_row.addWidget(b_log_sale)
+        exp_row.addWidget(b_sold)
+        exp_row.addWidget(b_undo)
         exp_row.addStretch()
         r.addLayout(exp_row)
         lay.addWidget(right, stretch=2)
@@ -1168,9 +1225,13 @@ class MainWindow(QMainWindow):
         bottom = QHBoxLayout()
         b_del_sale = ghost("Delete selected sale")
         b_del_sale.clicked.connect(self._sale_delete_selected)
+        b_undo_sale = ghost("Undo last sale")
+        b_undo_sale.setToolTip("Remove the last sale logged from the plan and put its units back in the stash")
+        b_undo_sale.clicked.connect(self._undo_last_sale)
         b_exp_ledger = ghost("Export ledger (CSV/JSON)")
         b_exp_ledger.clicked.connect(self._export_ledger)
         bottom.addWidget(b_del_sale)
+        bottom.addWidget(b_undo_sale)
         bottom.addWidget(b_exp_ledger)
         bottom.addStretch()
         lay.addLayout(bottom)
@@ -1282,6 +1343,63 @@ class MainWindow(QMainWindow):
         self.sale_when.setDateTime(datetime.datetime.now())
         self.statusBar().showMessage(f"Sale pre-filled from plan: {s.qty}× {s.item.name} — check the price, then Log sale")
 
+    # ------------------------------------------------- one-click Sold (0.5.0)
+    def _selected_plan_step(self) -> SellStep | None:
+        """The plan step on the selected row, or None. The view wraps the
+        model in a SortProxy, so the payload comes from OBJ_ROLE."""
+        if not hasattr(self, "plan_view"):
+            return None
+        idx = self.plan_view.selectionModel().selectedRows()
+        if not idx:
+            return None
+        step = self.plan_view.model().data(idx[0], OBJ_ROLE)
+        return step if isinstance(step, SellStep) else None
+
+    def _sold_clicked(self, step: SellStep | None = None) -> None:
+        """Log the selected (or first) sell-plan step as sold, after one
+        confirmation. The sale goes to the ledger, the units leave the
+        stash, and the plan refresh drops or shrinks the step."""
+        if not self.market:
+            self.statusBar().showMessage("Load prices first, then mark a step sold.")
+            return
+        plan = plan_sales(self.db.get_stash(self.league), self.by_id, self.forecaster, self._goal_ex())
+        if not plan.steps:
+            self.statusBar().showMessage("No sell plan steps to mark sold yet")
+            return
+        step = step or self._selected_plan_step() or plan.steps[0]
+        dlg = SoldDialog(self, step)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        qty, price, notes = dlg.values()
+        try:
+            sale = log_plan_sale(self.db, self.league, step, qty, price, None, notes)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Cannot log sale", str(exc))
+            return
+        self._last_sale = sale
+        self.refresh_stash()
+        self.refresh_plan()
+        self.refresh_ledger()
+        self.statusBar().showMessage(
+            f"Sold {sale.qty}× {sale.name} for {fmt_ex(sale.revenue_ex)} Ex — Undo last sale to reverse it")
+
+    def _undo_last_sale(self) -> None:
+        """Reverse the last sale logged from the plan: delete it from the
+        ledger and put its units back in the stash."""
+        if self._last_sale is None:
+            self.statusBar().showMessage("Nothing to undo — no sale logged from the plan yet")
+            return
+        sale = undo_sale(self.db, self.league, self._last_sale.sale_id)
+        if sale is None:
+            self._last_sale = None
+            self.statusBar().showMessage("That sale is already gone from the ledger")
+            return
+        self._last_sale = None
+        self.refresh_stash()
+        self.refresh_plan()
+        self.refresh_ledger()
+        self.statusBar().showMessage(f"Undid sale: {sale.qty}× {sale.name} back in the stash")
+
     # --------------------------------------------------------------- settings
     def _build_settings_tab(self) -> QWidget:
         w = QWidget()
@@ -1361,6 +1479,21 @@ class MainWindow(QMainWindow):
         crow.addWidget(b_rm)
         crow.addStretch()
         l.addLayout(crow)
+        l.addSpacing(10)
+        l.addWidget(section("History backfill"))
+        l.addWidget(subtle("Fetch daily prices back to league launch for the top 50 items by volume, "
+                           "from poe.ninja's details endpoint. Each item is checked against the 7-day "
+                           "sparkline before it is stored; items that fail are skipped. Runs once, "
+                           "in the background — it does not run on load."))
+        self.backfill_status = subtle("")
+        l.addWidget(self.backfill_status)
+        brow = QHBoxLayout()
+        self.backfill_btn = QPushButton("Backfill history from league launch")
+        self.backfill_btn.setToolTip("Top 50 items by volume, one request every 0.4s, about a minute")
+        self.backfill_btn.clicked.connect(self._start_backfill)
+        brow.addWidget(self.backfill_btn)
+        brow.addStretch()
+        l.addLayout(brow)
         l.addSpacing(10)
         l.addWidget(section("Desktop integration"))
         drow = QHBoxLayout()
@@ -2289,7 +2422,7 @@ class MainWindow(QMainWindow):
                                 f"({self.goal_spin.value():.0f} {self.goal_curr.currentText()}), sell in this order:")
         self.plan_model.set_rows([
             {"step": i, "qty": s.qty, "name": s.item.name, "ex": s.total_ex, "why": s.reason,
-             "_icon": s.item.image_url, "_obj": s.item}
+             "_icon": s.item.image_url, "_obj": s}
             for i, s in enumerate(plan.steps, 1)
         ])
         if not plan.steps and plan.holdings_ex == 0:
@@ -2530,6 +2663,18 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(msg)
 
     def _install_collector(self) -> None:
+        # Packaged build: the systemd unit collector.install() writes
+        # points at <APP_DIR>/scripts/collector.py run by the venv
+        # Python, neither of which exists in the frozen bundle — the
+        # timer would fail every hour. Refuse, instead of installing
+        # a broken timer. Source installs are unaffected.
+        if getattr(sys, "frozen", False):
+            QMessageBox.information(
+                self, "Background collector",
+                "The packaged release cannot install the hourly collector: "
+                "it needs the source install (./run.sh). "
+                "The app still fetches prices and records snapshots while it runs.")
+            return
         msg = collector.install(self.league)
         self.col_status.setText("Status: " + collector.status())
         QMessageBox.information(self, "Background collector", msg + "\n\nRemove it any time from this tab or with:\n"
@@ -2539,6 +2684,43 @@ class MainWindow(QMainWindow):
         msg = collector.uninstall()
         self.col_status.setText("Status: " + collector.status())
         self.statusBar().showMessage(msg)
+
+    # ------------------------------------------------------------ backfill
+    def _start_backfill(self) -> None:
+        """Manual league-launch history backfill (0.5.0). Never automatic."""
+        if self._backfill_worker and self._backfill_worker.isRunning():
+            return
+        if not self.market:
+            self.backfill_status.setText("Load prices first — the backfill needs the current item list.")
+            return
+        from poe2_market_ml.data.backfill import BACKFILL_LIMIT, details_id_map
+        self._backfill_seq += 1
+        self.backfill_btn.setEnabled(False)
+        self.backfill_status.setText(
+            f"Backfilling top {BACKFILL_LIMIT} items by volume from league launch…")
+        self._backfill_worker = BackfillWorker(
+            self.league, list(self.market.items), details_id_map(self.db, self.league),
+            seq=self._backfill_seq)
+        self._backfill_worker.done.connect(self._on_backfill_done)
+        self._backfill_worker.failed.connect(self._on_backfill_failed)
+        self._backfill_worker.start()
+        log.info("backfill #%d started from Settings", self._backfill_seq)
+
+    def _on_backfill_done(self, result) -> None:
+        self.backfill_btn.setEnabled(True)
+        self.backfill_status.setText(result.summary())
+        log.info("backfill done: %s", result.summary())
+        if result.failed:
+            log.info("backfill failures: %s", "; ".join(f"{n} ({r})" for n, r in result.failed[:10]))
+        # New history changes what the model can train on — retrain on
+        # the loaded items so forecasts pick up the backfilled days.
+        if self.market and result.stored:
+            self._start_ml_training(list(self.market.items), self.league)
+
+    def _on_backfill_failed(self, msg: str) -> None:
+        self.backfill_btn.setEnabled(True)
+        self.backfill_status.setText("Backfill failed — prices are unaffected. See the log for details.")
+        log.warning("backfill failed: %s", msg)
 
 
 def main() -> None:

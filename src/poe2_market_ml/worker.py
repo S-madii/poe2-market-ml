@@ -31,6 +31,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QThread, Signal
 
+from poe2_market_ml.data.backfill import backfill_history
 from poe2_market_ml.data.fetcher import (
     EXCHANGE_CATEGORIES,
     MarketData,
@@ -146,6 +147,36 @@ class DataWorker(QThread):
             self.done.emit(result)
         except Exception as exc:  # keep the UI alive no matter what
             log.exception("worker #%d failed after %.1fs", self.seq, time.monotonic() - started)
+            self.failed.emit(f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=3)}")
+
+
+class BackfillWorker(QThread):
+    """League-launch history backfill on its own thread (0.5.0).
+
+    Manual only — MainWindow starts it from the Settings button. The
+    run is sequential and rate-limited inside backfill_history(); a
+    failure for one item never fails the run, it is collected in the
+    result. Network errors that escape the per-item handling still
+    report via failed, never crash the UI.
+    """
+
+    done = Signal(object)  # BackfillResult
+    failed = Signal(str)
+
+    def __init__(self, league: str, items: list, details_ids: dict, seq: int = 0) -> None:
+        super().__init__()
+        self.league, self.items, self.details_ids, self.seq = league, list(items), details_ids, seq
+
+    def run(self) -> None:
+        started = time.monotonic()
+        log.info("backfill #%d started: league=%r items=%d", self.seq, self.league, len(self.items))
+        try:
+            db = MarketDatabase()
+            result = backfill_history(db, self.league, self.items, self.details_ids)
+            log.info("backfill #%d finished in %.1fs: %s", self.seq, time.monotonic() - started, result.summary())
+            self.done.emit(result)
+        except Exception as exc:  # keep the UI alive no matter what
+            log.exception("backfill #%d failed after %.1fs", self.seq, time.monotonic() - started)
             self.failed.emit(f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=3)}")
 
 
