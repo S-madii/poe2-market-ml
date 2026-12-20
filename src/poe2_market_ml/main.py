@@ -88,7 +88,17 @@ from poe2_market_ml.domain.xp_tracker import XpEntry, validate_entry, xp_summary
 from poe2_market_ml.platform.clipboard_watch import parse_item_text
 from poe2_market_ml.data.storage import APP_DIR, CACHE_TTL_SECONDS, DATA_DIR, MarketDatabase
 from poe2_market_ml.platform import desktop_integration
-from poe2_market_ml.ui.tabs import card, ghost, make_view, notify_send, section, set_empty_hint, subtle
+from poe2_market_ml.ui.tabs import (
+    card,
+    fit_column_widths,
+    ghost,
+    make_view,
+    make_widget_table_resizable,
+    notify_send,
+    section,
+    set_empty_hint,
+    subtle,
+)
 from poe2_market_ml.ui.theme import GOLD, GREEN, MUTED, RED
 from poe2_market_ml.ui.widgets import (
     OBJ_ROLE,
@@ -565,7 +575,8 @@ class MainWindow(QMainWindow):
         # "Uncut Spirit Gem (Level 14)" truncates.
         self.adv_view, self.adv_proxy = make_view(
             self.adv_model, spark_cols=(5,), badge_cols=(2, 10), rank_col=0,
-            fixed_widths={0: 32, 2: 78, 3: 52, 4: 52, 6: 64, 7: 54, 8: 40, 9: 48, 10: 52, 11: 80})
+            fixed_widths={0: 32, 2: 78, 3: 52, 4: 52, 6: 64, 7: 54, 8: 40, 9: 48, 10: 52, 11: 80},
+            settings=self.settings, widths_key="advisor")
         set_empty_hint(self.adv_view, "Loading prices from poe.ninja…")
         self.adv_view.setMinimumHeight(220)
         self.adv_view.selectionModel().selectionChanged.connect(self._on_adv_selected)
@@ -792,10 +803,8 @@ class MainWindow(QMainWindow):
         self.stash_table.setSelectionMode(QAbstractItemView.NoSelection)
         self.stash_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         sh = self.stash_table.horizontalHeader()
-        sh.setSectionResizeMode(QHeaderView.ResizeToContents)
         sh.setSectionResizeMode(0, QHeaderView.Stretch)
-        sh.setSectionResizeMode(6, QHeaderView.Fixed)  # room for the ✕ button
-        self.stash_table.setColumnWidth(6, 46)
+        make_widget_table_resizable(self.stash_table, self.settings, "stash", fixed_cols={6: 46})
         self.stash_table.setMinimumHeight(200)
         # Sorting (0.3.2): the Advisor/Flip/Buy lists sort, the stash list
         # did not — clicking a header did nothing. Sort the entries and
@@ -825,7 +834,8 @@ class MainWindow(QMainWindow):
             Col("ex", "Exalts", "num", fmt_ex),
             Col("why", "Why this order"),
         ], self.icons)
-        self.plan_view, _ = make_view(self.plan_model, stretch_col=4, sortable=False)
+        self.plan_view, _ = make_view(self.plan_model, stretch_col=4, sortable=False,
+                                      settings=self.settings, widths_key="plan")
         self.plan_view.setMinimumHeight(180)
         set_empty_hint(self.plan_view, "Add sellable items to your stash to get a sell plan.")
         # 0.5.0: double-click a step to log it as sold (same as Sold below).
@@ -904,7 +914,8 @@ class MainWindow(QMainWindow):
             Col("conf", "Confidence", "badge"),
         ], self.icons)
         self.flip_view, _ = make_view(self.flip_model, badge_cols=(11,), stretch_col=2,
-                                      fixed_widths={7: 64, 8: 112, 9: 76, 10: 82})
+                                      fixed_widths={7: 64, 8: 112, 9: 76, 10: 82},
+                                      settings=self.settings, widths_key="flip")
         self.flip_view.setColumnWidth(11, 190)
         set_empty_hint(self.flip_view, "No profitable conversions right now.")
         lay.addWidget(self.flip_view, stretch=1)
@@ -979,10 +990,8 @@ class MainWindow(QMainWindow):
         self.watch_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.watch_table.setSelectionMode(QAbstractItemView.NoSelection)
         wh = self.watch_table.horizontalHeader()
-        wh.setSectionResizeMode(QHeaderView.ResizeToContents)
         wh.setSectionResizeMode(0, QHeaderView.Stretch)
-        wh.setSectionResizeMode(5, QHeaderView.Fixed)  # room for the ✕ button
-        self.watch_table.setColumnWidth(5, 46)
+        make_widget_table_resizable(self.watch_table, self.settings, "watch", fixed_cols={5: 46})
         set_empty_hint(self.watch_table, "No price alerts yet.\nPick an item above and set a threshold.")
         self.watch_table.setMinimumHeight(160)
         lay.addWidget(self.watch_table, stretch=1)
@@ -1000,7 +1009,8 @@ class MainWindow(QMainWindow):
             Col("cond", "Condition"),
             Col("price", "Price then (Ex)", "num", fmt_ex),
         ], self.icons)
-        v, _ = make_view(self.alert_hist_model, sortable=False)
+        v, _ = make_view(self.alert_hist_model, sortable=False,
+                      settings=self.settings, widths_key="alerts")
         set_empty_hint(v, "No alerts have fired yet.")
         v.setMinimumHeight(140)
         hl.addWidget(v, stretch=1)
@@ -1066,7 +1076,8 @@ class MainWindow(QMainWindow):
             Col("vs_high", "vs 7d High", "num", fmt_pct),
             Col("liq", "Liq", "num", lambda v: f"{v:.0f}", liq_color),
         ], self.icons)
-        self.buy_view, self.buy_proxy = make_view(self.buy_model, badge_cols=(1,), stretch_col=0)
+        self.buy_view, self.buy_proxy = make_view(self.buy_model, badge_cols=(1,), stretch_col=0,
+                                                  settings=self.settings, widths_key="buy")
         self.buy_view.setMinimumHeight(200)
         set_empty_hint(self.buy_view, "No liquid items are trading below their 7-day median.")
         self.buy_view.sortByColumn(4, Qt.AscendingOrder)
@@ -1106,13 +1117,10 @@ class MainWindow(QMainWindow):
         self.shop_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.shop_table.setSelectionMode(QAbstractItemView.NoSelection)
         sh = self.shop_table.horizontalHeader()
-        sh.setSectionResizeMode(QHeaderView.ResizeToContents)
         sh.setSectionResizeMode(0, QHeaderView.Stretch)
-        sh.setSectionResizeMode(5, QHeaderView.Fixed)  # room for the ✕ button
-        self.shop_table.setColumnWidth(5, 46)
+        # Qty stays fixed (76px): the spinbox inside it needs a fixed home.
+        make_widget_table_resizable(self.shop_table, self.settings, "shop", fixed_cols={1: 76, 5: 46})
         set_empty_hint(self.shop_table, "Your shopping list is empty.\nDouble-click a dip on the left to add it.")
-        sh.setSectionResizeMode(1, QHeaderView.Fixed)
-        self.shop_table.setColumnWidth(1, 76)
         self.shop_table.setMinimumHeight(200)
         r.addWidget(self.shop_table, stretch=1)
 
@@ -1219,6 +1227,7 @@ class MainWindow(QMainWindow):
             rm.clicked.connect(lambda _=False, iid=e.item_id: (self.db.delete_shopping(self.league, iid), self.refresh_shopping()))
             t.setCellWidget(r, 5, rm)
         t.setUpdatesEnabled(True)
+        fit_column_widths(t)
         self._set_shop_summary(summary, len(entries))
 
     def _set_shop_summary(self, summary, n_entries: int) -> None:
@@ -1359,7 +1368,8 @@ class MainWindow(QMainWindow):
             Col("total", "Total (Ex)", "num", fmt_ex),
         ], self.icons)
         self.pc_hist_rows: list[dict] = []
-        v, _ = make_view(self.pc_hist_model, sortable=False)
+        v, _ = make_view(self.pc_hist_model, sortable=False,
+                      settings=self.settings, widths_key="pc_hist")
         set_empty_hint(v, "Items you Ctrl+C in-game show up here.")
         # Inside the tab's scroll area a table takes its minimum height
         # and scrolls internally; without one it collapses to a sliver.
@@ -1386,7 +1396,8 @@ class MainWindow(QMainWindow):
             Col("div", "Divine each", "num", fmt_ex),
             Col("vol", "24h volume (Div)", "num", fmt_ex),
         ], self.icons)
-        ev, _ = make_view(self.ex_model, sortable=False)
+        ev, _ = make_view(self.ex_model, sortable=False,
+                       settings=self.settings, widths_key="exchange")
         set_empty_hint(ev, "Load prices to see exchange ratios.")
         ev.setMinimumHeight(220)
         e.addWidget(ev, stretch=1)
@@ -1594,7 +1605,8 @@ class MainWindow(QMainWindow):
                 lambda v: GREEN if v is not None and v > 0 else (RED if v is not None and v < 0 else None)),
             Col("notes", "Notes"),
         ], self.icons)
-        self.ledger_view, _ = make_view(self.ledger_model, stretch_col=1)
+        self.ledger_view, _ = make_view(self.ledger_model, stretch_col=1,
+                                     settings=self.settings, widths_key="ledger")
         # The Profit tab has no scroll area of its own: without a minimum
         # the table was squeezed to ~1 visible row under the Log-a-sale
         # card at 768px height. 180px shows ~5 rows; the tab still fits.
@@ -1975,7 +1987,8 @@ class MainWindow(QMainWindow):
             Col("total", "Total (Ex)", "num", fmt_ex),
             Col("share", "Share", "num", lambda v: f"{v:.1f}%"),
         ], self.icons)
-        self.pf_view, _ = make_view(self.pf_model, stretch_col=0, sortable=False)
+        self.pf_view, _ = make_view(self.pf_model, stretch_col=0, sortable=False,
+                                 settings=self.settings, widths_key="portfolio")
         set_empty_hint(self.pf_view, "Your stash is empty.\nAdd items in My Stash to see their value here.")
         lay.addWidget(self.pf_view, stretch=1)
         self.pf_unpriced = subtle("")
@@ -3179,6 +3192,7 @@ class MainWindow(QMainWindow):
             t.setCellWidget(r, 6, rm)
         self._stash_loading = False
         t.setUpdatesEnabled(True)
+        fit_column_widths(t)
         if _stash_bar is not None:
             _stash_bar.setValue(_stash_pos)
         self.refresh_plan()
@@ -3494,6 +3508,7 @@ class MainWindow(QMainWindow):
             rm.clicked.connect(lambda _=False, wid=w.watch_id: (self.db.delete_watch(wid), self.refresh_watchlist()))
             t.setCellWidget(r, 5, rm)
         t.setUpdatesEnabled(True)
+        fit_column_widths(t)
 
     # ------------------------------------------------------------ price check
     def _on_pc_toggled(self, on: bool) -> None:

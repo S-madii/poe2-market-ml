@@ -723,25 +723,28 @@ class TreemapView(QWidget):
             lines = [name, price, pct]
         # Line counts are gated on the button's own measured font
         # heights, not guesses: a tile shows only as many lines as fit
-        # inside it with the icon and padding.
-        fm = QFontMetrics(self._sized_font(13))
-        if w >= 104 and text_h >= 3 * fm.height() + 4:
+        # inside it with the icon and padding. The gate uses the
+        # button's fontMetrics, the same measure the smoke audit uses
+        # (lines * height + 8 for padding): the stylesheet font-size
+        # does not change fontMetrics, so sizing by the styled size
+        # let a 59px tile show 3 lines that need 62px.
+        fm = btn.fontMetrics()
+        if w >= 104 and text_h >= 3 * fm.height() + 8:
             self._style_tile(btn, 13)
-            shown = [fm.elidedText(lines[0], Qt.ElideRight, max(10, w - 8)),
+            shown = [QFontMetrics(self._sized_font(13)).elidedText(lines[0], Qt.ElideRight, max(10, w - 8)),
                      lines[1], lines[2]]
             btn.setText("\n".join(shown))
             return
-        fm = QFontMetrics(self._sized_font(11))
-        if w >= 72 and text_h >= 3 * fm.height() + 4:
+        if w >= 72 and text_h >= 3 * fm.height() + 8:
             self._style_tile(btn, 11)
-            shown = [fm.elidedText(lines[0], Qt.ElideRight, max(10, w - 8)),
+            shown = [QFontMetrics(self._sized_font(11)).elidedText(lines[0], Qt.ElideRight, max(10, w - 8)),
                      lines[1], lines[2]]
             btn.setText("\n".join(shown))
             return
-        if w >= 58 and text_h >= 2 * fm.height() + 4:
+        if w >= 58 and text_h >= 2 * fm.height() + 8:
             self._style_tile(btn, 11)
             second = lines[2] if pct is not None else lines[1]
-            btn.setText(f"{fm.elidedText(name, Qt.ElideRight, max(10, w - 8))}\n{second}")
+            btn.setText(f"{QFontMetrics(self._sized_font(11)).elidedText(name, Qt.ElideRight, max(10, w - 8))}\n{second}")
             return
         self._style_tile(btn, 10)
         fm = QFontMetrics(self._sized_font(10))
