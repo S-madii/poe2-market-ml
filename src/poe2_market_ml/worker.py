@@ -180,6 +180,38 @@ class BackfillWorker(QThread):
             self.failed.emit(f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=3)}")
 
 
+class SnapshotSyncWorker(QThread):
+    """Merge the GitHub Actions snapshots branch on its own thread (0.5.1).
+
+    Manual only — MainWindow starts it from the Settings button. The
+    merge itself is row-level (see data/sync.py): it never replaces the
+    local database file, so a failure here can only leave the local
+    data untouched, never lose it.
+    """
+
+    done = Signal(object)  # SyncResult | None
+    failed = Signal(str)
+
+    def __init__(self, force: bool = False, seq: int = 0) -> None:
+        super().__init__()
+        self.force, self.seq = force, seq
+
+    def run(self) -> None:
+        from poe2_market_ml.data.sync import pull_snapshots
+
+        started = time.monotonic()
+        log.info("snapshot sync #%d started (force=%s)", self.seq, self.force)
+        try:
+            result = pull_snapshots(force=self.force)
+            log.info("snapshot sync #%d finished in %.1fs: %s",
+                     self.seq, time.monotonic() - started,
+                     result.summary() if result else "nothing to merge")
+            self.done.emit(result)
+        except Exception as exc:  # keep the UI alive no matter what
+            log.exception("snapshot sync #%d failed after %.1fs", self.seq, time.monotonic() - started)
+            self.failed.emit(f"{type(exc).__name__}: {exc}\n{traceback.format_exc(limit=3)}")
+
+
 class MLWorker(QThread):
     """Trains the price forecaster on its own thread, after the data load.
 

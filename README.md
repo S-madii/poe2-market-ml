@@ -87,14 +87,17 @@ The model trains on the 7-day sparkline plus your own daily closes, which need 8
 
 ## Hourly price collector (GitHub Actions)
 
-`.github/workflows/collector.yml` runs `scripts/collector.py` once an hour (cron `17 * * * *`, plus a manual run) on GitHub's runners, so snapshots keep accumulating even when no machine at home is on. It restores `market_history.db` from the orphan branch `data/snapshots` if it exists, collects one snapshot, then force-pushes the DB as a single commit to `data/snapshots` — main's history stays clean. Scheduled workflows only run from `main`, so this starts working after the branch merges.
+`.github/workflows/collector.yml` runs `scripts/collector.py` once an hour (cron `17 * * * *`, plus a manual run) on GitHub's runners, so snapshots keep accumulating even when no machine at home is on. It restores `market_history.db` from the orphan branch `data/snapshots` if it exists, collects one snapshot, then force-pushes the DB as a single commit to `data/snapshots` — main's history stays clean. Scheduled workflows only run from `main`.
 
-To pull the collected history onto your machine (close the app first):
+The app merges that history into your local database automatically at startup, at most once a day, before it loads prices — snapshots and backfill rows only, never your stash, sales ledger, watchlist or settings. It never replaces your database file. Settings shows the last successful sync time, and the **Sync snapshots now** button there merges on demand. The packaged build has no git checkout, so it skips the auto-sync and only syncs when you run the script below from the source install.
+
+To merge the collected history by hand:
 
 ```bash
-git fetch origin data/snapshots
-git checkout origin/data/snapshots -- market_history.db
+.venv/bin/python scripts/pull_snapshots.py --force
 ```
+
+Do not use `git checkout origin/data/snapshots -- market_history.db` for this: that replaces your whole local database file with the runner's copy, which was built from scratch and holds only snapshots — your stash, sales ledger, watchlist and settings would be wiped. The script above merges only the price-history rows and leaves everything else alone. A second run inserts nothing.
 
 ---
 

@@ -1303,5 +1303,145 @@ class BackfillTests(unittest.TestCase):
         self.assertEqual(closes["chaos"], self.DIVINE)
 
 
+class SnapshotSyncTests(unittest.TestCase):
+    """0.5.1: merging the snapshots branch must never lose local data."""
+
+    DAY1 = 1_700_000_000  # 2023-11-14
+    DAY2 = DAY1 + 86400
+    DAY3 = DAY2 + 86400
+
+    def _seed_snapshot(self, db, ts, item="chaos", value=0.05):
+        with db._connect() as conn:
+            conn.execute(
+                "INSERT INTO snapshots (fetched_at, league, category, item_id, name,"
+                " primary_value, exalt_value, chaos_value, volume_divine,"
+                " total_change_7d, sparkline_json)"
+                " VALUES (?, 'L', 'Currency', ?, 'Chaos Orb', ?, 14.0, 1.0, 100.0, 0.0, '[]')",
+                (ts, item, value),
+            )
+
+    def _seed_backfill(self, db, day, value=0.05):
+        with db._connect() as conn:
+            conn.execute(
+                "INSERT INTO backfill_closes (league, item_id, name, category, day,"
+                " primary_value, exalt_value, chaos_value, volume_divine, fetched_at)"
+                " VALUES ('L', 'chaos', 'Chaos Orb', 'Currency', ?, ?, 14.0, 1.0, 100.0, ?)",
+                (day, value, self.DAY1),
+            )
+
+    def test_merge_preserves_local_tables(self):
+        from poe2_market_ml.data.sync import merge_snapshot_db
+
+        local, remote = _db(), _db()
+        local.upsert_stash("L", "chaos", "Chaos Orb", 5, 1)
+        local.add_sale("L", "chaos", "Chaos Orb", "Currency", 2, 14.0, None,
+                       sold_at=self.DAY1)
+        local.add_watch("L", "chaos", "Chaos Orb", "above", 10.0)
+        self._seed_snapshot(local, self.DAY1, value=0.05)
+        # Remote: same day (different hour), plus two new days, hourly pulls.
+        self._seed_snapshot(remote, self.DAY1 + 3600, value=0.06)
+        self._seed_snapshot(remote, self.DAY1 + 7200, value=0.07)
+        self._seed_snapshot(remote, self.DAY2, value=0.08)
+        self._seed_snapshot(remote, self.DAY3, value=0.09)
+        self._seed_backfill(remote, "2023-11-16", value=0.08)
+        result = merge_snapshot_db(local.db_path, remote.db_path)
+        self.assertEqual(result.snapshots_inserted, 2)  # day 2 and 3 only
+        self.assertEqual(result.backfill_inserted, 1)
+        # Local tables untouched: stash, sale, watch, and the day-1 price.
+        self.assertEqual(local.get_stash("L")[0].qty, 5)
+        self.assertEqual(len(local.get_sales("L")), 1)
+        self.assertEqual(len(local.get_watchlist("L")), 1)
+        closes = local.get_daily_closes("L")
+        self.assertEqual(len(closes["chaos"]), 3)
+        self.assertAlmostEqual(closes["chaos"][0], 0.05)  # local day 1 wins
+
+    def test_merge_is_idempotent(self):
+        from poe2_market_ml.data.sync import merge_snapshot_db
+
+        local, remote = _db(), _db()
+        self._seed_snapshot(remote, self.DAY2, value=0.08)
+        self._seed_backfill(remote, "2023-11-16", value=0.08)
+        first = merge_snapshot_db(local.db_path, remote.db_path)
+        self.assertEqual((first.snapshots_inserted, first.backfill_inserted), (1, 1))
+        second = merge_snapshot_db(local.db_path, remote.db_path)
+        self.assertEqual((second.snapshots_inserted, second.backfill_inserted), (0, 0))
+
+    def test_merge_backfill_never_overwrites_local(self):
+        from poe2_market_ml.data.sync import merge_snapshot_db
+
+        local, remote = _db(), _db()
+        self._seed_backfill(local, "2023-11-16", value=99.0)
+        self._seed_backfill(remote, "2023-11-16", value=0.08)
+        result = merge_snapshot_db(local.db_path, remote.db_path)
+        self.assertEqual(result.backfill_inserted, 0)
+        self.assertAlmostEqual(local.get_backfill_closes("L")["chaos"]["2023-11-16"], 99.0)
+
+    def test_merge_remote_without_backfill_table(self):
+        import sqlite3
+
+        from poe2_market_ml.data.sync import merge_snapshot_db
+
+        local = _db()
+        remote_path = Path(tempfile.mkdtemp()) / "old.db"
+        conn = sqlite3.connect(remote_path)
+        conn.execute(
+            "CREATE TABLE snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " fetched_at INTEGER NOT NULL, league TEXT NOT NULL, category TEXT NOT NULL,"
+            " item_id TEXT NOT NULL, name TEXT NOT NULL, primary_value REAL NOT NULL,"
+            " exalt_value REAL NOT NULL, chaos_value REAL NOT NULL, volume_divine REAL NOT NULL,"
+            " total_change_7d REAL NOT NULL, sparkline_json TEXT NOT NULL)")
+        conn.execute(
+            "INSERT INTO snapshots (fetched_at, league, category, item_id, name,"
+            " primary_value, exalt_value, chaos_value, volume_divine, total_change_7d,"
+            " sparkline_json) VALUES (?, 'L', 'Currency', 'chaos', 'Chaos Orb',"
+            " 0.08, 14.0, 1.0, 100.0, 0.0, '[]')", (self.DAY2,))
+        conn.commit()
+        conn.close()
+        result = merge_snapshot_db(local.db_path, remote_path)
+        self.assertEqual((result.snapshots_inserted, result.backfill_seen), (1, 0))
+
+    def test_corrupt_remote_raises(self):
+        from poe2_market_ml.data.sync import merge_snapshot_db
+
+        local = _db()
+        bad = Path(tempfile.mkdtemp()) / "bad.db"
+        bad.write_bytes(b"not a database at all")
+        with self.assertRaises(ValueError):
+            merge_snapshot_db(local.db_path, bad)
+
+    def test_missing_branch_returns_none(self):
+        from poe2_market_ml.data.sync import fetch_remote_db, pull_snapshots
+
+        # Not a git checkout at all.
+        self.assertIsNone(fetch_remote_db(Path(tempfile.mkdtemp())))
+        # A git repo with no origin and no snapshots branch.
+        import subprocess
+
+        repo = Path(tempfile.mkdtemp())
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        self.assertIsNone(fetch_remote_db(repo))
+        self.assertIsNone(pull_snapshots(_db().db_path, repo))
+
+    def test_sync_state_once_a_day(self):
+        from poe2_market_ml.data.sync import pull_snapshots
+
+        db = _db()
+        self.assertIsNone(db.get_last_snapshot_sync())
+        db.record_snapshot_sync(1_700_000_000)
+        self.assertEqual(db.get_last_snapshot_sync(), 1_700_000_000)
+        # Synced "recently" (mock time forward to just after the record):
+        # pull must skip without touching git.
+        import time as _t
+
+        real = _t.time
+        try:
+            _t.time = lambda: 1_700_000_100.0
+            result = pull_snapshots(db.db_path, Path(tempfile.mkdtemp()))
+            self.assertIsNotNone(result)
+            self.assertTrue(result.skipped)
+        finally:
+            _t.time = real
+
+
 if __name__ == "__main__":
     unittest.main()
