@@ -18,7 +18,16 @@ from PySide6.QtCharts import (
 from PySide6.QtCore import (QAbstractTableModel, QDateTime, QEvent, QMargins, QModelIndex, QObject, QPointF, QRectF,
                             QSortFilterProxyModel, Qt)
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import QAbstractItemView, QFrame, QLabel, QStyle, QStyledItemDelegate, QVBoxLayout
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QFrame,
+    QLabel,
+    QPushButton,
+    QStyle,
+    QStyledItemDelegate,
+    QVBoxLayout,
+    QWidget,
+)
 
 from poe2_market_ml.ui.theme import BLUE as _BLUE  # noqa: F401  (re-exported for callers)
 from poe2_market_ml.ui.theme import (
@@ -304,13 +313,20 @@ class KpiCard(QFrame):
         self.value = QLabel(value)
         self.value.setObjectName("CardValue")
         self.value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.sub = QLabel("")
+        self.sub.setObjectName("CardSub")
         lay.addWidget(self.label)
         lay.addWidget(self.value)
+        lay.addWidget(self.sub)
 
-    def set(self, value: str, tooltip: str = "", color: str | None = None) -> None:
+    def set(self, value: str, tooltip: str = "", color: str | None = None,
+            sub: str = "", sub_color: str | None = None) -> None:
         self.value.setText(value)
         self.setToolTip(tooltip)
         self.value.setStyleSheet(f"color: {color};" if color else "")
+        self.sub.setText(sub)
+        self.sub.setStyleSheet(f"color: {sub_color};" if sub_color else "")
+        self.sub.setVisible(bool(sub))
 
 
 # ------------------------------------------------------------------------- chart
@@ -538,3 +554,101 @@ def liq_color(v: Any) -> str | None:
         return None
     v = float(v)
     return GREEN if v >= 45 else (RED if v < 12 else None)
+
+
+# ------------------------------------------------------------------- treemap
+class TreemapView(QWidget):
+    """A treemap of buttons: each tile's area is proportional to its
+    item's 24h volume, tiles fill the whole view with no overlap and no
+    gap (a 2px inset on each tile leaves the thin dark gaps between
+    them). Text is elided to the tile it sits in — a small tile shows a
+    shortened name, never text drawn outside its bounds. The layout is
+    recomputed on every resize, so it holds at 1000x600 and 1280x760."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.tiles: list = []
+        self._on_open: Callable[[str], None] | None = None
+        self._buttons: list[QPushButton] = []
+        self.setMinimumSize(600, 300)
+
+    def set_tiles(self, tiles: list, on_open: Callable[[str], None]) -> None:
+        from poe2_market_ml.domain.marketmap import tile_color
+
+        # Buttons are reused, not deleted and recreated: deleteLater only
+        # takes effect when the real event loop runs, so under manual
+        # event pumping the old buttons lingered and overlapped the new
+        # ones. Unused pool buttons are hidden.
+        self.tiles = list(tiles)
+        self._on_open = on_open
+        while len(self._buttons) < len(self.tiles):
+            btn = QPushButton(self)
+            btn.clicked.connect(self._on_tile_clicked)
+            self._buttons.append(btn)
+        for i, tile in enumerate(self.tiles):
+            btn = self._buttons[i]
+            btn.setProperty("item_id", tile.item.item_id)
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {tile_color(tile.change_7d)}; color: #fffdf7; "
+                f"border: none; border-radius: 4px; padding: 4px; font-weight: 700; text-align: center; }}"
+            )
+            btn.setToolTip(f"{tile.item.name} — {fmt_ex(tile.item.exalt_value)} Ex, "
+                           f"{tile.item.volume_divine:,.0f} Divine traded in 24h, "
+                           f"7d change {tile.change_7d:+.1f}%")
+            btn.show()
+        for btn in self._buttons[len(self.tiles):]:
+            btn.hide()
+            btn.setGeometry(0, 0, 0, 0)
+        self._relayout()
+
+    def _on_tile_clicked(self) -> None:
+        btn = self.sender()
+        if btn is not None and self._on_open is not None:
+            self._on_open(str(btn.property("item_id")))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._relayout()
+
+    def _relayout(self) -> None:
+        from poe2_market_ml.domain.marketmap import layout_treemap
+
+        if not self.tiles or not self._buttons:
+            return
+        layout_treemap(self.tiles, max(1, self.width()), max(1, self.height()))
+        for tile, btn in zip(self.tiles, self._buttons):
+            x, y, w, h = tile.rect
+            # 2px inset: the dark ground shows through as the gap.
+            btn.setGeometry(int(x) + 1, int(y) + 1, max(4, int(w) - 2), max(4, int(h) - 2))
+            self._label_button(btn, tile, int(w) - 2, int(h) - 2)
+
+    def _label_button(self, btn: QPushButton, tile, w: int, h: int) -> None:
+        name = tile.item.name
+        price = f"{fmt_ex(tile.item.exalt_value)} Ex"
+        pct = f"{tile.change_7d:+.1f}%"
+        if h < 22:
+            # Too small for any text: a bare coloured tile, with the
+            # name and price in the tooltip. Text would clip otherwise.
+            btn.setText("")
+            return
+        # Line counts are gated on the button's own measured font
+        # heights, not guesses: a tile shows only as many lines as fit
+        # inside it with the button padding. A 3-line tile at 1000x600
+        # was showing its % line half-clipped before this.
+        btn.setFont(self._sized_font(13))
+        if w >= 110 and h >= 3 * btn.fontMetrics().height() + 8:
+            btn.setText(f"{btn.fontMetrics().elidedText(name, Qt.ElideRight, max(10, w - 8))}\n{price}\n{pct}")
+            return
+        btn.setFont(self._sized_font(11))
+        if w >= 60 and h >= 2 * btn.fontMetrics().height() + 8:
+            btn.setText(f"{btn.fontMetrics().elidedText(name, Qt.ElideRight, max(10, w - 8))}\n{pct}")
+            return
+        btn.setFont(self._sized_font(10))
+        btn.setText(btn.fontMetrics().elidedText(name, Qt.ElideRight, max(10, w - 8)))
+
+    @staticmethod
+    def _sized_font(px: int) -> QFont:
+        f = QFont()
+        f.setPixelSize(px)
+        f.setBold(True)
+        return f

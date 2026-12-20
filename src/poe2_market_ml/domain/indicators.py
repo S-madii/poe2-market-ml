@@ -110,3 +110,66 @@ def rsi_label(value: float | None) -> str:
     if value <= 30:
         return f"{value:.0f} (low — price has fallen fast)"
     return f"{value:.0f} (neutral)"
+
+
+# ------------------------------------------------------- change over a window
+# poe.ninja's sparkline points are cumulative % changes against the price
+# 7 days ago, so the last point equals totalChange. The change over the
+# most recent day is the ratio of the last two points, not the last point
+# itself — the last point alone is the 7-day move, not a 24h move.
+def change_24h(sparkline: list[float]) -> float | None:
+    """% change over the most recent day, or None without two points."""
+    if len(sparkline) < 2:
+        return None
+    prev = 1.0 + sparkline[-2] / 100.0
+    if prev <= 0:
+        return None
+    return ((1.0 + sparkline[-1] / 100.0) / prev - 1.0) * 100.0
+
+
+def display_change_7d(name: str, total_change_7d: float) -> float:
+    """7d % as shown next to a price in Exalts. Exalted Orb is the unit
+    those prices are in — 1 Ex is always 1 Ex — so its change is 0.0%,
+    not the -66% its Divine-denominated price moved while Divine rose
+    against Exalted in launch week."""
+    if name == "Exalted Orb":
+        return 0.0
+    return total_change_7d
+
+
+# -------------------------------------------------------------- movers filter
+# A mover must be genuinely liquid. The old bar (a log-scaled liquidity
+# score of 12) passed items trading 4 Divine a day, and in launch week
+# the 7d window covers the whole market repricing by hundreds of percent,
+# so the 7d movers were thin uniques at +3020% and -95%. Movers therefore
+# use the 24h change, a real volume floor in Divine, and a price cap that
+# keeps single-listing items out. Fewer than 5 may pass — the list is
+# never padded with thin items to reach 5.
+MIN_MOVER_VOLUME_DIVINE = 1000.0
+MAX_MOVER_EXALT_VALUE = 1000.0
+MIN_MOVER_SPARK_POINTS = 7
+
+
+def liquid_movers(items) -> tuple[list, list, int]:
+    """(rising, falling, hidden) by 24h change. Each list holds at most 5
+    items, in move order. `hidden` counts the items that failed the
+    liquidity bar, so the UI can say how many were left out."""
+    from poe2_market_ml.data.fetcher import MarketItem  # local: avoids a cycle
+
+    passing: list[tuple[MarketItem, float]] = []
+    for it in items:
+        if it.volume_divine < MIN_MOVER_VOLUME_DIVINE:
+            continue
+        if it.exalt_value > MAX_MOVER_EXALT_VALUE:
+            continue
+        if len(it.sparkline) < MIN_MOVER_SPARK_POINTS:
+            continue
+        if it.name == "Exalted Orb":
+            continue
+        chg = change_24h(it.sparkline)
+        if chg is None:
+            continue
+        passing.append((it, chg))
+    rising = [it for it, _ in sorted(passing, key=lambda t: t[1], reverse=True)[:5]]
+    falling = [it for it, _ in sorted(passing, key=lambda t: t[1])[:5]]
+    return rising, falling, len(items) - len(passing)

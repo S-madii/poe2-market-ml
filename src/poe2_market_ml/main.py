@@ -70,11 +70,14 @@ from poe2_market_ml.domain.indicators import (
     MIN_DAYS as INDICATOR_MIN_DAYS,
     bollinger,
     build_daily_ohlc,
+    change_24h,
+    display_change_7d,
+    liquid_movers,
     moving_average,
     rsi,
     rsi_label,
 )
-from poe2_market_ml.domain.marketmap import tile_color, treemap_tiles
+from poe2_market_ml.domain.marketmap import treemap_tiles
 from poe2_market_ml.domain.portfolio import value_portfolio
 from poe2_market_ml.platform.clipboard_watch import ClipboardWatcher, ParsedItem, match_market_item
 from poe2_market_ml.data.fetcher import EXCHANGE_CATEGORIES, MarketData, MarketItem
@@ -95,6 +98,7 @@ from poe2_market_ml.ui.widgets import (
     KpiCard,
     PriceChart,
     RowModel,
+    TreemapView,
     app_icon,
     fmt_ex,
     fmt_pct,
@@ -324,27 +328,34 @@ class MainWindow(QMainWindow):
         header = QFrame()
         header.setObjectName("HeaderBar")
         h = QHBoxLayout(header)
-        h.setContentsMargins(16, 10, 16, 10)
+        h.setContentsMargins(10, 8, 10, 8)
+        h.setSpacing(2)
         titles = QVBoxLayout()
         titles.setSpacing(0)
         t = QLabel("PoE 2 Market & Farm Advisor")
         t.setObjectName("Title")
         titles.addWidget(t)
         # 0.4.0: ML is secondary. Forecasts are info only until proven useful.
-        self.subtitle = subtle("poe.ninja live exchange · forecasts are info only, never a prediction", wrap=False)
+        self.subtitle = subtle("poe.ninja live exchange", wrap=False)
         titles.addWidget(self.subtitle)
         h.addLayout(titles)
         h.addStretch()
 
         self.act_combo = QComboBox()
         self.act_combo.addItems(list(ACTS))
+        # The header must fit at 1000px wide: cap the two wide combos so
+        # the title keeps its width instead of being squeezed away.
+        self.act_combo.setMaximumWidth(170)
         self.level_spin = QSpinBox()
         self.level_spin.setRange(1, 100)
+        self.level_spin.setMaximumWidth(64)
         self.goal_spin = QDoubleSpinBox()
         self.goal_spin.setRange(1, 100000)
         self.goal_spin.setDecimals(0)
+        self.goal_spin.setMaximumWidth(96)
         self.goal_curr = QComboBox()
         self.goal_curr.addItems(["Exalted Orb", "Chaos Orb", "Divine Orb"])
+        self.goal_curr.setMaximumWidth(128)
         for label, w in (("Stage", self.act_combo), ("Level", self.level_spin), ("Goal", self.goal_spin), ("", self.goal_curr)):
             if label:
                 h.addWidget(subtle(label, wrap=False))
@@ -377,11 +388,12 @@ class MainWindow(QMainWindow):
         kpis.setSpacing(10)
         self.k_div = KpiCard("1 Divine Orb")
         self.k_chaos = KpiCard("1 Chaos Orb")
+        self.k_ex = KpiCard("1 Exalted Orb")
         self.k_goal = KpiCard("Your goal")
         self.k_model = KpiCard("ML forecast")
         self.k_hist = KpiCard("Price history")
         self.k_sync = KpiCard("Last sync")
-        for k in (self.k_div, self.k_chaos, self.k_goal, self.k_model, self.k_hist, self.k_sync):
+        for k in (self.k_div, self.k_chaos, self.k_ex, self.k_goal, self.k_model, self.k_hist, self.k_sync):
             kpis.addWidget(k)
         main.addLayout(kpis)
 
@@ -449,9 +461,23 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- advisor
     def _build_advisor_tab(self) -> QWidget:
+        # 0.7.0: the tab scrolls. At 1000x600 it has 327px for a bar, a
+        # hint, a table and the movers card; the plain layout squeezed
+        # the table to one half-visible row. Inside a scroll area the
+        # table keeps a minimum height and the movers sit below the fold
+        # at the minimum size instead of crushing the table.
         w = QWidget()
-        lay = QVBoxLayout(w)
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        body = QWidget()
+        lay = QVBoxLayout(body)
         lay.setContentsMargins(10, 10, 10, 10)
+        scroll.setWidget(body)
+        outer.addWidget(scroll)
 
         bar = QHBoxLayout()
         self.adv_cat = QComboBox()
@@ -491,14 +517,20 @@ class MainWindow(QMainWindow):
             Col("chaos", "Ch", "num", fmt_ex),
             Col("spark", "7d", "spark"),
             Col("chg", "7d %", "num", fmt_pct, pct_color),
-            Col("fc", "24h", "num", fmt_pct, pct_color, tooltip="Model forecast of next-day price change"),
+            # "Fcst", not "24h": this column is the ML forecast of the
+            # next-day change, info only. It reads 0.0% while the model
+            # has not beaten the flat baseline — that is the forecast
+            # being off, not a 24h price change of zero.
+            Col("fc", "Fcst", "num", fmt_pct, pct_color, tooltip="Model forecast of next-day price change, info only — 0.0% while the model has not beaten the flat baseline"),
             Col("liq", "Liq", "num", lambda v: f"{v:.0f}", liq_color, tooltip="0-100, based on 24h trade volume"),
             Col("units", "Goal", "num", lambda v: f"{v:.1f}×" if v < 1e6 else "—",
                 tooltip="How many you need to sell to reach your goal"),
             # 0.5.2: Keep column at the end, so the existing column
-            # indices (Signal is 2, 7d % / 24h are 6 / 7) do not move.
+            # indices (Signal is 2, 7d % / Fcst are 6 / 7) do not move.
             Col("keep", "Keep", "badge",
                 tooltip="KEEP = worth keeping for crafting/trading, sell only the surplus. Advice only — it does not change the ranking or the sell plan"),
+            Col("vol", "Vol (Div)", "num", lambda v: f"{v:,.0f}",
+                tooltip="24h traded volume, in Divine Orbs"),
         ], self.icons)
         # Fixed widths for every compact column (0.3.2): ResizeToContents
         # let the numeric columns grow with their widest value and squeeze
@@ -518,8 +550,9 @@ class MainWindow(QMainWindow):
         # "Uncut Spirit Gem (Level 14)" truncates.
         self.adv_view, self.adv_proxy = make_view(
             self.adv_model, spark_cols=(5,), badge_cols=(2, 10), rank_col=0,
-            fixed_widths={0: 40, 2: 80, 3: 58, 4: 58, 6: 72, 7: 66, 8: 48, 9: 60, 10: 56})
+            fixed_widths={0: 32, 2: 78, 3: 52, 4: 52, 6: 64, 7: 54, 8: 40, 9: 48, 10: 52, 11: 80})
         set_empty_hint(self.adv_view, "Loading prices from poe.ninja…")
+        self.adv_view.setMinimumHeight(220)
         self.adv_view.selectionModel().selectionChanged.connect(self._on_adv_selected)
         self.adv_view.doubleClicked.connect(lambda _: self._add_selected_to_stash())
         self.adv_view.horizontalHeader().sortIndicatorChanged.connect(self._on_adv_sort_changed)
@@ -623,29 +656,40 @@ class MainWindow(QMainWindow):
         split.setStretchFactor(1, 1)
         split.setHandleWidth(6)
         split.setCollapsible(1, True)
-        split.setSizes([900, 340])
+        split.setSizes([920, 320])
         self.adv_split = split
         lay.addWidget(split, stretch=1)
 
-        # 0.6.0: Movers — the 5 biggest 7d risers and fallers among liquid
-        # items (liquidity >= 12, the same bar as "Hide illiquid"). A
-        # plain list, not a chart: name, price, 7d change.
-        movers, m = card()
-        m.addWidget(section("Movers — liquid items, 7d change"))
-        mrow = QHBoxLayout()
-        rising = QVBoxLayout()
-        rising.addWidget(subtle("Rising", wrap=False))
-        self.movers_rising = QLabel("—")
-        self.movers_rising.setWordWrap(True)
-        rising.addWidget(self.movers_rising)
-        falling = QVBoxLayout()
-        falling.addWidget(subtle("Falling", wrap=False))
-        self.movers_falling = QLabel("—")
-        self.movers_falling.setWordWrap(True)
-        falling.addWidget(self.movers_falling)
-        mrow.addLayout(rising, stretch=1)
-        mrow.addLayout(falling, stretch=1)
-        m.addLayout(mrow)
+        # 0.7.0: Movers — the 5 biggest 24h risers and fallers among
+        # genuinely liquid items (see liquid_movers), as a compact grid:
+        # one row of risers, one of fallers, five cells across. The old
+        # two-column list of five lines each needed 240px and squeezed
+        # the table to nothing at 1000x600; the grid needs ~130px and the
+        # table keeps its room at both window sizes.
+        movers, m = card(margins=(16, 10, 16, 10))
+        mhead = QHBoxLayout()
+        mhead.addWidget(section("Movers — liquid items, 24h change"))
+        mhead.addStretch()
+        self.movers_trend = subtle("", wrap=False)
+        mhead.addWidget(self.movers_trend)
+        m.addLayout(mhead)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(4)
+        grid.addWidget(subtle("Rising", wrap=False), 0, 0)
+        grid.addWidget(subtle("Falling", wrap=False), 1, 0)
+        self.movers_rising: list[QLabel] = []
+        self.movers_falling: list[QLabel] = []
+        for i in range(5):
+            for row, lst in ((0, self.movers_rising), (1, self.movers_falling)):
+                cell = QLabel("—")
+                cell.setObjectName("Small")
+                cell.setWordWrap(True)
+                grid.addWidget(cell, row, i + 1)
+                lst.append(cell)
+        for c in range(1, 6):
+            grid.setColumnStretch(c, 1)
+        m.addLayout(grid)
         lay.addWidget(movers)
 
         self.adv_cat.currentTextChanged.connect(self.refresh_advisor)
@@ -656,10 +700,24 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ stash
     def _build_stash_tab(self) -> QWidget:
+        # 0.7.0: the tab scrolls. The sell-plan card needs ~410px of
+        # content; at 1000x600 the tab has 327px, and the plain layout
+        # squeezed the Export/Sold/Undo buttons to 25px. Inside a scroll
+        # area the content keeps its natural height; the tables keep a
+        # minimum height and scroll internally.
         w = QWidget()
-        lay = QHBoxLayout(w)
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        body = QWidget()
+        lay = QHBoxLayout(body)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(10)
+        scroll.setWidget(body)
+        outer.addWidget(scroll)
 
         left, l = card()
         lh = QHBoxLayout()
@@ -709,6 +767,7 @@ class MainWindow(QMainWindow):
         sh.setSectionResizeMode(0, QHeaderView.Stretch)
         sh.setSectionResizeMode(6, QHeaderView.Fixed)  # room for the ✕ button
         self.stash_table.setColumnWidth(6, 46)
+        self.stash_table.setMinimumHeight(200)
         # Sorting (0.3.2): the Advisor/Flip/Buy lists sort, the stash list
         # did not — clicking a header did nothing. Sort the entries and
         # re-render; never QTableWidget.sortItems(), which moves cell
@@ -738,6 +797,7 @@ class MainWindow(QMainWindow):
             Col("why", "Why this order"),
         ], self.icons)
         self.plan_view, _ = make_view(self.plan_model, stretch_col=4, sortable=False)
+        self.plan_view.setMinimumHeight(180)
         set_empty_hint(self.plan_view, "Add sellable items to your stash to get a sell plan.")
         # 0.5.0: double-click a step to log it as sold (same as Sold below).
         self.plan_view.doubleClicked.connect(lambda _idx: self._sold_clicked())
@@ -831,9 +891,21 @@ class MainWindow(QMainWindow):
 
     # -------------------------------------------------------------- watchlist
     def _build_watch_tab(self) -> QWidget:
+        # 0.7.0: the tab scrolls — at 1000x600 the alert form, watch
+        # table and history card together are taller than the tab, and
+        # the plain layout squeezed the Add alert button to 13px.
         w = QWidget()
-        lay = QVBoxLayout(w)
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        body = QWidget()
+        lay = QVBoxLayout(body)
         lay.setContentsMargins(10, 10, 10, 10)
+        scroll.setWidget(body)
+        outer.addWidget(scroll)
         c, cl = card()
         cl.addWidget(section("Price alerts"))
         cl.addWidget(subtle("You get a desktop notification when a price crosses your threshold "
@@ -883,6 +955,7 @@ class MainWindow(QMainWindow):
         wh.setSectionResizeMode(5, QHeaderView.Fixed)  # room for the ✕ button
         self.watch_table.setColumnWidth(5, 46)
         set_empty_hint(self.watch_table, "No price alerts yet.\nPick an item above and set a threshold.")
+        self.watch_table.setMinimumHeight(160)
         lay.addWidget(self.watch_table, stretch=1)
         hist_card, hl = card()
         hh = QHBoxLayout()
@@ -900,6 +973,7 @@ class MainWindow(QMainWindow):
         ], self.icons)
         v, _ = make_view(self.alert_hist_model, sortable=False)
         set_empty_hint(v, "No alerts have fired yet.")
+        v.setMinimumHeight(140)
         hl.addWidget(v, stretch=1)
         lay.addWidget(hist_card, stretch=1)
         return w
@@ -920,10 +994,22 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ buy & plan
     def _build_buy_tab(self) -> QWidget:
+        # 0.7.0: the tab scrolls, same as Watchlist — at 1000x600 the two
+        # cards together are taller than the tab and the Add button was
+        # squeezed to 33px.
         w = QWidget()
-        lay = QHBoxLayout(w)
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        body = QWidget()
+        lay = QHBoxLayout(body)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(10)
+        scroll.setWidget(body)
+        outer.addWidget(scroll)
 
         left, l = card()
         l.addWidget(section("BUY DIP screener (Currency Exchange)"))
@@ -952,6 +1038,7 @@ class MainWindow(QMainWindow):
             Col("liq", "Liq", "num", lambda v: f"{v:.0f}", liq_color),
         ], self.icons)
         self.buy_view, self.buy_proxy = make_view(self.buy_model, badge_cols=(1,), stretch_col=0)
+        self.buy_view.setMinimumHeight(200)
         set_empty_hint(self.buy_view, "No liquid items are trading below their 7-day median.")
         self.buy_view.sortByColumn(4, Qt.AscendingOrder)
         self.buy_view.doubleClicked.connect(self._buy_double_clicked)
@@ -997,6 +1084,7 @@ class MainWindow(QMainWindow):
         set_empty_hint(self.shop_table, "Your shopping list is empty.\nDouble-click a dip on the left to add it.")
         sh.setSectionResizeMode(1, QHeaderView.Fixed)
         self.shop_table.setColumnWidth(1, 76)
+        self.shop_table.setMinimumHeight(200)
         r.addWidget(self.shop_table, stretch=1)
 
         sums = QHBoxLayout()
@@ -1135,10 +1223,25 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ price check
     def _build_pricecheck_tab(self) -> QWidget:
+        # 0.7.0: the whole tab scrolls. Its content is taller than the
+        # tab at 1280x760, and a plain VBox squeezed every widget below
+        # its minimum height instead — labels cut in half, buttons
+        # rendered as blank gold rectangles, the paste box squashed to
+        # 9px. Inside a scroll area the content keeps its natural height
+        # and the user scrolls to the exchange table and XP tracker.
         w = QWidget()
-        lay = QVBoxLayout(w)
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        body = QWidget()
+        lay = QVBoxLayout(body)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(10)
+        scroll.setWidget(body)
+        outer.addWidget(scroll)
         top = QHBoxLayout()
         top.setSpacing(10)
 
@@ -1195,7 +1298,8 @@ class MainWindow(QMainWindow):
         l.addWidget(subtle("Or paste item text"))
         self.pc_paste = QPlainTextEdit()
         self.pc_paste.setPlaceholderText("Paste item text copied with Ctrl+C in-game…")
-        self.pc_paste.setMaximumHeight(90)
+        self.pc_paste.setMinimumHeight(100)
+        self.pc_paste.setMaximumHeight(120)
         l.addWidget(self.pc_paste)
         prow = QHBoxLayout()
         b_pc_check = QPushButton("Check pasted item")
@@ -1228,6 +1332,9 @@ class MainWindow(QMainWindow):
         self.pc_hist_rows: list[dict] = []
         v, _ = make_view(self.pc_hist_model, sortable=False)
         set_empty_hint(v, "Items you Ctrl+C in-game show up here.")
+        # Inside the tab's scroll area a table takes its minimum height
+        # and scrolls internally; without one it collapses to a sliver.
+        v.setMinimumHeight(180)
         r.addWidget(v, stretch=1)
         top.addWidget(right, stretch=3)
 
@@ -1252,6 +1359,7 @@ class MainWindow(QMainWindow):
         ], self.icons)
         ev, _ = make_view(self.ex_model, sortable=False)
         set_empty_hint(ev, "Load prices to see exchange ratios.")
+        ev.setMinimumHeight(220)
         e.addWidget(ev, stretch=1)
         # 0.5.3: map / fragment search. Fragments and boss keys
         # (Simulacrum, Reliquary Keys) are in the exchange data and can
@@ -1657,52 +1765,15 @@ class MainWindow(QMainWindow):
         bar.addWidget(subtle("Tile size is 24h traded volume; colour is the 7d price change "
                              "(green up, red down). Click a tile to open the item in the Advisor."), stretch=1)
         lay.addLayout(bar)
-        self.mm_scroll = QScrollArea()
-        self.mm_scroll.setWidgetResizable(True)
-        self.mm_scroll.setFrameShape(QFrame.NoFrame)
-        self.mm_scroll.setStyleSheet("QScrollArea { background: transparent; }")
-        self.mm_grid = QWidget()
-        self.mm_layout = QGridLayout(self.mm_grid)
-        self.mm_layout.setContentsMargins(0, 0, 0, 0)
-        self.mm_layout.setSpacing(6)
-        self.mm_scroll.setWidget(self.mm_grid)
-        lay.addWidget(self.mm_scroll, stretch=1)
+        self.mm_view = TreemapView()
+        lay.addWidget(self.mm_view, stretch=1)
         return w
 
     def refresh_marketmap(self, *_):
-        if not self.market or not hasattr(self, "mm_layout"):
+        if not self.market or not hasattr(self, "mm_view"):
             return
         tiles = treemap_tiles(self.market.items, self.mm_cat.currentText())
-        # Drop the old tiles first; the grid is rebuilt from the live data.
-        while self.mm_layout.count():
-            child = self.mm_layout.takeAt(0)
-            if child.widget() is not None:
-                child.widget().deleteLater()
-        cols = 8
-        # Size ranks 0..3 map to tile spans: the biggest items get 2x2,
-        # then 2x1, then 1x1. Fill row by row, largest first.
-        spans = {0: (2, 2), 1: (2, 1), 2: (1, 1), 3: (1, 1)}
-        row, col = 0, 0
-        for tile in tiles:
-            rspan, cspan = spans[tile.size_rank]
-            if col + cspan > cols:
-                row += 1
-                col = 0
-            btn = QPushButton(
-                f"{tile.item.name}\n{fmt_ex(tile.item.exalt_value)} Ex\n{tile.change_7d:+.1f}%")
-            btn.setMinimumHeight(64 if rspan == 2 else 52)
-            btn.setStyleSheet(
-                f"QPushButton {{ background-color: {tile_color(tile.change_7d)}; color: #fffdf7; "
-                f"border: none; border-radius: 6px; padding: 6px; font-weight: 700; text-align: left; }}")
-            btn.setToolTip(f"{tile.item.name} — {fmt_ex(tile.item.exalt_value)} Ex, "
-                           f"{tile.item.volume_divine:,.0f} Divine traded in 24h, "
-                           f"7d change {tile.change_7d:+.1f}%")
-            btn.clicked.connect(lambda _=False, iid=tile.item.item_id: self._open_marketmap_item(iid))
-            self.mm_layout.addWidget(btn, row, col, rspan, cspan)
-            col += cspan
-            if col >= cols:
-                row += 1
-                col = 0
+        self.mm_view.set_tiles(tiles, self._open_marketmap_item)
 
     def _open_marketmap_item(self, item_id: str) -> None:
         it = self.by_id.get(item_id)
@@ -2350,7 +2421,7 @@ class MainWindow(QMainWindow):
             self._hide_banner()
         src = "live" if res.market.from_network else "cached"
         err = f" · {len(res.market.errors)} category errors" if res.market.errors else ""
-        self.statusBar().showMessage(f"{len(res.market.items)} items loaded ({src}){err} · F5 refresh · double-click a row to add to stash")
+        self.statusBar().showMessage(f"{len(res.market.items)} items loaded ({src}){err} · {res.stats['rows']:,} rows in local database · F5 refresh · double-click a row to add to stash")
         if res.cache_only and (not res.last_fetch or time.time() - res.last_fetch > CACHE_TTL_SECONDS):
             self.statusBar().showMessage(f"Showing cached prices from {self.k_sync.value.text()} · fetching fresh prices…")
             QTimer.singleShot(200, lambda: self.load_market(force=False))
@@ -2505,8 +2576,18 @@ class MainWindow(QMainWindow):
 
     def _refresh_kpis(self, res: LoadResult) -> None:
         r = res.market.rates
-        self.k_div.set(f"{r['exalts_per_divine']:.0f} Ex", f"{r['chaos_per_divine']:.1f} Chaos")
-        self.k_chaos.set(f"{r['exalts_per_chaos']:.1f} Ex")
+        by_name = {it.name: it for it in res.market.items}
+        div = by_name.get("Divine Orb")
+        ch = by_name.get("Chaos Orb")
+        div_chg = display_change_7d("Divine Orb", div.total_change_7d) if div else None
+        ch_chg = display_change_7d("Chaos Orb", ch.total_change_7d) if ch else None
+        self.k_div.set(f"{r['exalts_per_divine']:.0f} Ex", f"{r['chaos_per_divine']:.1f} Chaos",
+                       sub=f"{div_chg:+.1f}% 7d" if div_chg is not None else "",
+                       sub_color=GREEN if div_chg is not None and div_chg >= 2 else (RED if div_chg is not None and div_chg <= -2 else None))
+        self.k_chaos.set(f"{r['exalts_per_chaos']:.1f} Ex",
+                         sub=f"{ch_chg:+.1f}% 7d" if ch_chg is not None else "",
+                         sub_color=GREEN if ch_chg is not None and ch_chg >= 2 else (RED if ch_chg is not None and ch_chg <= -2 else None))
+        self.k_ex.set("1 Ex", sub="0.0% 7d")
         rep = res.forecaster.report
         # 0.4.0: ML is visibly secondary. The card says what the forecast
         # is and is not — "info only, not a prediction" — and names the
@@ -2515,21 +2596,27 @@ class MainWindow(QMainWindow):
         days = rep.distinct_days
         hist_note = (f"{days} day(s) of local history" if days else "no local history yet — sparklines only")
         if rep.useful:
-            self.k_model.set(f"+{rep.improvement_pct:.0f}% vs flat (info only)",
-                             rep.note + f"\n{hist_note}. Forecasts nudge rankings at most ±20% and never decide them alone.", GREEN)
+            self.k_model.set(f"+{rep.improvement_pct:.0f}% vs flat",
+                             rep.note + f"\n{hist_note}. Forecasts nudge rankings at most ±20% and never decide them alone.",
+                             GREEN, sub="info only")
         elif rep.trained:
-            self.k_model.set("Info only — not a prediction",
+            self.k_model.set("Info only",
                              rep.note + f"\n{hist_note}. The model has not beaten “price stays flat” yet; "
-                             "rankings use value × liquidity × drop realism instead.", MUTED)
+                             "rankings use value × liquidity × drop realism instead.", MUTED,
+                             sub="not a prediction")
         elif self._ml_training:
-            self.k_model.set("Info only — training…",
+            self.k_model.set("Info only",
                              "Training model in background — prices are already loaded. "
-                             "Forecasts will be info only until the model proves itself.", MUTED)
+                             "Forecasts will be info only until the model proves itself.", MUTED,
+                             sub="training…")
         else:
-            self.k_model.set("Info only — not a prediction", rep.note + f"\n{hist_note}.", MUTED)
+            self.k_model.set("Info only", rep.note + f"\n{hist_note}.", MUTED, sub="not a prediction")
         st = res.stats
         days = st["span_hours"] / 24
-        self.k_hist.set(f"{st['pulls']} pull{'' if st['pulls'] == 1 else 's'} · {days:.1f} d", f"{st['rows']} rows in local database")
+        # The row count used to ride on this card as a tooltip, which
+        # rendered as a floating gold box over the tab bar. It lives in
+        # the status bar now; the card carries no tooltip at all.
+        self.k_hist.set(f"{st['pulls']} pull{'' if st['pulls'] == 1 else 's'} · {days:.1f} d")
         if res.last_fetch:
             age = int((time.time() - res.last_fetch) / 60)
             self.k_sync.set(f"{age} min ago" if age else "just now",
@@ -2631,8 +2718,8 @@ class MainWindow(QMainWindow):
             rows.append({
                 "rank": i, "name": it.name, "category": it.category, "action": rec.action,
                 "ex": it.exalt_value, "chaos": it.chaos_value, "spark": it.sparkline, "_spark_sort": it.total_change_7d,
-                "chg": it.total_change_7d, "fc": rec.forecast_pct, "liq": rec.liquidity, "units": rec.units_for_goal,
-                "keep": "KEEP" if rec.keep_note else "",
+                "chg": display_change_7d(it.name, it.total_change_7d), "fc": rec.forecast_pct, "liq": rec.liquidity, "units": rec.units_for_goal,
+                "keep": "KEEP" if rec.keep_note else "", "vol": it.volume_divine,
                 "_icon": it.image_url, "_obj": rec, "_bold": i <= 3,
                 # 0.4.0: the tooltip explains the rank in one line
                 # (value × liquidity × drop realism) and says where it drops.
@@ -2661,29 +2748,42 @@ class MainWindow(QMainWindow):
         self._refresh_movers()
 
     def _refresh_movers(self) -> None:
-        """Top 5 liquid risers and fallers by 7d change."""
+        """Top 5 liquid risers and fallers by 24h change.
+
+        24h, not 7d: the league is 9 days old and the 7d window covers
+        launch week, when the whole market repriced by hundreds of
+        percent — 7d movers were thin uniques at +3020% and -95%. The
+        24h change comes from the last two sparkline points. Items that
+        fail the liquidity bar are hidden, never padded in to reach 5.
+        """
         if not self.market or not hasattr(self, "movers_rising"):
             return
-        max_log_vol = max((math.log1p(max(0.0, it.volume_divine)) for it in self.market.items), default=1.0)
-        liquid = [it for it in self.market.items if liquidity_score(it, max_log_vol) >= 12]
-        rising = sorted(liquid, key=lambda it: it.total_change_7d, reverse=True)[:5]
-        falling = sorted(liquid, key=lambda it: it.total_change_7d)[:5]
-
-        def rows(items):
-            if not items:
-                return "—"
-            return "\n".join(f"{it.name} — {fmt_ex(it.exalt_value)} Ex ({it.total_change_7d:+.1f}%)"
-                             for it in items)
-
-        self.movers_rising.setText(rows(rising))
-        self.movers_falling.setText(rows(falling))
+        rising, falling, hidden = liquid_movers(self.market.items)
+        for cells, items in ((self.movers_rising, rising), (self.movers_falling, falling)):
+            for i, cell in enumerate(cells):
+                if i < len(items):
+                    it = items[i]
+                    cell.setText(f"{it.name}\n{fmt_ex(it.exalt_value)} Ex ({change_24h(it.sparkline):+.1f}%)")
+                else:
+                    cell.setText("—")
+        if hasattr(self, "movers_trend"):
+            if rising:
+                top = rising[0]
+                chg = change_24h(top.sparkline)
+                self.movers_trend.setText(
+                    f"Trend: 1 {top.name} → {fmt_ex(top.exalt_value)} Ex ({chg:+.1f}% in 24h) · "
+                    f"{hidden} thinly traded entries hidden")
+            elif falling:
+                self.movers_trend.setText(f"{hidden} thinly traded entries hidden")
+            else:
+                self.movers_trend.setText("No liquid movers yet — not enough history.")
 
     def _advisor_hint_text(self) -> str:
         useful = self.forecaster.report.useful
         text = (f"Best things to farm & sell at <b>{self.act_combo.currentText()}</b>, ranked by value × liquidity × "
-                f"how realistic they are to find at your level (hover a row for the breakdown). "
-                + ("Forecasts are active, info only." if useful else "Forecast column is info only. Rankings do not use it.")
-                + " KEEP marks items worth keeping for crafting/trading — sell only the surplus.")
+                f"drop realism (hover a row for the breakdown). "
+                + ("Forecasts are active, info only." if useful else "Forecast is info only. Rankings do not use it.")
+                + " KEEP = worth keeping, sell only the surplus.")
         section, order = self.adv_view.horizontalHeader().sortIndicatorSection(), self.adv_view.horizontalHeader().sortIndicatorOrder()
         if section != 0:
             title = self.adv_model.cols[section].title
@@ -2725,7 +2825,8 @@ class MainWindow(QMainWindow):
         self.det_icon.setPixmap(icon.pixmap(52, 52) if icon else self.windowIcon().pixmap(52, 52))
         self.det_price.setText(f"{fmt_ex(it.exalt_value)} Ex")
         fc_color = GREEN if rec.forecast_pct >= 2 else (RED if rec.forecast_pct <= -2 else "#e6dfd3")
-        ch_color = GREEN if it.total_change_7d >= 0 else RED
+        chg7 = display_change_7d(it.name, it.total_change_7d)
+        ch_color = GREEN if chg7 >= 0 else RED
         f = self.det_fields
         f["Chaos"].setText(fmt_ex(it.chaos_value))
         f["Signal"].setText(rec.action)
@@ -2738,7 +2839,7 @@ class MainWindow(QMainWindow):
         f["Liquidity"].setText(f"{rec.liquidity:.0f} / 100")
         note = "" if self.forecaster.report.useful else "  (info only)"
         f["Forecast 24h"].setText(f"<span style='color:{fc_color}'>{rec.forecast_pct:+.1f}%</span>{note}")
-        f["7 days"].setText(f"<span style='color:{ch_color}'>{it.total_change_7d:+.1f}%</span>")
+        f["7 days"].setText(f"<span style='color:{ch_color}'>{chg7:+.1f}%</span>")
         # 0.6.0: poe2scout cross-check (currency only in this release).
         # poe.ninja stays the price used everywhere; this line only shows
         # what the second source says, or that it has no price for the item.
@@ -3277,7 +3378,7 @@ class MainWindow(QMainWindow):
         # data has no prices for individual modifiers).
         details = (
             f"Each: <b>{fmt_ex(it.exalt_value)} Ex</b> · {fmt_ex(it.chaos_value)} Chaos<br>"
-            f"7 days: <span style='color:{GREEN if it.total_change_7d >= 0 else RED}'>{it.total_change_7d:+.1f}%</span> · "
+            f"7 days: <span style='color:{GREEN if display_change_7d(it.name, it.total_change_7d) >= 0 else RED}'>{display_change_7d(it.name, it.total_change_7d):+.1f}%</span> · "
             f"Liquidity {liq:.0f}/100 · Forecast {fc:+.1f}%"
             + ("" if self.forecaster.report.useful else " (info only)")
             + f"<br><span style='color:{MUTED}'>{res.confidence_note}</span>")
@@ -3306,7 +3407,7 @@ class MainWindow(QMainWindow):
             else:
                 auto_note = " · Not auto-added (fuzzy match — add it yourself if this is the right item)"
         self.notify(f"{it.name}" + (f" ×{qty}" if qty > 1 else ""),
-                    f"{fmt_ex(total)} Ex  ({fmt_ex(it.exalt_value)} each · {it.total_change_7d:+.0f}% 7d){auto_note}")
+                    f"{fmt_ex(total)} Ex  ({fmt_ex(it.exalt_value)} each · {display_change_7d(it.name, it.total_change_7d):+.0f}% 7d){auto_note}")
 
     def _pc_add_to_stash(self) -> None:
         if self.last_parsed_item and self.last_parsed:

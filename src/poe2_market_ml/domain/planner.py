@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 
 from poe2_market_ml.data.fetcher import MarketItem
+from poe2_market_ml.domain.indicators import change_24h as change_24h_for
 from poe2_market_ml.domain.ml_engine import PriceForecaster, liquidity_score
 from poe2_market_ml.data.storage import MarketDatabase, StashEntry
 
@@ -374,11 +375,16 @@ def check_watchlist(db: MarketDatabase, league: str, by_id: dict[str, MarketItem
         if not it:
             continue
         if w.kind == "change":
-            # 24h change from poe.ninja's sparkline: its last point is the
-            # most recent daily return. No sparkline point, no verdict.
-            if not it.sparkline or w.pct is None:
+            # 24h change from poe.ninja's sparkline: the points are
+            # cumulative % changes against 7 days ago, so the last day's
+            # move is the ratio of the last two points — the last point
+            # alone is the 7-day move, not a 24h move. No two points,
+            # no verdict.
+            if w.pct is None:
                 continue
-            change_24h = it.sparkline[-1]
+            change_24h = change_24h_for(it.sparkline)
+            if change_24h is None:
+                continue
             hit = (w.direction == "above" and change_24h >= w.pct) or (
                 w.direction == "below" and change_24h <= -w.pct
             )
