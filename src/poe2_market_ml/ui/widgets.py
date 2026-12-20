@@ -33,6 +33,7 @@ OBJ_ROLE = Qt.UserRole + 2
 BADGE_COLORS = {
     "SELL NOW": ("#5a1f1f", "#ff9b9b"),
     "HOLD": ("#1f4a31", "#8ff0b5"),
+    "KEEP": ("#1f4a31", "#8ff0b5"),
     "FAST SELL": ("#4a3a12", "#f5d77f"),
     "STEADY": ("#24303f", "#a9c1dd"),
     "ILLIQUID": ("#2c2c2c", "#9a9a9a"),

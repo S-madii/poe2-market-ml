@@ -433,6 +433,11 @@ class MainWindow(QMainWindow):
         self.adv_search.setClearButtonEnabled(True)
         self.adv_liquid = QCheckBox("Hide illiquid")
         self.adv_liquid.setChecked(True)
+        # 0.5.2: show only items worth keeping (core currency / crafting
+        # staples, or marked Keep in the stash). Advice only — it never
+        # hides items from the sell plan, only from this view.
+        self.adv_keep_only = QCheckBox("Keep-worthy only")
+        self.adv_keep_only.setToolTip("Show only items tagged KEEP — worth keeping for crafting/trading, sell only the surplus")
         self.adv_details = QCheckBox("Details")
         self.adv_details.setChecked(True)
         self.adv_details.setToolTip("Show or hide the item detail panel — hiding it gives the table the full width")
@@ -441,6 +446,7 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.adv_cat)
         bar.addWidget(self.adv_search, stretch=1)
         bar.addWidget(self.adv_liquid)
+        bar.addWidget(self.adv_keep_only)
         bar.addWidget(self.adv_details)
         lay.addLayout(bar)
         self.adv_hint = subtle("")
@@ -461,20 +467,30 @@ class MainWindow(QMainWindow):
             Col("liq", "Liq", "num", lambda v: f"{v:.0f}", liq_color, tooltip="0-100, based on 24h trade volume"),
             Col("units", "Goal", "num", lambda v: f"{v:.1f}×" if v < 1e6 else "—",
                 tooltip="How many you need to sell to reach your goal"),
+            # 0.5.2: Keep column at the end, so the existing column
+            # indices (Signal is 2, 7d % / 24h are 6 / 7) do not move.
+            Col("keep", "Keep", "badge",
+                tooltip="KEEP = worth keeping for crafting/trading, sell only the surplus. Advice only — it does not change the ranking or the sell plan"),
         ], self.icons)
         # Fixed widths for every compact column (0.3.2): ResizeToContents
         # let the numeric columns grow with their widest value and squeeze
         # the Item column until names elided ("Soul Core of Qu…") at
         # ordinary window widths. Fixed caps leave the rest to Item.
         # Columns: 0 # / 1 Item (stretch) / 2 Signal / 3 Ex / 4 Ch /
-        # 5 7d spark / 6 7d % / 7 24h / 8 Liq / 9 Goal. Fixed total ≈ 594px,
-        # so Item gets ~270px at 1280px window width and ~430px at 1600px.
+        # 5 7d spark / 6 7d % / 7 24h / 8 Liq / 9 Goal / 10 Keep.
+        # Fixed total ≈ 658px, so Item gets ~270px at 1280px window
+        # width and ~430px at 1600px.
         # 0.3.3: 7d % / 24h widened from 68px — "+1106.0%" truncated to
         # "+1106...." at 68px even though fmt_pct now drops the decimal
         # for |v| >= 100 ("+1106%").
+        # 0.5.2: the Keep column takes 56px, so the other compact
+        # columns give back ~56px in total (Signal 92->80, Ex/Ch
+        # 64->58, 7d % 78->72, 24h 72->66, Liq 52->48, Goal 68->60) —
+        # otherwise the Item column shrinks to ~186px at 1280px and
+        # "Uncut Spirit Gem (Level 14)" truncates.
         self.adv_view, self.adv_proxy = make_view(
-            self.adv_model, spark_cols=(5,), badge_cols=(2,), rank_col=0,
-            fixed_widths={0: 40, 2: 92, 3: 64, 4: 64, 6: 78, 7: 72, 8: 52, 9: 68})
+            self.adv_model, spark_cols=(5,), badge_cols=(2, 10), rank_col=0,
+            fixed_widths={0: 40, 2: 80, 3: 58, 4: 58, 6: 72, 7: 66, 8: 48, 9: 60, 10: 56})
         set_empty_hint(self.adv_view, "Loading prices from poe.ninja…")
         self.adv_view.selectionModel().selectionChanged.connect(self._on_adv_selected)
         self.adv_view.doubleClicked.connect(lambda _: self._add_selected_to_stash())
@@ -519,7 +535,7 @@ class MainWindow(QMainWindow):
         self.det_grid.setColumnStretch(0, 0)
         self.det_grid.setColumnStretch(1, 1)
         self.det_fields: dict[str, QLabel] = {}
-        for i, key in enumerate(["Chaos", "Signal", "24h volume", "Liquidity", "Forecast 24h", "7 days", "Sell for goal", "Where to get"]):
+        for i, key in enumerate(["Chaos", "Signal", "Keep", "24h volume", "Liquidity", "Forecast 24h", "7 days", "Sell for goal", "Where to get"]):
             k = subtle(key, wrap=False)
             v = QLabel("—")
             v.setWordWrap(True)
@@ -584,6 +600,7 @@ class MainWindow(QMainWindow):
         self.adv_cat.currentTextChanged.connect(self.refresh_advisor)
         self.adv_search.textChanged.connect(self.refresh_advisor)
         self.adv_liquid.toggled.connect(self.refresh_advisor)
+        self.adv_keep_only.toggled.connect(self.refresh_advisor)
         return w
 
     # ------------------------------------------------------------------ stash
@@ -2136,25 +2153,36 @@ class MainWindow(QMainWindow):
         if not self.market:
             return
         self.adv_view._empty_hint.set_text("No items match your stage, category or search.")
+        # 0.5.2: stash Keep amounts are the single source of truth for
+        # the KEEP tag on items the player marked Keep; the curated
+        # list in domain/keep.py covers the rest.
+        keep_by_item = {e.item_id: e.keep_qty for e in self.db.get_stash(self.league) if e.keep_qty > 0}
         recs = rank_for_stage(
             self.market.items, self.forecaster, self.act_combo.currentText(), self.level_spin.value(),
             self.goal_curr.currentText(), self.goal_spin.value(), self.market.rates,
             self.adv_cat.currentText(), self.adv_search.text(),
+            keep_by_item=keep_by_item,
         )
         if self.adv_liquid.isChecked():
             recs = [r for r in recs if r.liquidity >= 12]
+        if self.adv_keep_only.isChecked():
+            recs = [r for r in recs if r.keep_note]
         self.recs = recs[:200]
         rows = []
         for i, rec in enumerate(self.recs, 1):
             it = rec.item
+            tip = f"{it.category} · {rec.farm_line}\n{rec.where}"
+            if rec.keep_note:
+                tip += f"\nKEEP — {rec.keep_note}"
             rows.append({
                 "rank": i, "name": it.name, "category": it.category, "action": rec.action,
                 "ex": it.exalt_value, "chaos": it.chaos_value, "spark": it.sparkline, "_spark_sort": it.total_change_7d,
                 "chg": it.total_change_7d, "fc": rec.forecast_pct, "liq": rec.liquidity, "units": rec.units_for_goal,
+                "keep": "KEEP" if rec.keep_note else "",
                 "_icon": it.image_url, "_obj": rec, "_bold": i <= 3,
                 # 0.4.0: the tooltip explains the rank in one line
                 # (value × liquidity × drop realism) and says where it drops.
-                "_tip": f"{it.category} · {rec.farm_line}\n{rec.where}",
+                "_tip": tip,
             })
         # 0.4.0 smoothness: a refresh used to reset the whole model, so
         # the table jumped to the top and lost the selection on every
@@ -2181,7 +2209,8 @@ class MainWindow(QMainWindow):
         useful = self.forecaster.report.useful
         text = (f"Best things to farm & sell at <b>{self.act_combo.currentText()}</b>, ranked by value × liquidity × "
                 f"how realistic they are to find at your level (hover a row for the breakdown). "
-                + ("Forecasts are active, info only." if useful else "Forecast column is info only. Rankings do not use it."))
+                + ("Forecasts are active, info only." if useful else "Forecast column is info only. Rankings do not use it.")
+                + " KEEP marks items worth keeping for crafting/trading — sell only the surplus.")
         section, order = self.adv_view.horizontalHeader().sortIndicatorSection(), self.adv_view.horizontalHeader().sortIndicatorOrder()
         if section != 0:
             title = self.adv_model.cols[section].title
@@ -2227,6 +2256,9 @@ class MainWindow(QMainWindow):
         f = self.det_fields
         f["Chaos"].setText(fmt_ex(it.chaos_value))
         f["Signal"].setText(rec.action)
+        # 0.5.2: keep advice in the detail panel, same note as the
+        # table's KEEP tag; "—" when the item is not worth keeping.
+        f["Keep"].setText(rec.keep_note or "—")
         # 0.3.3: was "217,829 Divine traded" — the row label already says
         # "24h volume", so the unit alone is enough and it fits the panel.
         f["24h volume"].setText((f"{it.volume_divine:,.0f}" if it.volume_divine >= 100 else f"{it.volume_divine:.2f}") + " Divine")
@@ -2359,6 +2391,9 @@ class MainWindow(QMainWindow):
             if self.stash_table.cellWidget(r, 1) is qty_w and it:
                 self.stash_table.item(r, 4).setText(fmt_ex(it.exalt_value * qty_w.value()))
         self.refresh_plan()
+        # 0.5.2: a Keep change is also an Advisor KEEP tag change.
+        if hasattr(self, "adv_keep_only"):
+            self.refresh_advisor()
 
     def _suggest_keep(self) -> None:
         reserves = {
@@ -2377,11 +2412,15 @@ class MainWindow(QMainWindow):
         keep_by_item = {e.item_id: reserves[e.name] for e in self.db.get_stash(self.league) if reserves.get(e.name)}
         updated = self.db.set_keep_many(self.league, keep_by_item)
         self.refresh_stash()
+        if hasattr(self, "adv_keep_only"):
+            self.refresh_advisor()
         self.statusBar().showMessage(f"Applied suggested Keep reserves to {updated} crafting items")
 
     def _reset_keep(self) -> None:
         self.db.reset_keep(self.league)
         self.refresh_stash()
+        if hasattr(self, "adv_keep_only"):
+            self.refresh_advisor()
         self.statusBar().showMessage("Reset all Keep amounts to 0")
 
     def _filter_table(self, table, query: str) -> None:
