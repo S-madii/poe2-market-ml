@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.5 — 2026-12-21 (branch `feature/0.7.5-in-app-update`)
+
+- In-app updates: the app checks GitHub releases once a day and shows a banner when a newer version is out, with the version, a short note, an Update button and Dismiss. Dismissing a version never nags again until a newer one appears. Clicking Update downloads the release for the current platform with a progress bar, verifies the archive, installs it and restarts on the new version — no terminal, no manual copying. Linux installs under root-owned /opt ask for the password once via pkexec for the install step only; Windows closes first and a small helper swaps the folder and relaunches, since running files are locked. The old install is moved aside first and restored if the new one does not land; a failed download or install leaves the current version working. Settings has a toggle to turn the check off and a "Check for updates now" button. Dev installs run from source show the release page link instead of an Update button.
+
 ## 0.7.4 — 2026-12-20 (branch `fix/0.7.4-resizable-columns`)
 
 - Table columns are resizable by dragging the header edges. The Advisor Ex column was fixed at 52px, so Mirror of Kalandra's "499,123" showed as "499..." with no way to see the full value. Every non-stretch column is now Interactive: columns the user has not dragged are fitted to their widest content on each load (never narrower than their designed width), a dragged width is never undone by a refresh, and dragged widths persist across restarts in QSettings (each column capped at 240px, 720px total, so a saved wide column cannot push the rest off-screen at the 1000px minimum width). Clicking a header still sorts. The same applies to Flip Finder, Price Check, Profit, Portfolio, the sell plan, Buy & Plan, alert history, and the stash, watchlist and shopping-list tables; the delete-button columns stay fixed.

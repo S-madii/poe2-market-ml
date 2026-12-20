@@ -4,11 +4,13 @@ from __future__ import annotations
 import datetime
 import json
 import math
+import os
 import sys
 import time
+from pathlib import Path
 
-from PySide6.QtCore import QSettings, QStringListModel, Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtCore import QSettings, QStringListModel, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -32,6 +34,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSizePolicy,
     QScrollArea,
@@ -46,6 +49,7 @@ from PySide6.QtWidgets import (
 )
 
 from poe2_market_ml.config import (
+    APP_VERSION,
     DEFAULT_LEAGUE,
     FLIP_MIN_LIQUIDITY,
     FLIP_MIN_PROFIT_EX,
@@ -115,7 +119,19 @@ from poe2_market_ml.ui.widgets import (
     pct_color,
 )
 from poe2_market_ml.data.sync import maybe_auto_sync
-from poe2_market_ml.worker import BackfillWorker, DataWorker, LoadResult, MLWorker, ScoutWorker, SnapshotSyncWorker
+from poe2_market_ml.domain.updater import (
+    RELEASES_URL,
+    extract_archive,
+    install_info,
+    linux_install_script,
+    run_linux_install,
+    update_stage_dir,
+    windows_update_script,
+)
+from poe2_market_ml.worker import (
+    BackfillWorker, DataWorker, LoadResult, MLWorker, ScoutWorker,
+    SnapshotSyncWorker, UpdateCheckWorker, UpdateDownloadWorker,
+)
 
 import sys as _sys
 _sys.path.insert(0, str(APP_DIR / "scripts"))
@@ -297,6 +313,16 @@ class MainWindow(QMainWindow):
         self._stash_sort_col = 0
         self._stash_sort_order = _Qt.AscendingOrder
 
+        # 0.7.5: in-app updates. The check runs once at startup and at
+        # most once a day while the app is open; nothing installs
+        # without the user clicking Update.
+        self._update_release = None
+        self._update_check_worker: UpdateCheckWorker | None = None
+        self._update_download_worker: UpdateDownloadWorker | None = None
+        self._update_check_seq = 0
+        self._update_download_seq = 0
+        self._update_installing = False
+
         self._build_ui()
         self._build_tray()
         self._load_settings()
@@ -319,6 +345,13 @@ class MainWindow(QMainWindow):
             QShortcut(QKeySequence(f"Ctrl+{key}"), self,
                       activated=(lambda n=i: lambda: self.tabs.setCurrentIndex(n))())
         self.load_market(force=False, cache_only=True)  # show cached prices instantly, then refresh
+        # 0.7.5: check for a newer release shortly after startup, then
+        # at most once a day while the app stays open.
+        QTimer.singleShot(8000, lambda: self._check_for_updates(manual=False))
+        self._update_timer = QTimer(self)
+        self._update_timer.setInterval(24 * 3600 * 1000)
+        self._update_timer.timeout.connect(lambda: self._check_for_updates(manual=False))
+        self._update_timer.start()
     @property
     def league(self) -> str:
         return self.league_edit.currentText().strip() or DEFAULT_LEAGUE
@@ -406,6 +439,35 @@ class MainWindow(QMainWindow):
         self.banner_retry.hide()
         banner_row.addWidget(self.banner_retry)
         main.addLayout(banner_row)
+
+        # 0.7.5: update banner. Hidden until a newer release is found;
+        # the label carries the version and the first release note,
+        # Update downloads and installs it, Dismiss hides it for that
+        # version only. Dev installs (run from source) get a link to
+        # the release page instead of an Update button.
+        self.update_banner = QFrame()
+        self.update_banner.setObjectName("UpdateBanner")
+        urow = QHBoxLayout(self.update_banner)
+        urow.setContentsMargins(10, 6, 10, 6)
+        urow.setSpacing(10)
+        self.update_label = QLabel("")
+        self.update_label.setObjectName("Banner")
+        self.update_label.setWordWrap(True)
+        urow.addWidget(self.update_label, stretch=1)
+        self.update_progress = QProgressBar()
+        self.update_progress.setMaximumWidth(160)
+        self.update_progress.hide()
+        urow.addWidget(self.update_progress)
+        self.update_btn = QPushButton("Update")
+        self.update_btn.setToolTip("Download and install the new version, then restart on it")
+        self.update_btn.clicked.connect(self._on_update_clicked)
+        urow.addWidget(self.update_btn)
+        self.update_dismiss = ghost("Dismiss")
+        self.update_dismiss.setToolTip("Hide this update — it will not be offered again")
+        self.update_dismiss.clicked.connect(self._dismiss_update)
+        urow.addWidget(self.update_dismiss)
+        self.update_banner.hide()
+        main.addWidget(self.update_banner)
 
         # KPI row ---------------------------------------------------------
         kpis = QHBoxLayout()
@@ -2063,6 +2125,21 @@ class MainWindow(QMainWindow):
         form.addRow("", self.tray_close)
         self.notif_on = QCheckBox("Desktop notifications (alerts && price checks)")
         form.addRow("", self.notif_on)
+        # 0.7.5: app updates. The check runs once a day at most and
+        # never installs anything on its own — Update is always a click.
+        self.update_check_cb = QCheckBox("Check for new versions")
+        self.update_check_cb.setToolTip("Check GitHub releases once a day; a newer version shows a banner with an Update button")
+        self.update_check_cb.toggled.connect(
+            lambda checked: self.settings.setValue("update_check_on", checked))
+        form.addRow("App updates", self.update_check_cb)
+        upd_row = QHBoxLayout()
+        self.update_now_btn = QPushButton("Check for updates now")
+        self.update_now_btn.clicked.connect(self._check_updates_now)
+        upd_row.addWidget(self.update_now_btn)
+        self.update_status = subtle("")
+        upd_row.addWidget(self.update_status, stretch=1)
+        upd_row.addStretch()
+        form.addRow("", upd_row)
         l.addLayout(form)
 
         l.addSpacing(10)
@@ -2247,6 +2324,9 @@ class MainWindow(QMainWindow):
         self.refresh_min.setValue(int(s.value("refresh_min", 30)))
         self.tray_close.setChecked(s.value("tray_close", True, type=bool))
         self.notif_on.setChecked(s.value("notif_on", True, type=bool))
+        if hasattr(self, "update_check_cb"):
+            self.update_check_cb.setChecked(s.value("update_check_on", True, type=bool))
+            self._refresh_update_status()
         geo = s.value("geometry")
         if geo is not None:
             self.restoreGeometry(geo)
@@ -2292,6 +2372,8 @@ class MainWindow(QMainWindow):
         s.setValue("refresh_min", self.refresh_min.value())
         s.setValue("tray_close", self.tray_close.isChecked())
         s.setValue("notif_on", self.notif_on.isChecked())
+        if hasattr(self, "update_check_cb"):
+            s.setValue("update_check_on", self.update_check_cb.isChecked())
         s.setValue("clipboard_on", self.pc_toggle.isChecked())
         s.setValue("geometry", self.saveGeometry())
         if hasattr(self, "adv_details"):
@@ -2350,7 +2432,8 @@ class MainWindow(QMainWindow):
         self._shutting_down = True
         workers = [w for w in (self.worker, self._ml_worker,
                                self._backfill_worker, self._sync_worker,
-                               self._scout_worker)
+                               self._scout_worker, self._update_check_worker,
+                               self._update_download_worker)
                    if w is not None]
         stopped = True
         for worker in workers:
@@ -2501,6 +2584,206 @@ class MainWindow(QMainWindow):
     def _hide_banner(self) -> None:
         self.banner.hide()
         self.banner_retry.hide()
+
+    # ------------------------------------------------------------ app updates
+    def _check_for_updates(self, manual: bool = False) -> None:
+        """Start a release check unless it is switched off, already
+        running, or (for automatic checks) done within the last day."""
+        if getattr(self, "_shutting_down", False) or self._update_installing:
+            return
+        if not manual and not self.settings.value("update_check_on", True, type=bool):
+            return
+        if self._update_check_worker is not None and self._update_check_worker.isRunning():
+            return
+        if not manual:
+            last = int(self.settings.value("update_last_check", 0) or 0)
+            if last and time.time() - last < 24 * 3600:
+                return
+        self.settings.setValue("update_last_check", int(time.time()))
+        self._update_check_seq += 1
+        worker = UpdateCheckWorker(APP_VERSION, seq=self._update_check_seq)
+        self._update_check_worker = worker
+        worker.done.connect(self._on_update_checked)
+        worker.failed.connect(self._on_update_check_failed)
+        worker.start()
+
+    def _check_updates_now(self) -> None:
+        """Settings button: check right away, even if switched off."""
+        if hasattr(self, "update_status"):
+            self.update_status.setText("Checking…")
+        self._check_for_updates(manual=True)
+
+    def _refresh_update_status(self) -> None:
+        """Settings line: current version and last check time."""
+        if not hasattr(self, "update_status"):
+            return
+        last = int(self.settings.value("update_last_check", 0) or 0)
+        when = (datetime.datetime.fromtimestamp(last).strftime("%d %b %H:%M")
+                if last else "never")
+        self.update_status.setText(f"Version {APP_VERSION} · last check {when}")
+
+    def _on_update_checked(self, release) -> None:
+        self._refresh_update_status()
+        if release is None:
+            if hasattr(self, "update_status"):
+                self.update_status.setText(f"Version {APP_VERSION} · up to date")
+            return
+        if str(self.settings.value("update_dismissed_version", "")) == release.tag:
+            return  # dismissed this version; check again only when a newer one appears
+        self._update_release = release
+        packaged, _d, _e = install_info()
+        notes = f" — {release.short_notes}" if release.short_notes else ""
+        self.update_label.setText(f"Version {release.version} is out{notes}")
+        if packaged:
+            self.update_btn.setText("Update")
+            self.update_btn.setToolTip("Download and install the new version, then restart on it")
+        else:
+            # Dev install: there is no packaged folder to swap, so the
+            # button opens the release page instead of pretending to update.
+            self.update_btn.setText("View release")
+            self.update_btn.setToolTip("You are running from source — download the new release from GitHub")
+        self.update_btn.setEnabled(True)
+        self.update_dismiss.show()
+        self.update_progress.hide()
+        self.update_banner.show()
+        log.info("update available: %s (current %s)", release.tag, APP_VERSION)
+
+    def _on_update_check_failed(self, msg: str) -> None:
+        self._refresh_update_status()
+        if hasattr(self, "update_status"):
+            self.update_status.setText(f"Update check failed: {msg.splitlines()[0] if msg else 'unknown'}")
+        log.warning("update check failed: %s", msg.splitlines()[0] if msg else msg)
+
+    def _dismiss_update(self) -> None:
+        if self._update_release is not None:
+            self.settings.setValue("update_dismissed_version", self._update_release.tag)
+        self.update_banner.hide()
+
+    def _on_update_clicked(self) -> None:
+        release = self._update_release
+        if release is None:
+            return
+        packaged, _d, _e = install_info()
+        if not packaged:
+            QDesktopServices.openUrl(QUrl(release.html_url or RELEASES_URL))
+            return
+        if self._update_download_worker is not None and self._update_download_worker.isRunning():
+            return
+        stage = update_stage_dir()
+        dest = stage / release.asset_name
+        self.update_btn.setEnabled(False)
+        self.update_dismiss.hide()
+        self.update_label.setText(f"Downloading version {release.version}…")
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(0)
+        self.update_progress.show()
+        self._update_download_seq += 1
+        worker = UpdateDownloadWorker(release.asset_url, str(dest), size=release.asset_size,
+                                      seq=self._update_download_seq)
+        self._update_download_worker = worker
+        worker.progress.connect(self._on_update_download_progress)
+        worker.done.connect(self._on_update_downloaded)
+        worker.failed.connect(self._on_update_download_failed)
+        worker.start()
+
+    def _on_update_download_progress(self, done_bytes: int, total_bytes: int) -> None:
+        if total_bytes:
+            self.update_progress.setValue(min(100, int(100 * done_bytes / total_bytes)))
+            self.update_label.setText(
+                f"Downloading version {self._update_release.version}… "
+                f"{done_bytes // 1_048_576} of {total_bytes // 1_048_576} MB")
+        else:
+            self.update_progress.setRange(0, 0)  # unknown size: busy indicator
+            self.update_label.setText(
+                f"Downloading version {self._update_release.version}… "
+                f"{done_bytes // 1_048_576} MB")
+
+    def _on_update_download_failed(self, msg: str) -> None:
+        self.update_progress.hide()
+        self.update_btn.setEnabled(True)
+        self.update_dismiss.show()
+        self.update_label.setText(
+            f"Update download failed: {msg.splitlines()[0] if msg else 'unknown'} — "
+            "your current version still works, try again later.")
+        log.warning("update download failed: %s", msg)
+
+    def _on_update_downloaded(self, path: str) -> None:
+        """Archive downloaded and verified: extract, then install.
+        Any failure here leaves the current install untouched."""
+        release = self._update_release
+        if release is None:
+            return
+        self.update_progress.setRange(0, 0)
+        self.update_label.setText(f"Installing version {release.version}…")
+        try:
+            stage = update_stage_dir()
+            new_dir = extract_archive(Path(path), stage / "stage")
+        except Exception as exc:
+            log.warning("update extract failed: %s", exc)
+            self._on_update_download_failed(f"{type(exc).__name__}: {exc}")
+            return
+        packaged, install_dir, exe_path = install_info()
+        if not packaged or install_dir is None or exe_path is None:
+            self._on_update_download_failed("Not a packaged install")
+            return
+        if sys.platform == "win32":
+            self._install_on_windows(new_dir, install_dir, exe_path)
+        else:
+            self._install_on_linux(new_dir, install_dir, exe_path)
+
+    def _install_on_linux(self, new_dir: Path, install_dir: Path, exe_path: Path) -> None:
+        """Run the swap under pkexec (one password prompt). The script
+        relaunches the new version itself; this process quits once
+        pkexec reports success."""
+        from PySide6.QtCore import QProcess
+
+        self._update_installing = True
+        script = linux_install_script(new_dir, install_dir, exe_path)
+        stage = update_stage_dir()
+        stage.mkdir(parents=True, exist_ok=True)
+        script_path = stage / "install-update.sh"
+        script_path.write_text(script, encoding="utf-8")
+        script_path.chmod(0o755)
+        self._install_proc = QProcess(self)
+        self._install_proc.finished.connect(self._on_linux_install_finished)
+        self._install_proc.start("pkexec", ["sh", str(script_path)])
+        if not self._install_proc.waitForStarted(5000):
+            self._update_installing = False
+            self._on_update_download_failed("Could not start pkexec — is it installed?")
+
+    def _on_linux_install_finished(self, exit_code: int, _status) -> None:
+        if exit_code != 0:
+            self._update_installing = False
+            err = bytes(self._install_proc.readAllStandardError()).decode("utf-8", "replace").strip()
+            self._on_update_download_failed(
+                f"Install failed ({err or 'pkexec refused'}) — the old version is still in place")
+            return
+        # The install script already relaunched the new version; this
+        # process exits so the two do not run side by side.
+        self._really_quit = True
+        self._stop_workers()
+        QApplication.quit()
+
+    def _install_on_windows(self, new_dir: Path, install_dir: Path, exe_path: Path) -> None:
+        """Write the swap helper and launch it detached, then quit:
+        the helper waits for this process to exit before it touches
+        the locked files."""
+        from PySide6.QtCore import QProcess
+
+        self._update_installing = True
+        stage = update_stage_dir()
+        stage.mkdir(parents=True, exist_ok=True)
+        helper = stage / "install-update.bat"
+        helper.write_text(
+            windows_update_script(new_dir, install_dir, exe_path, os.getpid()),
+            encoding="utf-8")
+        if not QProcess.startDetached("cmd.exe", ["/c", str(helper)]):
+            self._update_installing = False
+            self._on_update_download_failed("Could not start the update helper")
+            return
+        self._really_quit = True
+        self._stop_workers()
+        QApplication.quit()
 
     def _on_failed(self, msg: str) -> None:
         self._load_watchdog.stop()
