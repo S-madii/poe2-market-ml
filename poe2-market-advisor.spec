@@ -1,11 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec: PoE 2 Market & Farm Advisor (Linux release).
+"""PyInstaller spec: PoE 2 Market & Farm Advisor (Linux + Windows release).
 
 Builds an onedir bundle (not onefile) — see the note in
 scripts/build_release.sh for why. All paths are relative to this spec
-file, so the build works from any checkout location.
-
-Run via:  make release   (or scripts/build_release.sh)
+file, so the build works from any checkout location, on either
+platform: Linux via ``make release`` (scripts/build_release.sh),
+Windows via .github/workflows/release.yml
+(``pyinstaller poe2-market-advisor.spec`` on windows-latest).
+No .ico is bundled: the app draws its own icon at runtime into
+cache/app_icon.png. console=False keeps the app double-clickable
+with no terminal window on both platforms.
 """
 import sys
 from pathlib import Path

@@ -1468,8 +1468,13 @@ class MainWindow(QMainWindow):
         l.addLayout(flip_form)
         l.addSpacing(10)
         l.addWidget(section("Background collector"))
-        l.addWidget(subtle("A systemd user timer saves a price snapshot every hour, even when the app is closed. "
-                           "More history = a better ML model and real charts. It also fires your watchlist alerts."))
+        if sys.platform == "win32":
+            l.addWidget(subtle("The hourly collector is a systemd timer, which is Linux-only. "
+                               "On Windows, the hourly GitHub Actions collector covers this instead — "
+                               "its snapshots are merged by Snapshot sync below."))
+        else:
+            l.addWidget(subtle("A systemd user timer saves a price snapshot every hour, even when the app is closed. "
+                               "More history = a better ML model and real charts. It also fires your watchlist alerts."))
         self.col_status = subtle("")
         l.addWidget(self.col_status)
         crow = QHBoxLayout()
@@ -1525,6 +1530,13 @@ class MainWindow(QMainWindow):
         drow.addWidget(self.autostart_cb)
         drow.addStretch()
         l.addLayout(drow)
+        if not desktop_integration.is_supported():
+            # .desktop menu/autostart entries are Linux-only; the buttons
+            # would write files Windows never reads, so disable them
+            # instead of pretending they worked.
+            self.menu_btn.setEnabled(False)
+            self.autostart_cb.setEnabled(False)
+            l.addWidget(subtle(desktop_integration.WINDOWS_NOTE))
         l.addSpacing(10)
         l.addWidget(section("Keyboard shortcuts"))
         l.addWidget(subtle("F5 or Ctrl+R — refresh prices · Ctrl+F — search items · "
@@ -2679,7 +2691,8 @@ class MainWindow(QMainWindow):
     def _install_menu(self) -> None:
         desktop_integration.save_icon(app_icon().pixmap(64, 64))
         msg = desktop_integration.install_menu()
-        self.menu_btn.setText("In application menu")
+        if desktop_integration.is_supported():
+            self.menu_btn.setText("In application menu")
         self.statusBar().showMessage(msg)
 
     def _install_collector(self) -> None:
@@ -2697,8 +2710,10 @@ class MainWindow(QMainWindow):
             return
         msg = collector.install(self.league)
         self.col_status.setText("Status: " + collector.status())
-        QMessageBox.information(self, "Background collector", msg + "\n\nRemove it any time from this tab or with:\n"
-                                "systemctl --user disable --now poe2-market-collector.timer")
+        if collector.systemd_available():
+            msg += ("\n\nRemove it any time from this tab or with:\n"
+                    "systemctl --user disable --now poe2-market-collector.timer")
+        QMessageBox.information(self, "Background collector", msg)
 
     def _remove_collector(self) -> None:
         msg = collector.uninstall()

@@ -21,7 +21,7 @@ Screenshots will be added by the owner.
 - **Data you can check:** If poe.ninja can't be reached, or the live Exalted/Chaos rates are missing, the app says so in a banner at the top, with the cache age, how many categories failed, and a Retry button. Prices are never silently computed from fallback rates, and forecast signals switch off while fallback rates are in use.
 - **Price history:** The item detail chart has a 7-day / 30-day / All-history range, plotting poe.ninja's 7-day sparkline together with your own snapshots.
 - **`Ctrl+C` In-Game Price Check:** Hover any Currency-Exchange item in PoE 2 and press `Ctrl+C` to see its Exalt/Chaos value, 7d trend, and 1-click **Add to stash** (uses KDE Klipper over D-Bus on Wayland, plus cross-platform Qt clipboard polling on X11/Windows/macOS). Auto-add to stash now only fires on an **exact** item-name match, so a fuzzy match can't silently add the wrong item. Only text that looks like a PoE item is ever read from the clipboard.
-- **Hourly Background Collector:** Optional `systemd --user` timer (`scripts/collector.py`) that logs hourly snapshots for long-term charts and fires watchlist alerts while the app is closed. Old snapshots are pruned after 90 days.
+- **Hourly Background Collector:** Optional `systemd --user` timer (`scripts/collector.py`, Linux only) that logs hourly snapshots for long-term charts and fires watchlist alerts while the app is closed. Old snapshots are pruned after 90 days. On Windows the hourly GitHub Actions collector does the same job — see "Hourly price collector (GitHub Actions)" below.
 
 ### Keyboard shortcuts
 
@@ -71,6 +71,26 @@ Your data lives next to the binary: `market_history.db` (prices, stash, watchlis
 
 Prerequisites (already present on a normal Ubuntu desktop): the Qt 6 system libraries, e.g. `sudo apt install libegl1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-xkb1 libxkbcommon-x11-0`. The app fetches prices from poe.ninja, so it needs internet for fresh prices; cached prices load offline.
 
+## Windows release (no terminal, no venv)
+
+The Windows build is made by GitHub Actions, not on a Linux machine: `.github/workflows/release.yml` runs on `windows-latest`, builds the same PyInstaller spec, smoke-tests the built `.exe`, and uploads the zip as an artifact. It never publishes a GitHub Release by itself — the zip is attached to the release by hand after checking it.
+
+To build a version (for example `v0.5.1`):
+
+```bash
+gh workflow run release.yml --ref main -f tag=v0.5.1
+```
+
+Then download the `poe2-market-advisor-v0.5.1-windows` artifact from the run and attach it:
+
+```bash
+gh release upload v0.5.1 poe2-market-advisor-v0.5.1-windows.zip
+```
+
+Future releases build automatically when a `v*` tag is pushed. To install: unzip the file, open the `poe2-market-advisor` folder, and run `poe2-market-advisor.exe` (or pin it to Start). Your data lives next to the exe, in the same folder: `market_history.db` (prices, stash, watchlist, sales ledger) and `cache/` (icons, logs). If you already used the app from source, copy your existing `market_history.db` into the folder before the first run to keep your history.
+
+Three things are Linux-only and do nothing on Windows: the hourly background collector (a systemd timer — the GitHub Actions collector covers this instead, and its snapshots are merged by Snapshot sync in Settings), the application-menu / login-autostart entries (freedesktop `.desktop` files), and the desktop notifications via `notify-send` (watchlist alerts still appear in the app). Everything else — prices, Advisor, stash and Sell plan, Profit ledger, Flip Finder, backfill, Ctrl+C price check — works the same.
+
 Run tests:
 
 ```bash
@@ -117,7 +137,7 @@ poe2-market-ml/
 │   │                       planner.py, buy_advisor.py, exporter.py)
 │   ├── platform/          (clipboard_watch.py, desktop_integration.py)
 │   └── ui/                (widgets.py, theme.py, tabs.py)
-└── tests/                 (test_core.py, test_data_layer.py, test_upgrade.py)
+└── tests/                 (test_core.py, test_data_layer.py, test_upgrade.py, test_platform.py)
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full system design, module boundaries, SQLite schema, ML validation gate, and threading model, and [CHANGELOG.md](CHANGELOG.md) for what changed in each release.

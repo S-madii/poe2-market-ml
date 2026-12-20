@@ -1,0 +1,112 @@
+name: Windows release build
+
+# Builds the PyInstaller onedir bundle on windows-latest and uploads
+# it as an artifact. It does NOT publish a GitHub Release: the built
+# zip is attached to the release by hand after checking it, so a bad
+# build can never publish itself.
+#
+# Runs on tag push (v*) for future releases, or manually from the
+# Actions tab (workflow_dispatch). The Linux release is still built
+# locally with `make release` — this workflow is Windows only.
+#
+# To build v0.5.1 (already released with a Linux asset only):
+#   gh workflow run release.yml --ref main -f tag=v0.5.1
+# then download the artifact from the run and attach it with:
+#   gh release upload v0.5.1 poe2-market-advisor-v0.5.1-windows.zip
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag for the artifact name (e.g. v0.5.1)"
+        required: true
+        default: "v0.5.1"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
+
+      - name: Build bundle
+        # Same spec as the Linux release (poe2-market-advisor.spec).
+        # build_release.sh is bash/Linux-only, so the workflow calls
+        # PyInstaller directly instead.
+        run: pyinstaller --clean --noconfirm poe2-market-advisor.spec
+
+      - name: Check bundle
+        shell: pwsh
+        run: |
+          if (-not (Test-Path dist\poe2-market-advisor\poe2-market-advisor.exe)) {
+            throw "Build failed: dist\poe2-market-advisor\poe2-market-advisor.exe not produced"
+          }
+          Get-ChildItem dist\poe2-market-advisor | Select-Object Name, Length
+
+      - name: Smoke test
+        # Run the built exe against a fresh database (no market_history.db
+        # in the checkout, so the first load is cache-only with 0 items and
+        # the live poe.ninja refresh follows). Passes when the app stays
+        # running, a load finishes, and the log has no traceback.
+        shell: pwsh
+        run: |
+          $smoke = Join-Path $env:TEMP "poe2-smoke"
+          Remove-Item -Recurse -Force $smoke -ErrorAction SilentlyContinue
+          Copy-Item -Recurse dist\poe2-market-advisor $smoke
+          $exe = Join-Path $smoke "poe2-market-advisor.exe"
+          $proc = Start-Process -FilePath $exe -PassThru
+          $log = Join-Path $smoke "cache\logs\poe2-market-ml.log"
+          $deadline = (Get-Date).AddSeconds(180)
+          $done = $false
+          while ((Get-Date) -lt $deadline) {
+            if ($proc.HasExited) { throw "Smoke failed: app exited early with code $($proc.ExitCode)" }
+            if (Test-Path $log) {
+              $text = Get-Content $log -Raw -ErrorAction SilentlyContinue
+              if ($text -match "Traceback \(most recent call last\)") { throw "Smoke failed: traceback in log" }
+              if ($text -match "emitting done") { $done = $true; break }
+            }
+            Start-Sleep -Seconds 5
+          }
+          if (-not $done) { throw "Smoke failed: no load finished within 180s" }
+          if ($proc.HasExited) { throw "Smoke failed: app exited before the check finished" }
+          Write-Host "Smoke test passed: app started, a load finished, no tracebacks."
+          Get-Content $log -Tail 15
+          Stop-Process -Id $proc.Id -Force
+
+      - name: Set artifact name
+        id: names
+        shell: pwsh
+        run: |
+          # Tag pushes carry the version in the ref; manual runs take it
+          # from the dispatch input (ref_name would be the branch, e.g. main).
+          $tag = "${{ github.ref_name }}"
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") { $tag = "${{ inputs.tag }}" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Zip bundle
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist\poe2-market-advisor `
+            -DestinationPath poe2-market-advisor-${{ steps.names.outputs.tag }}-windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: poe2-market-advisor-${{ steps.names.outputs.tag }}-windows
+          path: poe2-market-advisor-${{ steps.names.outputs.tag }}-windows.zip

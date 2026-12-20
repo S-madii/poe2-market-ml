@@ -1,4 +1,11 @@
-"""App-menu launcher and login autostart (freedesktop .desktop files)."""
+"""App-menu launcher and login autostart (freedesktop .desktop files).
+
+Linux-only: .desktop files do not exist on Windows, so every function
+here is a no-op there (checked at call time via sys.platform, so the
+app never writes ~/.local/share/applications on a Windows machine or
+claims the app is in a menu it is not in). save_icon() still works
+everywhere — the icon file is just a PNG under the data folder.
+"""
 from __future__ import annotations
 
 import sys
@@ -10,6 +17,15 @@ APP_ID = "poe2-market-advisor"
 MENU_FILE = Path.home() / ".local" / "share" / "applications" / f"{APP_ID}.desktop"
 AUTOSTART_FILE = Path.home() / ".config" / "autostart" / f"{APP_ID}.desktop"
 ICON_FILE = APP_DIR / "cache" / "app_icon.png"
+
+WINDOWS_NOTE = ("Application-menu and login autostart are Linux-only "
+                "(.desktop files). On Windows, run poe2-market-advisor.exe "
+                "directly or pin it to Start.")
+
+
+def is_supported() -> bool:
+    """True when .desktop menu/autostart entries make sense here."""
+    return sys.platform != "win32"
 
 
 def _entry(extra_args: str = "") -> str:
@@ -30,20 +46,28 @@ def save_icon(pixmap) -> None:
 
 
 def menu_installed() -> bool:
+    if not is_supported():
+        return False
     return MENU_FILE.exists()
 
 
 def install_menu() -> str:
+    if not is_supported():
+        return WINDOWS_NOTE
     MENU_FILE.parent.mkdir(parents=True, exist_ok=True)
     MENU_FILE.write_text(_entry())
     return f"Added to the application menu ({MENU_FILE})"
 
 
 def autostart_enabled() -> bool:
+    if not is_supported():
+        return False
     return AUTOSTART_FILE.exists()
 
 
 def set_autostart(enabled: bool) -> None:
+    if not is_supported():
+        return
     if enabled:
         AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
         AUTOSTART_FILE.write_text(_entry("--tray") + "X-GNOME-Autostart-enabled=true\n")

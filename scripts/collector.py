@@ -41,11 +41,30 @@ def collect(league: str) -> int:
     return 0 if data.items else 1
 
 
+def systemd_available() -> bool:
+    """True when a systemd user instance can be driven from here.
+
+    False on Windows/macOS and on Linux without systemctl. Checked at
+    call time, not import time, so tests can fake it.
+    """
+    return sys.platform not in ("win32", "darwin") and shutil.which("systemctl") is not None
+
+
 def _systemctl(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, check=False)
+    if not systemd_available():
+        return subprocess.CompletedProcess(
+            ["systemctl", *args], 1, "", "systemctl not available on this platform")
+    try:
+        return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, check=False)
+    except OSError as exc:  # systemctl vanished between the which() and the run
+        return subprocess.CompletedProcess(["systemctl", *args], 1, "", str(exc))
 
 
 def install(league: str) -> str:
+    if not systemd_available():
+        return ("Install failed: the hourly collector needs systemd, which "
+                "is not available on this platform. The hourly GitHub "
+                "Actions collector covers this instead — see README.")
     # Allowlist-validate the league name: it ends up in a systemd ExecStart
     # line, so only plain league-name characters are allowed (REVIEW M12).
     from poe2_market_ml.config import validate_league
@@ -73,6 +92,8 @@ def install(league: str) -> str:
 
 
 def uninstall() -> str:
+    if not systemd_available():
+        return "Collector not installed (systemd not available on this platform)"
     _systemctl("disable", "--now", f"{UNIT}.timer")
     for suffix in ("service", "timer"):
         (UNIT_DIR / f"{UNIT}.{suffix}").unlink(missing_ok=True)
@@ -81,6 +102,8 @@ def uninstall() -> str:
 
 
 def status() -> str:
+    if not systemd_available():
+        return "Not installed (systemd not available on this platform)"
     if not (UNIT_DIR / f"{UNIT}.timer").exists():
         return "Not installed"
     active = _systemctl("is-active", f"{UNIT}.timer").stdout.strip()
