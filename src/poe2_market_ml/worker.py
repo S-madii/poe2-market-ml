@@ -249,6 +249,42 @@ class UpdateCheckWorker(QThread):
             self.failed.emit(f"{type(exc).__name__}: {exc}")
 
 
+class PatchNotesWorker(QThread):
+    """Check GGG's news listing for a new patch-notes post (0.7.7), on its own thread.
+
+    Runs at most once an hour while the app is open (the MainWindow
+    enforces the interval). A failed check only reports via failed —
+    the previous flags stay in place, and the app never nags about a
+    news page it could not reach. ``done`` carries the live
+    PatchNotesState, or None when the check found no live flag (no
+    post, or the old flag expired): the caller then clears the flags.
+    """
+
+    done = Signal(object)  # PatchNotesState | None
+    failed = Signal(str)
+
+    def __init__(self, known_names: dict, previous: object = None, seq: int = 0) -> None:
+        super().__init__()
+        self.known_names, self.previous, self.seq = known_names, previous, seq
+
+    def run(self) -> None:
+        from poe2_market_ml.data.patchnotes import check_patch_notes
+
+        started = time.monotonic()
+        log.info("patch-notes check #%d started", self.seq)
+        try:
+            state = check_patch_notes(self.known_names, previous=self.previous)
+        except Exception as exc:  # a failed check is not a failed app
+            log.warning("patch-notes check #%d failed after %.1fs: %s",
+                        self.seq, time.monotonic() - started, exc)
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+            return
+        log.info("patch-notes check #%d finished in %.1fs: %s",
+                 self.seq, time.monotonic() - started,
+                 "no live flag" if state is None else f"{len(state.flagged_item_ids)} item(s) flagged")
+        self.done.emit(state)
+
+
 class UpdateDownloadWorker(QThread):
     """Download a release asset (0.7.5), on its own thread, with
     progress. Verifies the archive opens before reporting done — a
@@ -350,9 +386,13 @@ class MLWorker(QThread):
                          "local history is unused, training on sparklines only",
                          self.seq, days, MIN_LOCAL_HISTORY_DAYS)
                 closes = {}
+                volumes = {}
             else:
                 log.info("ml #%d fetching daily closes (%d distinct days)", self.seq, days)
                 closes = db.get_daily_closes(self.league)
+                # 0.7.7: daily volumes, aligned with the closes above,
+                # for the volume-spike feature.
+                volumes = db.get_daily_volumes(self.league)
             log.info("ml #%d daily closes finished in %.1fs: %d items, %d points",
                      self.seq, time.monotonic() - t_closes, len(closes),
                      sum(len(v) for v in closes.values()))
@@ -364,10 +404,10 @@ class MLWorker(QThread):
                 # and removes that failure mode entirely.
                 from threadpoolctl import threadpool_limits
                 with threadpool_limits(1):
-                    fc.train(self.items, closes)
+                    fc.train(self.items, closes, volumes)
             except ImportError:
                 log.info("ml #%d threadpoolctl unavailable — training without a thread limit", self.seq)
-                fc.train(self.items, closes)
+                fc.train(self.items, closes, volumes)
             log.info("ml #%d train finished in %.1fs: trained=%s useful=%s samples=%d",
                      self.seq, time.monotonic() - started, fc.report.trained,
                      fc.report.useful, fc.report.samples)

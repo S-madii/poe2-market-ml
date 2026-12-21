@@ -199,7 +199,7 @@ class ModelTests(unittest.TestCase):
         it = make_item("a", "A", "Currency", 3.0, vol=7.0)
         windows = np.array([[0.1, -0.2, 0.9], [0.0, 0.0, -0.7]])
         mat = _feature_matrix(windows, it)
-        self.assertEqual(mat.shape, (2, WINDOW + 9 + len(CATEGORY_FEATURES)))
+        self.assertEqual(mat.shape, (2, WINDOW + 10 + len(CATEGORY_FEATURES)))
         for row, w in zip(mat, windows):
             np.testing.assert_allclose(row, _features(w.tolist(), it))
         self.assertAlmostEqual(mat[0, 2], 0.6)  # clipped to TARGET_CLIP

@@ -85,7 +85,9 @@ from poe2_market_ml.domain.portfolio import value_portfolio
 from poe2_market_ml.platform.clipboard_watch import ClipboardWatcher, ParsedItem
 from poe2_market_ml.data.fetcher import EXCHANGE_CATEGORIES, MarketData, MarketItem
 from poe2_market_ml.data.icons import IconCache
-from poe2_market_ml.domain.ml_engine import PriceForecaster, Recommendation, goal_in_exalts, liquidity_score, rank_for_stage
+from poe2_market_ml.domain.ml_engine import (
+    SPIKE_THRESHOLD, PriceForecaster, Recommendation, goal_in_exalts, liquidity_score, rank_for_stage,
+)
 from poe2_market_ml.domain.planner import GOLD_FEE_NOTE, Flip, SellStep, check_watchlist, compute_net_worth, find_flips, plan_sales
 from poe2_market_ml.domain.pricecheck import check_price, exchange_ratios, search_maps
 from poe2_market_ml.domain.xp_tracker import XpEntry, validate_entry, xp_summary
@@ -129,7 +131,7 @@ from poe2_market_ml.domain.updater import (
     windows_update_script,
 )
 from poe2_market_ml.worker import (
-    BackfillWorker, DataWorker, LoadResult, MLWorker, ScoutWorker,
+    BackfillWorker, DataWorker, LoadResult, MLWorker, PatchNotesWorker, ScoutWorker,
     SnapshotSyncWorker, UpdateCheckWorker, UpdateDownloadWorker,
 )
 
@@ -323,6 +325,20 @@ class MainWindow(QMainWindow):
         self._update_download_seq = 0
         self._update_installing = False
 
+        # 0.7.7: patch-notes watch. The check runs shortly after startup
+        # and at most once an hour while the app stays open; a failed
+        # check changes nothing, and flags expire on their own. The
+        # state survives restarts in QSettings.
+        self._patch_state = None
+        self._patch_check_worker: PatchNotesWorker | None = None
+        self._patch_check_seq = 0
+        try:
+            from poe2_market_ml.data.patchnotes import PatchNotesState
+            self._patch_state = PatchNotesState.from_dict(
+                json.loads(self.settings.value("patch_notes_state", "{}") or "{}"))
+        except Exception:
+            self._patch_state = None
+
         self._build_ui()
         self._build_tray()
         self._load_settings()
@@ -352,6 +368,14 @@ class MainWindow(QMainWindow):
         self._update_timer.setInterval(24 * 3600 * 1000)
         self._update_timer.timeout.connect(lambda: self._check_for_updates(manual=False))
         self._update_timer.start()
+        # 0.7.7: patch-notes watch, same shape but hourly — the check
+        # never blocks startup (first run 30s after launch) and never
+        # runs more than once an hour while the app stays open.
+        QTimer.singleShot(30000, self._check_patch_notes)
+        self._patch_timer = QTimer(self)
+        self._patch_timer.setInterval(3600 * 1000)
+        self._patch_timer.timeout.connect(self._check_patch_notes)
+        self._patch_timer.start()
     @property
     def league(self) -> str:
         return self.league_edit.currentText().strip() or DEFAULT_LEAGUE
@@ -2654,6 +2678,78 @@ class MainWindow(QMainWindow):
             self.update_status.setText(f"Update check failed: {msg.splitlines()[0] if msg else 'unknown'}")
         log.warning("update check failed: %s", msg.splitlines()[0] if msg else msg)
 
+    # ------------------------------------------------------- patch-notes watch
+    def _apply_patch_flags(self) -> None:
+        """Copy the watch state onto the forecaster (0.7.7).
+
+        Called after every training run (a new forecaster replaces the
+        old one) and after every watch check. An expired flag applies
+        nothing — is_patch_flagged() also checks the expiry, so a flag
+        dies on its own even if the news page is unreachable for days.
+        """
+        state = self._patch_state
+        fc = self.forecaster
+        if state is not None and not state.is_expired():
+            fc.patch_flagged = set(state.flagged_item_ids)
+            fc.patch_flag_source = state.post_title
+            fc.patch_flagged_until = state.expires_at
+        else:
+            fc.patch_flagged = set()
+            fc.patch_flag_source = ""
+            fc.patch_flagged_until = 0.0
+
+    def _check_patch_notes(self) -> None:
+        """Start a patch-notes check, at most once an hour (0.7.7)."""
+        if self._patch_check_worker is not None and self._patch_check_worker.isRunning():
+            return
+        last = int(self.settings.value("patch_notes_last_check", 0) or 0)
+        if last and time.time() - last < 3600:
+            return
+        if not getattr(self, "market", None) or not self.market.items:
+            return  # no known item names to match against yet
+        self.settings.setValue("patch_notes_last_check", int(time.time()))
+        known_names: dict[str, list[str]] = {}
+        for it in self.market.items:
+            known_names.setdefault(it.name, []).append(it.item_id)
+        self._patch_check_seq += 1
+        worker = PatchNotesWorker(known_names, previous=self._patch_state, seq=self._patch_check_seq)
+        self._patch_check_worker = worker
+        worker.done.connect(self._on_patch_notes_checked)
+        worker.failed.connect(self._on_patch_notes_check_failed)
+        worker.start()
+
+    def _on_patch_notes_checked(self, state) -> None:
+        # None means the check found no live flag (no post, or the old
+        # flag expired): clear the flags. A failed check never reaches
+        # here — it goes to _on_patch_notes_check_failed, which keeps
+        # the previous state untouched.
+        changed = (state is None) != (self._patch_state is None) or (
+            state is not None and self._patch_state is not None
+            and (state.post_url != self._patch_state.post_url
+                 or state.flagged_item_ids != self._patch_state.flagged_item_ids))
+        self._patch_state = state
+        if state is None:
+            self.settings.remove("patch_notes_state")
+        else:
+            self.settings.setValue("patch_notes_state", json.dumps(state.to_dict()))
+        self._apply_patch_flags()
+        if changed:
+            log.info("patch-notes flags changed: %s",
+                     "none" if state is None else f"{len(state.flagged_item_ids)} item(s) from {state.post_title!r}")
+            if self._last_load_res is not None:
+                self._refresh_kpis(self._last_load_res)
+                self._refresh_diagnostics(self._last_load_res)
+            try:
+                self.refresh_advisor()
+                self.refresh_plan()
+            except Exception:
+                log.exception("refreshing advisor/plan with new patch flags failed")
+
+    def _on_patch_notes_check_failed(self, msg: str) -> None:
+        # Silent by design (0.7.7): the news page being unreachable
+        # must not nag, and the previous flags stay until they expire.
+        log.warning("patch-notes check failed: %s", msg.splitlines()[0] if msg else msg)
+
     def _dismiss_update(self) -> None:
         if self._update_release is not None:
             self.settings.setValue("update_dismissed_version", self._update_release.tag)
@@ -2987,6 +3083,7 @@ class MainWindow(QMainWindow):
             fc.report.useful = False
             fc.report.note = "Fallback Ex/Chaos rates — forecasts are info only until live rates return"
         self.forecaster = fc
+        self._apply_patch_flags()
         if self._last_load_res is not None:
             self._last_load_res.forecaster = fc
             self._refresh_kpis(self._last_load_res)
@@ -3060,9 +3157,21 @@ class MainWindow(QMainWindow):
         # be trustworthy. Rankings never depend on a useful forecast.
         days = rep.distinct_days
         hist_note = (f"{days} day(s) of local history" if days else "no local history yet — sparklines only")
-        if rep.useful:
+        patch_note = ""
+        if getattr(res.forecaster, "patch_flagged", None):
+            patch_note = (f"\n{len(res.forecaster.patch_flagged)} item(s) named in the latest patch notes "
+                          f"({res.forecaster.patch_flag_source}) — their forecasts are unreliable until the flag expires.")
+        if rep.trained and rep.shock_day:
+            # 0.7.7: the whole market repriced on the latest day. The
+            # model did not see it coming, so the card says so instead
+            # of showing the usual "+N% vs flat" as if nothing happened.
+            self.k_model.set("Shock day",
+                             f"{rep.note}\n{hist_note}. Rankings and sell order fall back to "
+                             f"value × liquidity × drop realism today.{patch_note}",
+                             GOLD, sub="forecasts unreliable")
+        elif rep.useful:
             self.k_model.set(f"+{rep.improvement_pct:.0f}% vs flat",
-                             rep.note + f"\n{hist_note}. Forecasts nudge rankings at most ±20% and never decide them alone.",
+                             rep.note + f"\n{hist_note}. Forecasts nudge rankings at most ±20% and never decide them alone." + patch_note,
                              GREEN, sub="info only")
         elif rep.trained:
             self.k_model.set("Info only",
@@ -3104,6 +3213,34 @@ class MainWindow(QMainWindow):
                    if rep.useful else
                    f"<span style='color:{GOLD}'>⚠ Model does not beat “price stays flat” yet. Forecasts are shown "
                    f"for information only and do not affect rankings or sell order.</span>")
+        # 0.7.7: shock days and patch-notes flags, stated plainly next
+        # to the verdict so a forecast is never read as more certain
+        # than the day behind it.
+        shock_row = ""
+        if rep.shock_day:
+            shock_row = (f"<tr><td style='color:{MUTED}'>Market shock (latest day)</td>"
+                         f"<td>Yes — median liquid move {rep.shock_score * 100:.0f}%, "
+                         f"{rep.shock_share * 100:.0f}% of liquid items moved more than 25%. "
+                         f"Forecasts are unreliable today; rankings and sell order fall back to "
+                         f"liquidity only.</td></tr>")
+        else:
+            shock_row = (f"<tr><td style='color:{MUTED}'>Market shock (latest day)</td>"
+                         f"<td>No — median liquid move {rep.shock_score * 100:.0f}%.</td></tr>")
+        if rep.shock_folds_skipped:
+            shock_row += (f"<tr><td style='color:{MUTED}'>Shock days skipped in validation</td>"
+                          f"<td>{rep.shock_folds_skipped} — shock days are left out of the walk-forward "
+                          f"gate, which only judges ordinary days.</td></tr>")
+        patch_row = ""
+        state = self._patch_state
+        if state is not None and not state.is_expired():
+            until = datetime.datetime.fromtimestamp(state.expires_at).strftime("%d %b %H:%M")
+            patch_row = (f"<tr><td style='color:{MUTED}'>Patch notes</td>"
+                         f"<td>{len(state.flagged_item_ids)} item(s) named in “{state.post_title}” — "
+                         f"their forecasts are unreliable until {until}. Matching is by whole item name "
+                         f"only, so some mentions are missed, and hotfixes often ship with no notes at all.</td></tr>")
+        else:
+            patch_row = (f"<tr><td style='color:{MUTED}'>Patch notes</td>"
+                         f"<td>No items flagged — no patch-notes post found, or the last flag expired.</td></tr>")
         fold_rows = "".join(
             f"<tr><td style='color:{MUTED}'>Fold {i + 1} error (model / flat)</td>"
             f"<td>{m * 100:.2f}% / {n * 100:.2f}%</td></tr>"
@@ -3125,12 +3262,19 @@ class MainWindow(QMainWindow):
             f"<tr><td style='color:{MUTED}'>Items using your own history</td><td>{rep.local_history_items} (need ≥ 8 days each)</td></tr>"
             f"<tr><td style='color:{MUTED}'>Longest local history</td><td>{rep.distinct_days} days</td></tr>"
             f"<tr><td style='color:{MUTED}'>Local snapshots</td><td>{st['pulls']} pull{'' if st['pulls'] == 1 else 's'} over {st['span_hours']/24:.1f} days</td></tr>"
+            f"{shock_row}"
+            f"{patch_row}"
             f"</table>"
             f"<p style='color:{MUTED}'>How it works: a gradient-boosted model learns next-day returns from the last 3 daily "
             f"returns, volatility, trade volume and price level. It is validated walk-forward on the last few days "
             f"(each test day is never seen in training). "
             f"Install the background collector so the model can learn from weeks of your own data instead of only "
             f"poe.ninja's 7-day sparklines.</p>"
+            f"<p style='color:{MUTED}'>Limits: the model predicts from price history only. It cannot foresee a patch, a "
+            f"balance change, or a build going viral. When the whole market moves together in one day, that day is "
+            f"flagged as a shock and its forecasts are not used; when GGG's patch notes name an item, that item's "
+            f"forecast is unreliable until the flag expires. The walk-forward gate re-checks the model every day, "
+            f"and it deactivates itself if it stops beating “price stays flat”.</p>"
         )
 
     # --------------------------------------------------------- context changes
@@ -3319,6 +3463,13 @@ class MainWindow(QMainWindow):
         f["24h volume"].setText((f"{it.volume_divine:,.0f}" if it.volume_divine >= 100 else f"{it.volume_divine:.2f}") + " Divine")
         f["Liquidity"].setText(f"{rec.liquidity:.0f} / 100")
         note = "" if self.forecaster.report.useful else "  (info only)"
+        # 0.7.7: say why a forecast is weak — a volume spike halves it,
+        # a patch-notes mention makes it unreliable outright.
+        if self.forecaster.is_patch_flagged(it.item_id):
+            note += f" — named in “{self.forecaster.patch_flag_source}”, forecast unreliable"
+        spike = self.forecaster.volume_spike.get(it.item_id, 1.0)
+        if spike >= SPIKE_THRESHOLD:
+            note += f" — volume {spike:.1f}× its usual level, forecast halved"
         f["Forecast 24h"].setText(f"<span style='color:{fc_color}'>{rec.forecast_pct:+.1f}%</span>{note}")
         f["7 days"].setText(f"<span style='color:{ch_color}'>{chg7:+.1f}%</span>")
         # 0.6.0: poe2scout cross-check (currency only in this release).

@@ -1,6 +1,6 @@
 [project]
 name = "poe2-market-ml"
-version = "0.7.6"
+version = "0.7.7"
 description = "Standalone PoE 2 Currency Exchange advisor, stash sell planner, flip finder, and ML price forecaster powered by poe.ninja."
 readme = "README.md"
 requires-python = ">=3.11"
