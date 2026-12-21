@@ -45,7 +45,13 @@ def plan_sales(
     forecaster: PriceForecaster,
     goal_ex: float,
 ) -> SellPlan:
-    useful = forecaster.report.useful
+    # 0.7.7: on a market-shock day, or for an item named in the latest
+    # patch notes, the forecast is unreliable and the plan falls back
+    # to liquidity-only ordering (priority = -liq * 0.5, reasons from
+    # liquidity alone) — the same fallback as a model that never proved
+    # itself. The priority formula keeps working either way: with fc
+    # forced to 0.0 it reduces to the liquidity term.
+    active = forecaster.report.forecasts_active
     max_log_vol = max((math.log1p(max(0.0, it.volume_divine)) for it in by_id.values()), default=1.0)
     holdings = sellable_total = protected = 0.0
     candidates: list[tuple[float, MarketItem, int, str]] = []
@@ -64,12 +70,13 @@ def plan_sales(
             continue
         sellable_total += sellable * it.exalt_value
         liq = liquidity_score(it, max_log_vol)
-        fc = forecaster.forecast_pct(it.item_id) if useful else 0.0
+        use_fc = active and not forecaster.is_patch_flagged(it.item_id)
+        fc = forecaster.forecast_pct(it.item_id) if use_fc else 0.0
         # lower = sell earlier. Falling + liquid first, rising / illiquid last.
         priority = fc * 2.0 - liq * 0.5
-        if useful and fc <= -3:
+        if use_fc and fc <= -3:
             reason = f"Forecast {fc:+.1f}% - sell before it drops"
-        elif useful and fc >= 3:
+        elif use_fc and fc >= 3:
             reason = f"Forecast {fc:+.1f}% - sold last (rising)"
         elif liq >= 45:
             reason = "Very liquid - sells instantly"

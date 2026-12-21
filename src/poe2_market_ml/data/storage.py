@@ -682,6 +682,57 @@ class MarketDatabase:
                  time.monotonic() - started)
         return out
 
+    def get_daily_volumes(self, league: str) -> dict[str, list[float]]:
+        """Last 24h traded volume (Divine) per item per calendar day, oldest -> newest.
+
+        0.7.7: mirrors get_daily_closes() exactly (same window function,
+        same backfill merge, live snapshot wins) so closes and volumes
+        stay aligned day by day. The ML volume-spike feature divides
+        today's volume by the median of the recent days' volumes.
+        """
+        started = time.monotonic()
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT item_id, d, volume_divine FROM (
+                    SELECT item_id, date(fetched_at, 'unixepoch') AS d,
+                           volume_divine, fetched_at,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY item_id, date(fetched_at, 'unixepoch')
+                               ORDER BY id DESC
+                           ) AS rn
+                    FROM snapshots WHERE league = ?
+                ) WHERE rn = 1
+                ORDER BY item_id, fetched_at
+                """,
+                (league,),
+            ).fetchall()
+        per_item: dict[str, dict[str, float]] = defaultdict(dict)
+        for item_id, day, vol in rows:
+            per_item[item_id][day] = float(vol)
+        for item_id, days in self.get_backfill_volumes(league).items():
+            merged = dict(days)
+            merged.update(per_item.get(item_id, {}))
+            per_item[item_id] = dict(sorted(merged.items()))
+        out = {iid: list(days.values()) for iid, days in per_item.items()}
+        log.info("get_daily_volumes(%r): %d rows -> %d items, %d points in %.2fs",
+                 league, len(rows), len(out), sum(len(v) for v in out.values()),
+                 time.monotonic() - started)
+        return out
+
+    def get_backfill_volumes(self, league: str) -> dict[str, dict[str, float]]:
+        """{item_id: {day: volume_divine}} for backfilled days, oldest first."""
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                "SELECT item_id, day, volume_divine FROM backfill_closes "
+                "WHERE league = ? ORDER BY item_id, day",
+                (league,),
+            ).fetchall()
+        out: dict[str, dict[str, float]] = defaultdict(dict)
+        for item_id, day, vol in rows:
+            out[item_id][day] = float(vol)
+        return out
+
     # stash
     def get_stash(self, league: str) -> list[StashEntry]:
         with self._connect() as conn:

@@ -48,8 +48,9 @@ class FeatureMatrixTests(unittest.TestCase):
         unknown = _feature_matrix(windows, _item("b", "FutureCategory", []))
         self.assertEqual(known.shape, unknown.shape)
         # WINDOW returns + mean/std/streak/momentum/reversion/range/
-        # downside + liquidity + price level + one-hot categories.
-        self.assertEqual(known.shape[1], WINDOW + 9 + len(EXCHANGE_CATEGORIES))
+        # downside + liquidity + price level + volume-spike ratio +
+        # one-hot categories.
+        self.assertEqual(known.shape[1], WINDOW + 10 + len(EXCHANGE_CATEGORIES))
 
     def test_category_one_hot_marks_exactly_one_column(self) -> None:
         row = _feature_matrix(np.zeros((1, WINDOW)), _item("a", "Runes", []))[0]
