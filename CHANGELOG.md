@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.6 — 2026-12-21 (branch `fix/0.7.6-packaged-snapshot-sync`)
+
+- Snapshot sync works in the packaged app. It fetched the snapshots branch database with git only, and the packaged install in /opt is not a git checkout, so sync silently merged nothing and Settings said "no snapshots branch yet" even though the branch exists. The branch database is now also downloadable over HTTPS (same file, same merge rules — snapshots and backfill rows only, never stash, sales ledger, watchlist or settings, never replacing the local file); git is still tried first in dev installs. Startup auto-sync now runs in the packaged build too, at most once a day, and the Settings status line reports the real outcome (merged N days, already up to date, or why the download failed) instead of claiming there is no branch.
+
 ## 0.7.5 — 2026-12-21 (branch `feature/0.7.5-in-app-update`)
 
 - In-app updates: the app checks GitHub releases once a day and shows a banner when a newer version is out, with the version, a short note, an Update button and Dismiss. Dismissing a version never nags again until a newer one appears. Clicking Update downloads the release for the current platform with a progress bar, verifies the archive, installs it and restarts on the new version — no terminal, no manual copying. Linux installs under root-owned /opt ask for the password once via pkexec for the install step only; Windows closes first and a small helper swaps the folder and relaunches, since running files are locked. The old install is moved aside first and restored if the new one does not land; a failed download or install leaves the current version working. Settings has a toggle to turn the check off and a "Check for updates now" button. Dev installs run from source show the release page link instead of an Update button.

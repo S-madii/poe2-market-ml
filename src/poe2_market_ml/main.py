@@ -3997,6 +3997,12 @@ class MainWindow(QMainWindow):
         if result is None:
             self.sync_status.setText("Snapshot sync: nothing to merge (no snapshots branch yet).")
             log.info("snapshot sync done: nothing to merge")
+        elif result.skipped:
+            # A real reason (download failed, already synced today),
+            # not the old "no snapshots branch yet" when the branch exists.
+            self.sync_status.setText(f"Snapshot sync: {result.skipped}.")
+            self.statusBar().showMessage(f"Snapshot sync: {result.skipped}.")
+            log.info("snapshot sync done: skipped: %s", result.skipped)
         else:
             self._refresh_sync_status()
             self.statusBar().showMessage(result.summary())
@@ -4020,9 +4026,10 @@ def main() -> None:
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(THEME)
     # 0.5.1: merge the GitHub Actions snapshots branch into the local
-    # DB before the window loads data — at most once a day, skipped in
-    # the packaged build (no git checkout there) and when another
-    # instance is running. Any failure is logged and the app starts
+    # DB before the window loads data — at most once a day, and when
+    # another instance is running. Since 0.7.6 it also works in the
+    # packaged build (no git checkout there): the branch database is
+    # downloaded over HTTPS. Any failure is logged and the app starts
     # with the local DB; the merge never replaces the local file.
     try:
         _sync = maybe_auto_sync()

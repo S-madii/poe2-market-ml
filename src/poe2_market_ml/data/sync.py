@@ -13,6 +13,13 @@ This module merges instead of replacing: it fetches the
 price-history rows (``snapshots`` and ``backfill_closes``) into the
 local database, and never touches any other table.
 
+How the branch database is fetched, in order:
+- Git (dev installs): ``git fetch`` + ``git show`` from the checkout.
+- HTTPS (packaged installs, or when git fails): a plain download of
+  the same file from raw.githubusercontent.com. The packaged install
+  in /opt is not a git checkout, so git can never work there — before
+  0.7.6 snapshot sync silently did nothing in the packaged app.
+
 Merge rules:
 - Snapshots: one row per item per calendar day — the latest remote
   row for that day. A day the local DB already has a snapshot for is
@@ -40,6 +47,10 @@ from poe2_market_ml.data.storage import APP_DIR, CACHE_DIR, DB_PATH, MarketDatab
 log = logging.getLogger("poe2_market_ml.sync")
 
 SNAPSHOTS_BRANCH = "data/snapshots"
+SNAPSHOTS_REPO = "S-madii/poe2-market-ml"
+SNAPSHOTS_RAW_URL = (
+    f"https://raw.githubusercontent.com/{SNAPSHOTS_REPO}/{SNAPSHOTS_BRANCH}/market_history.db"
+)
 AUTO_SYNC_MIN_INTERVAL_SECONDS = 24 * 3600
 GIT_TIMEOUT_SECONDS = 60
 
@@ -74,13 +85,11 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     return row is not None
 
 
-def merge_snapshot_db(local_path: Path, remote_path: Path) -> SyncResult:
-    """Merge price-history rows from a remote DB file into the local DB.
-
-    Only ``snapshots`` and ``backfill_closes`` are read from the remote
-    file; every other table in either file is left alone. Raises
-    ValueError on a corrupt or unreadable remote file.
-    """
+def _validate_remote_db(remote_path: Path) -> None:
+    """Raise ValueError unless the file is a readable SQLite database
+    holding a snapshots or backfill_closes table. Used for both the
+    git and the HTTPS path, so a partial download is rejected before
+    anything is merged."""
     if not remote_path.is_file():
         raise ValueError(f"remote database not found: {remote_path}")
     remote = sqlite3.connect(f"file:{remote_path}?mode=ro", uri=True, timeout=15)
@@ -91,10 +100,24 @@ def merge_snapshot_db(local_path: Path, remote_path: Path) -> SyncResult:
             raise ValueError(f"remote database is not readable: {exc}") from exc
         if not row or row[0] != "ok":
             raise ValueError(f"remote database failed integrity check: {row}")
+        if not _table_exists(remote, "snapshots") and not _table_exists(remote, "backfill_closes"):
+            raise ValueError("remote database has no snapshots or backfill_closes table")
+    finally:
+        remote.close()
+
+
+def merge_snapshot_db(local_path: Path, remote_path: Path) -> SyncResult:
+    """Merge price-history rows from a remote DB file into the local DB.
+
+    Only ``snapshots`` and ``backfill_closes`` are read from the remote
+    file; every other table in either file is left alone. Raises
+    ValueError on a corrupt or unreadable remote file.
+    """
+    _validate_remote_db(remote_path)
+    remote = sqlite3.connect(f"file:{remote_path}?mode=ro", uri=True, timeout=15)
+    try:
         has_snapshots = _table_exists(remote, "snapshots")
         has_backfill = _table_exists(remote, "backfill_closes")
-        if not has_snapshots and not has_backfill:
-            raise ValueError("remote database has no snapshots or backfill_closes table")
         remote_rows = []
         if has_snapshots:
             remote_rows = remote.execute(
@@ -194,20 +217,86 @@ def fetch_remote_db(repo_dir: Path, branch: str = SNAPSHOTS_BRANCH) -> Path | No
     return tmp
 
 
+def download_remote_db(url: str = SNAPSHOTS_RAW_URL, transport=None) -> Path | None:
+    """Download the snapshots branch database over HTTPS into a temp file.
+
+    Returns None only when the file does not exist on the branch
+    (HTTP 404) — the branch has not published a database yet. Raises
+    httpx.HTTPError on network failure and ValueError on a partial or
+    corrupt download, so the caller can say so instead of silently
+    merging nothing. The caller deletes the temp file.
+    """
+    import httpx
+
+    from poe2_market_ml.domain.updater import _client_for_url
+
+    client = _client_for_url(url, transport=transport)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="poe2-snapshots-"))
+    tmp = tmp_dir / "market_history.db"
+    try:
+        with client, client.stream("GET", url) as resp:
+            if resp.status_code == 404:
+                import shutil
+
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return None
+            resp.raise_for_status()
+            expected = resp.headers.get("Content-Length")
+            received = 0
+            with tmp.open("wb") as fh:
+                for chunk in resp.iter_bytes(1024 * 256):
+                    received += len(chunk)
+                    fh.write(chunk)
+            if expected is not None and received != int(expected):
+                raise ValueError(
+                    f"snapshot download is incomplete: got {received} of {expected} bytes")
+        _validate_remote_db(tmp)
+    except BaseException:
+        import shutil
+
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    return tmp
+
+
+def fetch_snapshot_db(repo_dir: Path, branch: str = SNAPSHOTS_BRANCH,
+                      https_url: str | None = SNAPSHOTS_RAW_URL,
+                      transport=None) -> Path | None:
+    """Fetch the branch DB, git first, HTTPS when git cannot.
+
+    Returns None when there is nothing to fetch (no git checkout and
+    no HTTPS URL, or the branch holds no database yet). A failed HTTPS
+    download raises instead of returning None, so the caller can
+    report the real reason.
+    """
+    remote = fetch_remote_db(repo_dir, branch)
+    if remote is not None:
+        return remote
+    if https_url is None:
+        return None
+    return download_remote_db(https_url, transport=transport)
+
+
 def pull_snapshots(local_db: Path = DB_PATH, repo_dir: Path = APP_DIR,
-                   force: bool = False) -> SyncResult | None:
+                   force: bool = False, https_url: str | None = SNAPSHOTS_RAW_URL,
+                   transport=None) -> SyncResult | None:
     """Fetch the snapshots branch and merge it into the local DB.
 
-    Returns None when there is nothing to merge (no git checkout, no
-    branch, fetch failed). Returns a SyncResult with ``skipped`` set
-    when the last sync was less than 24h ago and ``force`` is False.
-    Never replaces the local database file.
+    Returns None when there is nothing to merge (no branch yet).
+    Returns a SyncResult with ``skipped`` set when the last sync was
+    less than 24h ago and ``force`` is False, or when the download
+    failed — the reason is in the summary, not silence. Never replaces
+    the local database file.
     """
     db = MarketDatabase(local_db)
     last = db.get_last_snapshot_sync()
     if not force and last and time.time() - last < AUTO_SYNC_MIN_INTERVAL_SECONDS:
         return SyncResult(skipped="already synced within the last 24 hours")
-    remote_path = fetch_remote_db(repo_dir)
+    try:
+        remote_path = fetch_snapshot_db(repo_dir, https_url=https_url, transport=transport)
+    except Exception as exc:
+        log.warning("snapshot sync: download failed, keeping local data: %s", exc)
+        return SyncResult(skipped=f"could not download the snapshots database ({exc})")
     if remote_path is None:
         return None
     try:
@@ -287,24 +376,22 @@ def _single_instance_lock(lock_dir: Path = CACHE_DIR):
         handle.close()
 
 
-def maybe_auto_sync(local_db: Path = DB_PATH, repo_dir: Path = APP_DIR) -> SyncResult | None:
+def maybe_auto_sync(local_db: Path = DB_PATH, repo_dir: Path = APP_DIR,
+                    https_url: str | None = SNAPSHOTS_RAW_URL, transport=None) -> SyncResult | None:
     """Startup auto-sync: merge once a day at most, never block startup.
 
-    Called before the main window is built. Skips silently in the
-    packaged build (no git checkout there), when another instance
+    Called before the main window is built. Works in the packaged
+    build too (0.7.6): without a git checkout the snapshots database
+    is downloaded over HTTPS. Skips silently when another instance
     holds the lock, when the last sync was under 24h ago, and on any
     error — the app always starts with the local DB either way.
     """
-    import sys
-
-    if getattr(sys, "frozen", False):
-        return None
     try:
         with _single_instance_lock(CACHE_DIR) as held:
             if not held:
                 log.info("snapshot auto-sync skipped: another instance is running")
                 return None
-            return pull_snapshots(local_db, repo_dir)
+            return pull_snapshots(local_db, repo_dir, https_url=https_url, transport=transport)
     except Exception:
         log.exception("snapshot auto-sync failed, continuing with local data")
         return None
