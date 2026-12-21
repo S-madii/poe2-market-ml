@@ -250,17 +250,22 @@ class UpdateCheckWorker(QThread):
 
 
 class PatchNotesWorker(QThread):
-    """Check GGG's news listing for a new patch-notes post (0.7.7), on its own thread.
+    """Check GGG's patch-notes forum for a new patch-notes post (0.7.7),
+    on its own thread.
 
     Runs at most once an hour while the app is open (the MainWindow
     enforces the interval). A failed check only reports via failed —
     the previous flags stay in place, and the app never nags about a
-    news page it could not reach. ``done`` carries the live
-    PatchNotesState, or None when the check found no live flag (no
-    post, or the old flag expired): the caller then clears the flags.
+    page it could not reach. ``done`` carries ``(live state,
+    unavailable)``: the state is None when the check found no live
+    flag (readable listings hold no post, or the old flag expired),
+    and ``unavailable`` is True when no listing could be read at all
+    (fetch failed, or the page is a JavaScript shell) — then the
+    caller keeps the previous flags and says the watch is unavailable
+    instead of claiming no patch notes exist.
     """
 
-    done = Signal(object)  # PatchNotesState | None
+    done = Signal(object)  # (PatchNotesState | None, unavailable: bool)
     failed = Signal(str)
 
     def __init__(self, known_names: dict, previous: object = None, seq: int = 0) -> None:
@@ -273,7 +278,7 @@ class PatchNotesWorker(QThread):
         started = time.monotonic()
         log.info("patch-notes check #%d started", self.seq)
         try:
-            state = check_patch_notes(self.known_names, previous=self.previous)
+            state, unavailable = check_patch_notes(self.known_names, previous=self.previous)
         except Exception as exc:  # a failed check is not a failed app
             log.warning("patch-notes check #%d failed after %.1fs: %s",
                         self.seq, time.monotonic() - started, exc)
@@ -281,8 +286,10 @@ class PatchNotesWorker(QThread):
             return
         log.info("patch-notes check #%d finished in %.1fs: %s",
                  self.seq, time.monotonic() - started,
-                 "no live flag" if state is None else f"{len(state.flagged_item_ids)} item(s) flagged")
-        self.done.emit(state)
+                 "watch unavailable" if unavailable
+                 else "no live flag" if state is None
+                 else f"{len(state.flagged_item_ids)} item(s) flagged")
+        self.done.emit((state, unavailable))
 
 
 class UpdateDownloadWorker(QThread):

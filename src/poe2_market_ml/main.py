@@ -328,8 +328,12 @@ class MainWindow(QMainWindow):
         # 0.7.7: patch-notes watch. The check runs shortly after startup
         # and at most once an hour while the app stays open; a failed
         # check changes nothing, and flags expire on their own. The
-        # state survives restarts in QSettings.
+        # state survives restarts in QSettings. 0.7.8: the watch is
+        # unavailable until a check proves a listing readable — both
+        # official pages are JavaScript apps the plain HTTP client
+        # cannot read, so the default is True, not "no post found".
         self._patch_state = None
+        self._patch_unavailable = self.settings.value("patch_notes_unavailable", True, type=bool)
         self._patch_check_worker: PatchNotesWorker | None = None
         self._patch_check_seq = 0
         try:
@@ -2718,11 +2722,20 @@ class MainWindow(QMainWindow):
         worker.failed.connect(self._on_patch_notes_check_failed)
         worker.start()
 
-    def _on_patch_notes_checked(self, state) -> None:
-        # None means the check found no live flag (no post, or the old
-        # flag expired): clear the flags. A failed check never reaches
-        # here — it goes to _on_patch_notes_check_failed, which keeps
-        # the previous state untouched.
+    def _on_patch_notes_checked(self, result) -> None:
+        # ``result`` is (live state, unavailable). When the watch is
+        # unavailable no listing could be read, so the previous flags
+        # stay in place — an unreadable page must never clear live
+        # flags. Otherwise None means the readable listings hold no
+        # live flag (no post, or the old flag expired): clear them.
+        state, unavailable = result
+        self._patch_unavailable = bool(unavailable)
+        self.settings.setValue("patch_notes_unavailable", self._patch_unavailable)
+        if unavailable:
+            log.info("patch-notes watch unavailable: keeping previous flags")
+            if self._last_load_res is not None:
+                self._refresh_diagnostics(self._last_load_res)
+            return
         changed = (state is None) != (self._patch_state is None) or (
             state is not None and self._patch_state is not None
             and (state.post_url != self._patch_state.post_url
@@ -2746,7 +2759,7 @@ class MainWindow(QMainWindow):
                 log.exception("refreshing advisor/plan with new patch flags failed")
 
     def _on_patch_notes_check_failed(self, msg: str) -> None:
-        # Silent by design (0.7.7): the news page being unreachable
+        # Silent by design (0.7.7): a listing being unreachable
         # must not nag, and the previous flags stay until they expire.
         log.warning("patch-notes check failed: %s", msg.splitlines()[0] if msg else msg)
 
@@ -3238,6 +3251,11 @@ class MainWindow(QMainWindow):
                          f"<td>{len(state.flagged_item_ids)} item(s) named in “{state.post_title}” — "
                          f"their forecasts are unreliable until {until}. Matching is by whole item name "
                          f"only, so some mentions are missed, and hotfixes often ship with no notes at all.</td></tr>")
+        elif getattr(self, "_patch_unavailable", False):
+            patch_row = (f"<tr><td style='color:{MUTED}'>Patch notes</td>"
+                         f"<td>Watch unavailable — the official patch-notes forum is a JavaScript page "
+                         f"this app cannot read, so no items are flagged from patch notes. "
+                         f"Market-shock detection is the safety net.</td></tr>")
         else:
             patch_row = (f"<tr><td style='color:{MUTED}'>Patch notes</td>"
                          f"<td>No items flagged — no patch-notes post found, or the last flag expired.</td></tr>")

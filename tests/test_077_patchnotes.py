@@ -1,10 +1,13 @@
-"""0.7.7 patch-notes watch tests: listing parsing, whole-phrase name
-matching, flag state, and silent failure when the news page is down.
+"""0.7.7 patch-notes watch tests (source fixed in 0.7.8): listing parsing,
+whole-phrase name matching, flag state, and silent failure when the
+listings are down or unreadable.
 
 The fake pages are recorded HTML served through httpx.MockTransport,
 the same pattern as the updater tests — no real network, no real GGG
-page. The real listing is newest-first with post titles as links, so
-the fake listing mirrors that shape.
+page. The real forum listing is newest-first with post titles as
+links, so the fake forum listing mirrors that shape. The real forum
+and news pages are JavaScript app shells, so a fake shell (no links
+at all) mirrors what the plain HTTP client actually gets from them.
 """
 import sys
 import time
@@ -17,10 +20,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from poe2_market_ml.data.patchnotes import (
     FLAG_VALID_SECONDS,
+    FORUM_URL,
+    LISTING_URLS,
+    NEWS_URL,
     PatchNotesState,
     check_patch_notes,
     extract_text,
     find_patch_notes_link,
+    is_app_shell,
     match_item_names,
 )
 
@@ -39,6 +46,20 @@ LISTING = """<html><body><main>
 <a href="/news/100c-patch-notes">1.0.0c Patch Notes</a>
 <a href="/news/100b-patch-notes">1.0.0b Patch Notes</a>
 </main></body></html>"""
+
+# The forum hub, newest first — thread titles link to /community/post/<id>.
+FORUM_LISTING = """<html><body><main>
+<a href="/community/post/13854">1.0.0c Hotfix 3</a>
+<a href="/community/post/13417">1.0.0c Hotfix 2</a>
+<a href="/community/post/12865">1.0.0c Patch Notes</a>
+</main></body></html>"""
+
+# What the plain HTTP client actually gets from both official pages:
+# a JavaScript app shell with no links and no post text.
+SHELL = """<!DOCTYPE html><html lang="en"><head><title>Path of Exile 2</title></head>
+<body><div id="app"></div><noscript><div>The Path of Exile website
+requires JavaScript. Please enable JavaScript or use a different browser</div>
+</noscript></body></html>"""
 
 POST_TWO_ITEMS = """<html><body><article>
 <h1>1.0.0c Patch Notes</h1>
@@ -111,10 +132,34 @@ class MatchingTests(unittest.TestCase):
 
 
 class CheckTests(unittest.TestCase):
+    def test_forum_listing_flags_items_from_newest_patch_post(self) -> None:
+        # Default source is the forum hub, then the news listing.
+        self.assertEqual(LISTING_URLS[0], FORUM_URL)
+        transport = _transport({"/community/patch-notes": FORUM_LISTING,
+                                "/community/post/13854": POST_TWO_ITEMS})
+        state, unavailable = check_patch_notes(KNOWN, transport=transport, now=1000.0)
+        self.assertFalse(unavailable)
+        self.assertIsNotNone(state)
+        self.assertEqual(state.post_title, "1.0.0c Hotfix 3")
+        self.assertEqual(sorted(state.flagged_item_ids), ["chaos", "gemcutters"])
+        self.assertEqual(state.expires_at, 1000.0 + FLAG_VALID_SECONDS)
+
+    def test_forum_shell_falls_back_to_news_listing(self) -> None:
+        # The forum is a JavaScript shell the plain client cannot read;
+        # a readable news listing still yields its patch post.
+        transport = _transport({"/community/patch-notes": SHELL,
+                                "/news": LISTING,
+                                "/news/100c-patch-notes": POST_TWO_ITEMS})
+        state, unavailable = check_patch_notes(KNOWN, transport=transport, now=1000.0)
+        self.assertFalse(unavailable)
+        self.assertIsNotNone(state)
+        self.assertEqual(state.post_title, "1.0.0c Patch Notes")
+
     def test_post_mentioning_two_known_items_flags_exactly_those_two(self) -> None:
         transport = _transport({"/news": LISTING, "/news/100c-patch-notes": POST_TWO_ITEMS})
-        state = check_patch_notes(KNOWN, transport=transport, now=1000.0,
-                                  news_url="https://pathofexile2.com/news")
+        state, unavailable = check_patch_notes(KNOWN, transport=transport, now=1000.0,
+                                               news_url="https://pathofexile2.com/news")
+        self.assertFalse(unavailable)
         self.assertIsNotNone(state)
         self.assertEqual(state.post_title, "1.0.0c Patch Notes")
         self.assertEqual(sorted(state.flagged_item_ids), ["chaos", "gemcutters"])
@@ -122,21 +167,61 @@ class CheckTests(unittest.TestCase):
 
     def test_post_mentioning_nothing_known_flags_nothing(self) -> None:
         transport = _transport({"/news": LISTING, "/news/100c-patch-notes": POST_NOTHING_KNOWN})
-        state = check_patch_notes(KNOWN, transport=transport, now=1000.0,
-                                  news_url="https://pathofexile2.com/news")
+        state, unavailable = check_patch_notes(KNOWN, transport=transport, now=1000.0,
+                                               news_url="https://pathofexile2.com/news")
+        self.assertFalse(unavailable)
         self.assertIsNotNone(state)
         self.assertEqual(state.flagged_item_ids, [])
 
-    def test_no_patch_post_returns_none(self) -> None:
+    def test_no_patch_post_returns_none_and_available(self) -> None:
         transport = _transport({"/news": '<a href="/news/drops">Twitch Drops</a>'})
-        self.assertIsNone(check_patch_notes(KNOWN, transport=transport,
-                                            news_url="https://pathofexile2.com/news"))
+        state, unavailable = check_patch_notes(KNOWN, transport=transport,
+                                               news_url="https://pathofexile2.com/news")
+        self.assertIsNone(state)
+        self.assertFalse(unavailable)
+
+    def test_shell_listings_are_unavailable_and_keep_live_flags(self) -> None:
+        # Both official pages are JavaScript shells: nothing could be
+        # read, so the live flags survive and the watch reports
+        # unavailable instead of claiming no patch notes exist.
+        previous = PatchNotesState(post_url="https://pathofexile2.com/community/post/12865",
+                                   post_title="1.0.0c Patch Notes",
+                                   flagged_item_ids=["chaos"],
+                                   seen_at=1000.0, expires_at=1000.0 + FLAG_VALID_SECONDS)
+        transport = _transport({"/community/patch-notes": SHELL, "/news": SHELL})
+        state, unavailable = check_patch_notes(KNOWN, transport=transport,
+                                               previous=previous, now=2000.0)
+        self.assertTrue(unavailable)
+        self.assertIs(state, previous)
+        # With no previous flag there is nothing to keep — still unavailable.
+        state, unavailable = check_patch_notes(KNOWN, transport=transport, now=2000.0)
+        self.assertTrue(unavailable)
+        self.assertIsNone(state)
+
+    def test_unreachable_listings_keep_live_flags(self) -> None:
+        # A closed port on localhost: connection refused, no exception
+        # escapes, and the live flags survive.
+        previous = PatchNotesState(post_url="https://pathofexile2.com/community/post/12865",
+                                   post_title="1.0.0c Patch Notes",
+                                   flagged_item_ids=["chaos"],
+                                   seen_at=1000.0, expires_at=1000.0 + FLAG_VALID_SECONDS)
+        state, unavailable = check_patch_notes(
+            KNOWN, previous=previous, now=2000.0,
+            listing_urls=("http://127.0.0.1:1/forum", "http://127.0.0.1:1/news"))
+        self.assertTrue(unavailable)
+        self.assertIs(state, previous)
 
     def test_unreachable_news_page_returns_none_without_raising(self) -> None:
         # A closed port on localhost: connection refused, no exception
-        # escapes, and the caller keeps whatever flags it already had.
-        state = check_patch_notes(KNOWN, news_url="http://127.0.0.1:1/news")
+        # escapes.
+        state, unavailable = check_patch_notes(KNOWN, news_url="http://127.0.0.1:1/news")
         self.assertIsNone(state)
+        self.assertTrue(unavailable)
+
+    def test_app_shell_has_no_readable_links(self) -> None:
+        self.assertTrue(is_app_shell(SHELL))
+        self.assertFalse(is_app_shell(LISTING))
+        self.assertFalse(is_app_shell(FORUM_LISTING))
 
     def test_same_post_is_not_refetched(self) -> None:
         seen: list = []
@@ -145,8 +230,10 @@ class CheckTests(unittest.TestCase):
                                    post_title="1.0.0c Patch Notes",
                                    flagged_item_ids=["chaos"],
                                    seen_at=1000.0, expires_at=1000.0 + FLAG_VALID_SECONDS)
-        state = check_patch_notes(KNOWN, transport=transport, previous=previous, now=2000.0,
-                                  news_url="https://pathofexile2.com/news")
+        state, unavailable = check_patch_notes(KNOWN, transport=transport, previous=previous,
+                                               now=2000.0,
+                                               news_url="https://pathofexile2.com/news")
+        self.assertFalse(unavailable)
         self.assertIs(state, previous)
         self.assertEqual(seen, ["/news"])  # listing only; the post was not refetched
 
@@ -156,8 +243,10 @@ class CheckTests(unittest.TestCase):
                                    post_title="1.0.0b Patch Notes",
                                    flagged_item_ids=["exalted"],
                                    seen_at=1000.0, expires_at=1000.0 + FLAG_VALID_SECONDS)
-        state = check_patch_notes(KNOWN, transport=transport, previous=previous, now=400000.0,
-                                  news_url="https://pathofexile2.com/news")
+        state, unavailable = check_patch_notes(KNOWN, transport=transport, previous=previous,
+                                               now=400000.0,
+                                               news_url="https://pathofexile2.com/news")
+        self.assertFalse(unavailable)
         self.assertIsNotNone(state)
         self.assertEqual(sorted(state.flagged_item_ids), ["uncut-14", "uncut-15"])
 
