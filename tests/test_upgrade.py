@@ -1541,13 +1541,21 @@ class SnapshotSyncTests(unittest.TestCase):
 
         # Not a git checkout at all.
         self.assertIsNone(fetch_remote_db(Path(tempfile.mkdtemp())))
-        # A git repo with no origin and no snapshots branch.
+        # A git repo with no origin and no snapshots branch, git only
+        # (no HTTPS fallback): nothing to merge.
         import subprocess
+
+        import httpx
 
         repo = Path(tempfile.mkdtemp())
         subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
         self.assertIsNone(fetch_remote_db(repo))
-        self.assertIsNone(pull_snapshots(_db().db_path, repo))
+        self.assertIsNone(pull_snapshots(_db().db_path, repo, https_url=None))
+        # The same repo over HTTPS, branch file absent (404): also None.
+        transport = httpx.MockTransport(lambda request: httpx.Response(404))
+        self.assertIsNone(pull_snapshots(_db().db_path, repo, force=True,
+                                         https_url="https://example.com/market_history.db",
+                                         transport=transport))
 
     def test_sync_state_once_a_day(self):
         from poe2_market_ml.data.sync import pull_snapshots

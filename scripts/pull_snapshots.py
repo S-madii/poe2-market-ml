@@ -22,7 +22,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT_DIR / "src"))
 
 from poe2_market_ml.data.storage import APP_DIR, DB_PATH  # noqa: E402
-from poe2_market_ml.data.sync import fetch_remote_db, merge_snapshot_db, pull_snapshots  # noqa: E402
+from poe2_market_ml.data.sync import fetch_snapshot_db, merge_snapshot_db, pull_snapshots  # noqa: E402
 
 
 def main() -> int:
@@ -40,9 +40,9 @@ def main() -> int:
         import shutil
         import tempfile
 
-        remote = fetch_remote_db(Path(args.repo))
+        remote = fetch_snapshot_db(Path(args.repo))
         if remote is None:
-            print("No snapshots branch to merge (no git checkout, no branch, or fetch failed).")
+            print("No snapshots branch to merge (no branch yet, or fetch failed).")
             return 0
         scratch_dir = Path(tempfile.mkdtemp(prefix="poe2-dry-run-"))
         try:
@@ -58,7 +58,7 @@ def main() -> int:
             shutil.rmtree(scratch_dir, ignore_errors=True)
     result = pull_snapshots(Path(args.db), Path(args.repo), force=args.force)
     if result is None:
-        print("No snapshots branch to merge (no git checkout, no branch, or fetch failed).")
+        print("No snapshots branch to merge (no branch yet).")
         return 0
     print(result.summary())
     return 0
