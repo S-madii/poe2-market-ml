@@ -13,7 +13,7 @@ from PySide6.QtCharts import (
     QLineSeries,
     QValueAxis,
 )
-from PySide6.QtCore import (QAbstractTableModel, QDateTime, QEvent, QMargins, QModelIndex, QObject, QPointF, QRectF,
+from PySide6.QtCore import (QAbstractTableModel, QDateTime, QEvent, QMargins, QModelIndex, QObject, QPoint, QPointF, QRectF,
                             QSortFilterProxyModel, QSize, Qt)
 from PySide6.QtGui import QCursor, QFontMetrics, QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
@@ -340,66 +340,21 @@ class KpiCard(QFrame):
 
 # ------------------------------------------------------------------------- chart
 class _ChartView(QChartView):
-    """Inner chart view: wheel to zoom (anchored at the cursor), drag to
-    pan, double-click to reset. QtCharts draws the chart; this only wires
-    the mouse to chart().zoom/scroll."""
+    """Inner chart view: a static chart. No zoom, no pan, no reset —
+    the mouse does nothing to the view, so the line always shows the
+    full range. QtCharts draws the chart; this only sets it up."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setRenderHint(QPainter.Antialiasing)
         self.setStyleSheet("background: transparent;")
-        self._drag_pos = None
-
-    def _series(self):
-        ch = self.chart()
-        return ch.series()[0] if ch is not None and ch.series() else None
-
-    def wheelEvent(self, event) -> None:  # noqa: N802
-        series = self._series()
-        ch = self.chart()
-        if series is None or ch is None:
-            return
-        steps = event.angleDelta().y() / 120.0
-        if steps == 0:
-            return
-        factor = 1.25 ** steps
-        pos = event.position()
-        before = ch.mapToValue(pos, series)
-        ch.zoom(factor)
-        after_pos = ch.mapToPosition(before, series)
-        ch.scroll(after_pos.x() - pos.x(), after_pos.y() - pos.y())
-        event.accept()
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.LeftButton:
-            self._drag_pos = event.position()
-            self.setCursor(Qt.ClosedHandCursor)
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if self._drag_pos is not None and self.chart() is not None:
-            delta = event.position() - self._drag_pos
-            self.chart().scroll(delta.x(), delta.y())
-            self._drag_pos = event.position()
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.LeftButton:
-            self._drag_pos = None
-            self.unsetCursor()
-        super().mouseReleaseEvent(event)
-
-    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
-        if self.chart() is not None:
-            self.chart().zoomReset()
-        super().mouseDoubleClickEvent(event)
 
 
 class PriceChart(QWidget):
     """Price chart: one plain price line over time, moving average and
-    Bollinger bands as toggles, hover for the exact price and date,
-    wheel zoom and drag pan — like a Desmos graph, not a trading
-    terminal.
+    Bollinger bands as toggles, hover for the exact price and date.
+    The chart is static — no zoom, no pan — so the line always shows
+    the full range.
 
     The old chart drew daily candles + MA + Bollinger together under
     QtCharts' own bottom legend, whose labels were elided ("Moving
@@ -537,7 +492,21 @@ class PriceChart(QWidget):
             # The hovered x is the point's own timestamp, so this only
             # happens if the series was rebuilt under the cursor.
             return
-        QToolTip.showText(QCursor.pos(), self.price_tip(day, point.y()), self)
+        tip = self.price_tip(day, point.y())
+        # Keep the tooltip inside the chart view: at the panel's
+        # ~340px width a tooltip near the right edge would otherwise
+        # run off the panel. Measure it with the tooltip font and
+        # clamp the position to the view's own rect.
+        fm = QFontMetrics(QToolTip.font())
+        tip_w = fm.horizontalAdvance(tip) + 16
+        tip_h = fm.height() + 12
+        view = self._view
+        top_left = view.mapToGlobal(view.rect().topLeft())
+        bottom_right = view.mapToGlobal(view.rect().bottomRight())
+        pos = QCursor.pos()
+        x = min(max(pos.x(), top_left.x()), max(top_left.x(), bottom_right.x() - tip_w))
+        y = min(max(pos.y(), top_left.y()), max(top_left.y(), bottom_right.y() - tip_h))
+        QToolTip.showText(QPoint(x, y), tip, view)
 
     def show_empty(self, msg: str) -> None:
         self._mode = "empty"
@@ -569,6 +538,7 @@ class PriceChart(QWidget):
             s = QLineSeries()
             s.setName("poe.ninja last 7 days")
             s.setPen(QPen(QColor(GOLD), 2.2))
+            s.setPointsVisible(True)
             n = len(sparkline)
             for i, pct in enumerate(sparkline):
                 ts = now_ms - (n - 1 - i) * 86_400_000
