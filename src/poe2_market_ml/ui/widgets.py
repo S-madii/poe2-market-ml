@@ -174,7 +174,10 @@ class RowModel(QAbstractTableModel):
         if role == Qt.TextAlignmentRole:
             return int(Qt.AlignRight | Qt.AlignVCenter) if col.kind == "num" else int(Qt.AlignLeft | Qt.AlignVCenter)
         if role == Qt.ToolTipRole:
-            return row.get("_tip")
+            # 0.9.0: a per-column tip (_tip_fc for the Fcst column) wins
+            # over the row tip — the forecast range belongs to one cell,
+            # not the whole row.
+            return row.get(f"_tip_{col.key}") or row.get("_tip")
         if role == Qt.FontRole and col.kind == "name" and row.get("_bold"):
             f = QFont()
             f.setBold(True)

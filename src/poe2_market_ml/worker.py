@@ -348,8 +348,29 @@ class ScoutWorker(QThread):
         log.info("scout #%d started: league=%r", self.seq, self.league)
         try:
             db = MarketDatabase()
-            prices = Poe2ScoutClient(db).fetch_currency(self.league)
-            log.info("scout #%d finished in %.1fs: %d prices", self.seq, time.monotonic() - started, len(prices))
+            client = Poe2ScoutClient(db)
+            # 0.9.0: uniques too, same client, same cache behaviour —
+            # the detail panel shows the scout line for uniques the same
+            # way it does for currency. fetch_uniques() returns Chaos
+            # prices (the default Ex unit clamps cheap uniques to 1);
+            # the Chaos Orb price from the currency page is the honest
+            # conversion rate, so uniques join the merged dict in Ex.
+            # Without a Chaos rate the uniques are dropped, not guessed.
+            # Names do not collide between the two categories, so one
+            # merged dict is enough.
+            prices = client.fetch_currency(self.league)
+            uniques_chaos = client.fetch_uniques(self.league)
+            chaos_ex = prices.get("Chaos Orb") or 0.0
+            uniques = {}
+            if uniques_chaos:
+                if chaos_ex > 0:
+                    uniques = {n: p * chaos_ex for n, p in uniques_chaos.items()}
+                else:
+                    log.warning("scout #%d: no Chaos Orb price, dropping %d uniques",
+                                self.seq, len(uniques_chaos))
+            prices.update(uniques)
+            log.info("scout #%d finished in %.1fs: %d prices (%d uniques)",
+                     self.seq, time.monotonic() - started, len(prices), len(uniques))
             if prices:
                 self.done.emit(prices)
             else:
