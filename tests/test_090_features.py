@@ -413,7 +413,7 @@ class ChainsUiTests(_Base):
             for width, height in ((1280, 760), (1000, 600)):
                 win.resize(width, height)
                 QApplication.processEvents()
-                for col, name in ((4, "~Gold"), (5, "Verdict")):
+                for col, name in ((4, "~Gold"), (5, "Max"), (6, "Verdict")):
                     self.assertGreaterEqual(
                         win.chain_view.columnWidth(col), hdr.sectionSizeHint(col),
                         f"{name} header clipped at {width}x{height}")
@@ -472,11 +472,12 @@ class PriceCheckColumnTests(_Base):
             self._close(win)
 
     def test_advisor_names_still_fit_at_1280(self):
-        # The header-aware fit is scoped to the chain and Price Check
-        # tables for a reason: applied to the Advisor, its 11
-        # non-stretch columns total ~840px of header width against an
-        # 860px viewport at 1280x800 and crush the Item column to 25px.
-        # Same condition as the smoke check: the first 20 names, icon
+        # 0.9.1: the Advisor fit is header-aware now, and the stretch
+        # floor plus horizontal scrolling is what keeps the names
+        # fitting — the header-aware fit used to crush the Item column
+        # to 25px, because its 11 non-stretch columns total ~840px of
+        # header width against an 860px viewport at 1280x800. Same
+        # condition as the smoke check: the first 20 names, icon
         # (~30px) plus cell padding, must fit the Item column.
         win = self._window_with_items()
         try:

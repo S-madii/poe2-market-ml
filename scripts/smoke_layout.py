@@ -176,6 +176,16 @@ def main() -> int:
               all(_hdr.sectionResizeMode(c) in (_QHV.Interactive, _QHV.Stretch)
                   for c in range(_hdr.count())),
               f"modes={[str(_hdr.sectionResizeMode(c)) for c in range(_hdr.count())]}")
+        # 0.9.1: every Advisor header must fit its own text
+        # (sectionSizeHint, from the header itself) — the SIGNAL /
+        # CH / 7D / 7D% / FCST / LIQ headers the user circled in red
+        # all clipped before this fix. The fit is header-aware now,
+        # and the Item column keeps a floor instead of crushing.
+        _hdr = win.adv_view.horizontalHeader()
+        clipped_hdr = [c for c in range(_hdr.count())
+                       if win.adv_view.columnWidth(c) < _hdr.sectionSizeHint(c)]
+        check(f"advisor headers fit at {width}x{height}",
+              not clipped_hdr, f"clipped={clipped_hdr}")
 
     # --- Detail panel values fit inside the panel (dark theme) ----------
     # Select the first row, then every value label's right edge must sit
@@ -196,6 +206,20 @@ def main() -> int:
     check("detail 24h volume is shortened",
           "Divine traded" not in win.det_fields["24h volume"].text(),
           win.det_fields["24h volume"].text())
+    # 0.9.1: headers must still fit at 1000x600 with the detail panel
+    # open — the narrowest the Advisor table gets.
+    win.resize(1000, 600)
+    QApplication.processEvents()
+    time.sleep(0.4)
+    QApplication.processEvents()
+    _hdr = win.adv_view.horizontalHeader()
+    clipped_hdr = [c for c in range(_hdr.count())
+                   if win.adv_view.columnWidth(c) < _hdr.sectionSizeHint(c)]
+    check("advisor headers fit at 1000x600 with detail open",
+          not clipped_hdr, f"clipped={clipped_hdr}")
+    check("advisor Item column keeps its floor at 1000x600",
+          win.adv_view.columnWidth(1) >= 120,
+          f"item col={win.adv_view.columnWidth(1)}px")
 
     # --- Sorting by Signal: hint explains it, # is position ---------------
     win.resize(1400, 860)
@@ -412,6 +436,13 @@ def main() -> int:
           (not win.flip_model.rows or
            all("spread" in r and "per_hr" in r for r in win.flip_model.rows)),
           f"rows={len(win.flip_model.rows)}")
+    # 0.9.1: the chain table showed five identical 2-hop Chaos loops
+    # — one best loop per start currency, so the rows must start at
+    # at least two different currencies (live data has 12).
+    _starts = {r["loop"].split(" → ")[0] for r in win.chain_model.rows}
+    check("chain table shows varied start currencies",
+          bool(win.chain_model.rows) and len(_starts) >= 2,
+          f"rows={len(win.chain_model.rows)} starts={sorted(_starts)}")
     # Stale demotion: with 2h-old price ages, every shown flip must be stale-flagged.
     from poe2_market_ml.domain.planner import find_flips as _ff
     import time as _time

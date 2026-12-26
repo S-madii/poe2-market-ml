@@ -226,7 +226,13 @@ QTableView QTableCornerButton::section {{ background-color: {SURFACE}; border: n
 QHeaderView::section {{
     background-color: {SURFACE}; color: {GOLD_BRIGHT}; font-family: {DISPLAY}; font-size: 12px; font-weight: 600; padding: 8px 6px; border: none;
     border-bottom: 1px solid {CARD_EDGE};
+    /* 0.9.1: a visible divider between sections, so the user can see
+       where one column ends and the next begins — and where to grab
+       to resize. The ResizeGripHeader widens the grab zone to 8px
+       around the divider; the hover state marks the divider itself. */
+    border-right: 1px solid {CARD_EDGE};
 }}
+QHeaderView::section:hover {{ background-color: #241a11; border-right: 1px solid {GOLD_DIM}; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
 QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
 QScrollBar::handle:vertical {{ background: #4a3d28; border-radius: 0px; min-height: 30px; }}

@@ -268,13 +268,53 @@ def _cycles(nodes: list[str], max_hops: int) -> list[list[str]]:
     return out
 
 
+def diversify_chains(chains: list[Chain], limit: int = 5) -> list[Chain]:
+    """Pick the rows for the live table out of a ranked list.
+
+    At mid-prices every loop's gross margin is ~0% by construction,
+    so the ranked list is a tie almost all the way down and the
+    tie-break (most liquid start currency first) fills the whole top
+    of the table with 2-hop loops starting at Chaos Orb — five rows
+    that all read "1 Chaos Orb in, 1.00 Chaos Orb out". The table
+    shows one best loop per start currency instead (the first, i.e.
+    cheapest to test, for each start), then fills any remaining slots
+    from the ranked list in order. The result is ranked by the
+    biggest size the volumes support first — the loops anyone could
+    actually trade — then by the lowest gold fee. No math changes:
+    the gross margins, fees and verdicts are exactly as evaluated."""
+    picked: list[Chain] = []
+    seen: set[str] = set()
+    for chain in chains:
+        if chain.start_id not in seen:
+            picked.append(chain)
+            seen.add(chain.start_id)
+        if len(picked) >= limit:
+            break
+    if len(picked) < limit:
+        have = {c.loop_text for c in picked}
+        for chain in chains:
+            if chain.loop_text not in have:
+                picked.append(chain)
+                have.add(chain.loop_text)
+            if len(picked) >= limit:
+                break
+    picked.sort(key=lambda c: (-(c.max_start_amount or 0.0), c.est_gold_fee))
+    return picked
+
+
 def find_chains(items: list[MarketItem], start_amount: float = 1.0,
-                max_hops: int = CHAIN_MAX_HOPS, top_n: int = CHAIN_TOP_N) -> list[Chain]:
+                max_hops: int = CHAIN_MAX_HOPS, top_n: int | None = CHAIN_TOP_N) -> list[Chain]:
     """Evaluate every 2..max_hops loop over the liquid currencies at
     live mid-prices, best first. At mid-prices every loop's gross
     margin is ~0% by construction (see the module docstring), so the
     list reads as the honest answer: no loop pays at mid-prices, and
-    each row shows how much the gold fees lose."""
+    each row shows how much the gold fees lose. The ranking alone
+    would fill the top of the table with 2-hop loops starting at the
+    most liquid currency, so the table presents the list through
+    diversify_chains (one best loop per start currency) instead.
+    top_n=None returns every evaluated loop: each cycle is recorded
+    starting at its most liquid member, so a capped list can hold a
+    single start currency and leave diversify nothing to diversify."""
     nodes = _universe(items)
     if len(nodes) < 2:
         return []
@@ -295,4 +335,4 @@ def find_chains(items: list[MarketItem], start_amount: float = 1.0,
     found.sort(key=lambda c: (c.profitable, round(c.gross_pct, 6),
                               by_id[c.start_id].volume_divine, -c.est_gold_fee),
                reverse=True)
-    return found[:top_n]
+    return found if top_n is None else found[:top_n]
