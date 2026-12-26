@@ -3,9 +3,9 @@
 The old chart drew daily candles + moving average + Bollinger bands
 together under QtCharts' own bottom legend, whose labels were elided
 ("Moving aver…", "Bollinger u…") at both window sizes. The chart is
-now one plain price line over time (Desmos-style): the legend is a
-widget row with full labels, MA/Bollinger are toggles defaulting off,
-hover shows the exact price and date, and wheel/drag zoom and pan.
+now one plain price line over time: the legend is a widget row with
+full labels, MA/Bollinger are toggles defaulting off, and hover shows
+the exact price and date. The chart is static — no zoom or pan.
 
 Thresholds are computed from the widget's own fontMetrics, never from
 a hard-coded font size (see qt_ui_verification skill)."""
@@ -195,31 +195,36 @@ class ChartLegendTests(unittest.TestCase):
         QApplication.processEvents()
         self.assertIn("Not enough history", ch.chart().title())
 
-    def test_wheel_zoom_narrows_the_visible_range(self):
+    def test_wheel_zoom_does_nothing(self):
+        # 0.8.1: zoom was removed — the chart is a static line graph.
+        # A wheel event over the chart must leave the visible range
+        # exactly as it was.
         from PySide6.QtGui import QWheelEvent
         ch = _chart()
         ch.show_daily(_CLOSES, ma=_MA, bollinger=_BOLL)
         QApplication.processEvents()
         view = ch._view
         ax = view.chart().axes(Qt.Horizontal)[0]
-        before = ax.max().toMSecsSinceEpoch() - ax.min().toMSecsSinceEpoch()
+        before = (ax.min().toMSecsSinceEpoch(), ax.max().toMSecsSinceEpoch())
         centre = view.rect().center()
         ev = QWheelEvent(QPointF(centre), QPointF(centre), QPoint(0, 0),
                          QPoint(0, 120), Qt.NoButton, Qt.NoModifier,
                          Qt.ScrollPhase.NoScrollPhase, False)
         view.wheelEvent(ev)
         QApplication.processEvents()
-        after = ax.max().toMSecsSinceEpoch() - ax.min().toMSecsSinceEpoch()
-        self.assertLess(after, before, "wheel up did not zoom in")
+        after = (ax.min().toMSecsSinceEpoch(), ax.max().toMSecsSinceEpoch())
+        self.assertEqual(after, before, "wheel changed the visible range")
 
-    def test_drag_pan_moves_the_visible_range(self):
+    def test_drag_pan_does_nothing(self):
+        # 0.8.1: drag pan was removed with zoom. Dragging across the
+        # chart must leave the visible range exactly as it was.
         from PySide6.QtGui import QMouseEvent
         ch = _chart()
         ch.show_daily(_CLOSES, ma=_MA, bollinger=_BOLL)
         QApplication.processEvents()
         view = ch._view
         ax = view.chart().axes(Qt.Horizontal)[0]
-        before_min = ax.min().toMSecsSinceEpoch()
+        before = (ax.min().toMSecsSinceEpoch(), ax.max().toMSecsSinceEpoch())
         centre = view.rect().center()
         press = QMouseEvent(QMouseEvent.Type.MouseButtonPress, QPointF(centre),
                             QPointF(centre), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
@@ -228,30 +233,40 @@ class ChartLegendTests(unittest.TestCase):
         move = QMouseEvent(QMouseEvent.Type.MouseMove, moved, moved,
                            Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
         view.mouseMoveEvent(move)
+        release = QMouseEvent(QMouseEvent.Type.MouseButtonRelease, moved, moved,
+                              Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
+        view.mouseReleaseEvent(release)
         QApplication.processEvents()
-        after_min = ax.min().toMSecsSinceEpoch()
-        self.assertNotEqual(after_min, before_min, "drag did not pan")
+        after = (ax.min().toMSecsSinceEpoch(), ax.max().toMSecsSinceEpoch())
+        self.assertEqual(after, before, "drag changed the visible range")
 
-    def test_double_click_resets_zoom(self):
-        from PySide6.QtGui import QMouseEvent, QWheelEvent
+    def test_double_click_does_nothing(self):
+        # 0.8.1: double-click reset went with zoom — there is nothing
+        # to reset. A double-click must leave the range unchanged.
+        from PySide6.QtGui import QMouseEvent
         ch = _chart()
         ch.show_daily(_CLOSES, ma=_MA, bollinger=_BOLL)
         QApplication.processEvents()
         view = ch._view
         ax = view.chart().axes(Qt.Horizontal)[0]
-        full = ax.max().toMSecsSinceEpoch() - ax.min().toMSecsSinceEpoch()
+        before = (ax.min().toMSecsSinceEpoch(), ax.max().toMSecsSinceEpoch())
         centre = view.rect().center()
-        ev = QWheelEvent(QPointF(centre), QPointF(centre), QPoint(0, 0),
-                         QPoint(0, 240), Qt.NoButton, Qt.NoModifier,
-                         Qt.ScrollPhase.NoScrollPhase, False)
-        view.wheelEvent(ev)
-        QApplication.processEvents()
-        self.assertLess(ax.max().toMSecsSinceEpoch() - ax.min().toMSecsSinceEpoch(), full)
         dbl = QMouseEvent(QMouseEvent.Type.MouseButtonDblClick, QPointF(centre),
                           QPointF(centre), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
         view.mouseDoubleClickEvent(dbl)
         QApplication.processEvents()
-        self.assertEqual(ax.max().toMSecsSinceEpoch() - ax.min().toMSecsSinceEpoch(), full)
+        after = (ax.min().toMSecsSinceEpoch(), ax.max().toMSecsSinceEpoch())
+        self.assertEqual(after, before, "double-click changed the visible range")
+
+    def test_hover_at_last_point_stays_inside_the_chart(self):
+        # The tooltip is clamped to the chart view: hovering the last
+        # (rightmost) point must not raise and must not move the view.
+        import datetime as _dt
+        ch = _chart()
+        ch.show_daily(_CLOSES, ma=_MA, bollinger=_BOLL)
+        QApplication.processEvents()
+        ts = int(_dt.datetime(2026, 12, 25, tzinfo=_dt.timezone.utc).timestamp() * 1000)
+        ch._on_point_hovered(QPointF(ts, 12.8), True)  # must not raise
 
     def test_chart_title_fits_the_detail_panel_width(self):
         # The daily chart lives in the ~340px detail panel: a named
@@ -339,6 +354,82 @@ class LayoutRegressionTests(unittest.TestCase):
             self.assertIsNotNone(title)
             self.assertGreaterEqual(title.width(), title.sizeHint().width(),
                                     "header title is squeezed at 1000px")
+        finally:
+            win._stop_workers()
+            win.close()
+
+    def test_stage_combo_shows_every_stage_name_in_full(self):
+        # 0.8.1: the Stage combo was capped at 150px while the longest
+        # stage name needs 209px, so names clipped to "Interludes
+        # (Lv 5…" even on a wide window. The combo now shows short
+        # names at a width measured from its own fontMetrics, and the
+        # full name stays the item data (drop-rule key, settings,
+        # advisor text). Every stage must fit at both window sizes
+        # without pushing Refresh off the header.
+        from poe2_market_ml.main import STAGE_DISPLAY
+        win = self._window()
+        try:
+            self.assertEqual(win.windowTitle(), "PoE 2 Market & Farm Advisor")
+            for width, height in ((1280, 760), (1000, 600)):
+                win.resize(width, height)
+                QApplication.processEvents()
+                combo = win.act_combo
+                fm = combo.fontMetrics()
+                # Frame overhead: what the combo needs beyond its
+                # longest item, from its own size hints — recomputed
+                # here, not copied from the implementation.
+                longest = max(fm.horizontalAdvance(t) for t in STAGE_DISPLAY.values())
+                overhead = combo.minimumSizeHint().width() - longest
+                for i, (full, short) in enumerate(STAGE_DISPLAY.items()):
+                    combo.setCurrentIndex(i)
+                    QApplication.processEvents()
+                    self.assertEqual(combo.currentText(), short,
+                                     f"stage {i} shows the wrong name")
+                    self.assertEqual(combo.currentData(), full,
+                                     f"stage {short!r} lost its full name")
+                    self.assertEqual(win._stage(), full)
+                    self.assertLessEqual(
+                        fm.horizontalAdvance(short) + overhead, combo.width(),
+                        f"stage {short!r} is clipped at {width}x{height}")
+                self.assertGreaterEqual(win.refresh_btn.width(),
+                                        win.refresh_btn.minimumSizeHint().width(),
+                                        f"Refresh is squeezed at {width}x{height}")
+                self.assertLessEqual(win.refresh_btn.geometry().right(),
+                                     win.width() - 20,
+                                     f"Refresh runs off the header at {width}x{height}")
+        finally:
+            win._stop_workers()
+            win.close()
+
+    def test_header_controls_fit_at_extremes(self):
+        # 0.8.1: same check for the rest of the header row — Level 100,
+        # Goal 100000 and the longest currency name must each show in
+        # full, at both window sizes.
+        win = self._window()
+        try:
+            win.level_spin.setValue(100)
+            win.goal_spin.setValue(100000)
+            win.goal_curr.setCurrentText("Exalted Orb")
+            for width, height in ((1280, 760), (1000, 600)):
+                win.resize(width, height)
+                QApplication.processEvents()
+                for spin, text in ((win.level_spin, "100"), (win.goal_spin, "100000")):
+                    self.assertEqual(spin.text(), text)
+                    need = spin.fontMetrics().horizontalAdvance(text)
+                    self.assertGreaterEqual(spin.lineEdit().width(), need,
+                                            f"{text!r} is clipped in its spinbox "
+                                            f"at {width}x{height}")
+                curr = win.goal_curr
+                fm = curr.fontMetrics()
+                longest = max(fm.horizontalAdvance(curr.itemText(i))
+                              for i in range(curr.count()))
+                overhead = curr.minimumSizeHint().width() - longest
+                self.assertLessEqual(
+                    fm.horizontalAdvance(curr.currentText()) + overhead, curr.width(),
+                    f"currency {curr.currentText()!r} is clipped at {width}x{height}")
+                self.assertGreaterEqual(win.refresh_btn.width(),
+                                        win.refresh_btn.minimumSizeHint().width(),
+                                        f"Refresh is squeezed at {width}x{height}")
         finally:
             win._stop_workers()
             win.close()

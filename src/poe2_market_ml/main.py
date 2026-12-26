@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QStringListModel, Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -150,6 +150,50 @@ log = setup_logging()
 from poe2_market_ml.certs import ensure_bundled_ca_bundle
 
 ensure_bundled_ca_bundle()
+
+# Stage combo display names (0.8.1): the combo shows the short name,
+# the full stage name is the item data and stays the key everywhere
+# else (drop rules, settings, advisor text). The full names need
+# 209px in the combo and were capped at 150px, so they clipped to
+# "Interludes (Lv 5…" even on a wide window. The short names keep
+# the level range and fit the header at 1000px.
+STAGE_DISPLAY = {
+    "Act 1 (Lv 1–16)": "Act 1 (1–16)",
+    "Act 2 (Lv 17–32)": "Act 2 (17–32)",
+    "Act 3 (Lv 33–45)": "Act 3 (33–45)",
+    "Act 4 (Lv 46–54)": "Act 4 (46–54)",
+    "Interludes (Lv 55–64)": "Interludes (55–64)",
+    "Early Maps (Lv 65–74)": "Early Maps (65–74)",
+    "Endgame Maps (Lv 75+)": "Endgame (75+)",
+}
+# The display map must cover every stage the drop rules know; a
+# stage missing here would have no combo entry at all.
+if set(STAGE_DISPLAY) != set(ACTS):
+    raise RuntimeError(
+        f"STAGE_DISPLAY keys {sorted(STAGE_DISPLAY)} do not match "
+        f"drop-rule stages {sorted(ACTS)}")
+
+
+def combo_text_width(combo: QComboBox) -> int:
+    """Width a combo needs to show its longest item in full.
+
+    Measured with the themed font (Spectral 15px), not the widget's
+    font at build time: the theme font only reaches the widget when
+    it is polished on show, and the combo's own size hints at build
+    time use the smaller default font. The frame overhead (padding,
+    drop-down arrow) comes from the combo's own hints, so no number
+    here is hard-coded.
+    """
+    themed = QFont("Spectral")
+    themed.setPixelSize(15)
+    tfm = QFontMetrics(themed)
+    items = [combo.itemText(i) for i in range(combo.count())]
+    longest = max(tfm.horizontalAdvance(t) for t in items)
+    fm = combo.fontMetrics()
+    overhead = combo.minimumSizeHint().width() - max(fm.horizontalAdvance(t) for t in items)
+    # 2px breathing room: the themed font measured here and the font
+    # the polished widget ends up with can differ by a pixel.
+    return longest + overhead + 2
 
 # Stash table columns (must match _build_stash_tab header order):
 # 0 Item / 1 Qty / 2 Keep / 3 Each (Ex) / 4 Total (Ex) / 5 Forecast / 6 remove.
@@ -417,7 +461,7 @@ class MainWindow(QMainWindow):
         header = QFrame()
         header.setObjectName("HeaderBar")
         h = QHBoxLayout(header)
-        h.setContentsMargins(10, 8, 10, 8)
+        h.setContentsMargins(8, 8, 8, 8)
         h.setSpacing(2)
         titles = QVBoxLayout()
         titles.setSpacing(0)
@@ -431,13 +475,12 @@ class MainWindow(QMainWindow):
         h.addStretch()
 
         self.act_combo = QComboBox()
-        self.act_combo.addItems(list(ACTS))
-        # The header must fit at 1000px wide: cap the two wide combos so
-        # the title keeps its width instead of being squeezed away. The
-        # title is the short form ("PoE 2 Market Advisor", not "& Farm")
-        # for the same reason — the full name in 20px Cinzel needs
-        # 319px and only ~253px is left once the controls take theirs.
-        self.act_combo.setMaximumWidth(150)
+        for full, short in STAGE_DISPLAY.items():
+            self.act_combo.addItem(short, full)
+            self.act_combo.setItemData(self.act_combo.count() - 1, full, Qt.ToolTipRole)
+        # Minimum, not a maximum: the layout must not squeeze it below
+        # the width its longest item needs.
+        self.act_combo.setMinimumWidth(combo_text_width(self.act_combo))
         self.level_spin = QSpinBox()
         self.level_spin.setRange(1, 100)
         self.level_spin.setMaximumWidth(60)
@@ -447,7 +490,9 @@ class MainWindow(QMainWindow):
         self.goal_spin.setMaximumWidth(88)
         self.goal_curr = QComboBox()
         self.goal_curr.addItems(["Exalted Orb", "Chaos Orb", "Divine Orb"])
-        self.goal_curr.setMaximumWidth(128)
+        # Same rule as the Stage combo: wide enough for its longest
+        # item. The old 128px cap was 4px short of that.
+        self.goal_curr.setMaximumWidth(combo_text_width(self.goal_curr))
         for label, w in (("Stage", self.act_combo), ("Level", self.level_spin), ("Goal", self.goal_spin), ("", self.goal_curr)):
             if label:
                 h.addWidget(subtle(label, wrap=False))
@@ -2368,7 +2413,11 @@ class MainWindow(QMainWindow):
     def _load_settings(self) -> None:
         s = self.settings
         self.league_edit.setCurrentText(s.value("league", DEFAULT_LEAGUE))
-        self.act_combo.setCurrentText(s.value("act", "Act 4 (Lv 46–54)"))
+        # Saved "act" is the full stage name; the combo shows the short
+        # name, so match on item data, not on the displayed text.
+        idx = self.act_combo.findData(s.value("act", "Act 4 (Lv 46–54)"))
+        if idx >= 0:
+            self.act_combo.setCurrentIndex(idx)
         self.level_spin.setValue(int(s.value("level", 53)))
         self.goal_spin.setValue(float(s.value("goal", 50)))
         self.goal_curr.setCurrentText(s.value("goal_curr", "Exalted Orb"))
@@ -2416,7 +2465,7 @@ class MainWindow(QMainWindow):
     def _save_settings(self) -> None:
         s = self.settings
         s.setValue("league", self.league)
-        s.setValue("act", self.act_combo.currentText())
+        s.setValue("act", self._stage())
         s.setValue("level", self.level_spin.value())
         s.setValue("goal", self.goal_spin.value())
         s.setValue("goal_curr", self.goal_curr.currentText())
@@ -3320,6 +3369,14 @@ class MainWindow(QMainWindow):
         )
 
     # --------------------------------------------------------- context changes
+    def _stage(self) -> str:
+        """Full stage name for the selected stage (the drop-rule key).
+
+        The combo shows the short display name; its item data is the
+        full name, so this never returns a shortened name."""
+        data = self.act_combo.currentData()
+        return data if isinstance(data, str) else self.act_combo.currentText()
+
     def _on_context_changed(self, *_):
         # 0.4.0: debounced — dragging the Level spinbox used to rebuild
         # the Advisor table on every single step. Coalesce rapid changes
@@ -3356,7 +3413,7 @@ class MainWindow(QMainWindow):
         # list in domain/keep.py covers the rest.
         keep_by_item = {e.item_id: e.keep_qty for e in self.db.get_stash(self.league) if e.keep_qty > 0}
         recs = rank_for_stage(
-            self.market.items, self.forecaster, self.act_combo.currentText(), self.level_spin.value(),
+            self.market.items, self.forecaster, self._stage(), self.level_spin.value(),
             self.goal_curr.currentText(), self.goal_spin.value(), self.market.rates,
             self.adv_cat.currentText(), self.adv_search.text(),
             keep_by_item=keep_by_item,
@@ -3447,7 +3504,7 @@ class MainWindow(QMainWindow):
 
     def _advisor_hint_text(self) -> str:
         useful = self.forecaster.report.useful
-        text = (f"Best things to farm & sell at <b>{self.act_combo.currentText()}</b>, ranked by value × liquidity × "
+        text = (f"Best things to farm & sell at <b>{self._stage()}</b>, ranked by value × liquidity × "
                 f"drop realism (hover a row for the breakdown). "
                 + ("Forecasts are active, info only." if useful else "Forecast is info only. Rankings do not use it.")
                 + " KEEP = worth keeping, sell only the surplus.")
