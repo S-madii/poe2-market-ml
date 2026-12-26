@@ -1,7 +1,12 @@
-"""0.9.0: currency conversion chains.
+"""0.9.0: currency conversion chains (loop tester).
 
-The chain finder prices multi-hop loops. Two facts the tests pin
-down, because getting either wrong would cost the user real currency:
+0.9.2 removed the live chain search and table: poe.ninja gives
+mid-prices only, and a loop priced at mids always closes at zero,
+so the table could never show a working loop. What stays is the
+tester — evaluate_loop / evaluate_user_loop — which prices a loop
+at rates the user read in the exchange window. Two facts the tests
+pin down, because getting either wrong would cost the user real
+currency:
 
 1. A loop priced at live mid-prices can never show a profit — every
    item has one mid price, so the rates around any cycle telescope to
@@ -9,11 +14,11 @@ down, because getting either wrong would cost the user real currency:
    user's Chaos -> Exalted -> Regal -> Chaos loop must show as losing
    at live-style mids.
 2. The same loop priced at the rates the user read in the exchange
-3. The search is generic: it enumerates every 2–4 hop cycle over
-   the liquid currencies, with no currency names, pairs, or loops
-   built in anywhere — the user's loop above is only a test case.
-   A market of made-up currencies must find its own cycles, and a
-   made-up loop at made-up rates must pay.
+   window can pay — 16 Ex per Chaos, 1.9 Regal per Ex, 18 Regal per
+   Chaos — and the tester must say so, with the gold fee shown.
+3. The tester is generic: evaluate_loop takes any legs, any length,
+   with no currency names, pairs, or loops built in anywhere — the
+   user's loop above is only a test case.
 """
 import sys
 import unittest
@@ -24,10 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from poe2_market_ml.data.fetcher import MarketItem
 from poe2_market_ml.domain.chains import (
     evaluate_loop,
-    evaluate_named_loop,
     evaluate_user_loop,
-    find_chains,
-    live_rate,
 )
 
 
@@ -61,8 +63,8 @@ def _live_items() -> list[MarketItem]:
 
 
 def _synthetic_items() -> list[MarketItem]:
-    """Four made-up currencies, no real names anywhere: the search
-    must find cycles over these exactly as it does over live data."""
+    """Four made-up currencies, no real names anywhere: the tester
+    must price loops over these exactly as it does over live data."""
     return [
         _item("alpha", "Alpha Orb", 2.0, 5000.0),
         _item("beta", "Beta Orb", 0.5, 4000.0),
@@ -71,30 +73,17 @@ def _synthetic_items() -> list[MarketItem]:
     ]
 
 
-class ChainGenericityTests(unittest.TestCase):
-    def test_find_chains_with_made_up_names(self):
-        # Four nodes, every 2–4 hop simple cycle: 6 two-hop + 8
-        # three-hop + 6 four-hop = 20 cycles, top 8 returned. Every
-        # row must be a valid cycle over the synthetic names only —
-        # no real currency name may appear anywhere.
-        chains = find_chains(_synthetic_items(), start_amount=1.0)
-        self.assertEqual(len(chains), 8)
-        seen: set[str] = set()
-        for chain in chains:
-            self.assertNotIn(chain.loop_text, seen)
-            seen.add(chain.loop_text)
-            names = chain.loop_text.split(" → ")
-            self.assertEqual(names[0], names[-1])
-            self.assertEqual(len(set(names[:-1])), len(names) - 1)
-            self.assertTrue(2 <= len(names) - 1 <= 4)
-            self.assertTrue(set(names) <= {"Alpha Orb", "Beta Orb",
-                                           "Gamma Orb", "Delta Orb"})
-            self.assertFalse(chain.profitable)
-            self.assertAlmostEqual(chain.gross_pct, 0.0, places=6)
-            self.assertNotIn("Chaos", chain.loop_text)
-            self.assertNotIn("Exalted", chain.loop_text)
-            self.assertNotIn("Regal", chain.loop_text)
+def _mid_legs() -> list[tuple[str, str, float]]:
+    """The user's loop at live mid-prices: 14.5 Ex per Chaos, 1 Regal
+    per Ex, 1/14.5 Chaos per Regal — the product is exactly 1."""
+    return [
+        ("chaos", "exalted", 14.5),
+        ("exalted", "regal", 1.0),
+        ("regal", "chaos", 1.0 / 14.5),
+    ]
 
+
+class ChainGenericityTests(unittest.TestCase):
     def test_user_loop_rates_pay_with_made_up_names(self):
         # The same shape as the user's loop, different names and
         # rates: 1 Alpha -> 6 Beta -> 3.6 Gamma -> 2.16 Alpha, +116%,
@@ -122,22 +111,11 @@ class ChainGenericityTests(unittest.TestCase):
         self.assertAlmostEqual(chain.end_amount, 2.7, places=6)
         self.assertAlmostEqual(chain.gross_pct, 170.0, places=6)
 
-    def test_two_node_universe_finds_two_hop_cycle(self):
-        # A two-currency universe still yields its one round trip —
-        # the search covers 2-hop cycles, not just 3–4 hop ones.
-        items = _synthetic_items()[:2]
-        chains = find_chains(items, start_amount=1.0)
-        self.assertEqual(len(chains), 1)
-        self.assertEqual(chains[0].loop_text,
-                         "Alpha Orb → Beta Orb → Alpha Orb")
-        self.assertFalse(chains[0].profitable)
-        self.assertAlmostEqual(chains[0].gross_pct, 0.0, places=6)
-
 
 class ChainEngineTests(unittest.TestCase):
     def test_user_loop_at_live_mids_loses(self):
-        chain = evaluate_named_loop(
-            _live_items(), ["Chaos Orb", "Exalted Orb", "Regal Orb", "Chaos Orb"], 1.0)
+        by_id = {it.item_id: it for it in _live_items()}
+        chain = evaluate_loop(_mid_legs(), 1.0, by_id, "live mid-prices")
         self.assertIsNotNone(chain)
         self.assertFalse(chain.profitable)
         self.assertAlmostEqual(chain.gross_pct, 0.0, places=6)
@@ -186,28 +164,19 @@ class ChainEngineTests(unittest.TestCase):
     def test_two_hop_round_trip_loses_on_fees(self):
         by_id = {it.item_id: it for it in _live_items()}
         chain = evaluate_loop(
-            [("chaos", "exalted", live_rate(by_id["chaos"], by_id["exalted"])),
-             ("exalted", "chaos", live_rate(by_id["exalted"], by_id["chaos"]))],
+            [("chaos", "exalted", 14.5),
+             ("exalted", "chaos", 1.0 / 14.5)],
             1.0, by_id, "live mid-prices")
         self.assertIsNotNone(chain)
         self.assertFalse(chain.profitable)
         self.assertAlmostEqual(chain.gross_pct, 0.0, places=6)
         self.assertGreater(chain.est_gold_fee, 0)
 
-    def test_find_chains_at_mids_never_profitable(self):
-        chains = find_chains(_live_items(), start_amount=1.0)
-        self.assertTrue(chains)
-        for chain in chains:
-            self.assertFalse(chain.profitable)
-            self.assertAlmostEqual(chain.gross_pct, 0.0, places=6)
-        # Most liquid loops first: the top rows start at Chaos/Divine.
-        self.assertIn(chains[0].start_name, ("Chaos Orb", "Divine Orb"))
-
     def test_limiting_leg_and_max_size(self):
         # Regal is the thinnest leg: 141.7 Divine/day against a Chaos
         # worth 0.058 Divine, so the loop caps at ~2443 Chaos.
-        chain = evaluate_named_loop(
-            _live_items(), ["Chaos Orb", "Exalted Orb", "Regal Orb", "Chaos Orb"], 1.0)
+        by_id = {it.item_id: it for it in _live_items()}
+        chain = evaluate_loop(_mid_legs(), 1.0, by_id, "live mid-prices")
         self.assertIsNotNone(chain)
         self.assertEqual(chain.limiting_leg, "Exalted Orb → Regal Orb")
         self.assertAlmostEqual(chain.max_start_amount, 141.7 / (14.5 / 250.0), places=0)
@@ -215,11 +184,11 @@ class ChainEngineTests(unittest.TestCase):
     def test_invalid_loops_rejected(self):
         by_id = {it.item_id: it for it in _live_items()}
         # Unknown currency.
-        self.assertIsNone(evaluate_named_loop(
-            _live_items(), ["Chaos Orb", "Exalted Orb", "Nope Orb", "Chaos Orb"]))
+        self.assertIsNone(evaluate_user_loop(
+            by_id, "chaos", ["exalted", "nope", "chaos"], [16.0, 1.0, 1.0 / 18.0], 1.0))
         # Not closed.
-        self.assertIsNone(evaluate_named_loop(
-            _live_items(), ["Chaos Orb", "Exalted Orb", "Regal Orb", "Divine Orb"]))
+        self.assertIsNone(evaluate_user_loop(
+            by_id, "chaos", ["exalted", "regal", "divine"], [16.0, 1.0, 1.0 / 18.0], 1.0))
         # Repeated currency.
         self.assertIsNone(evaluate_loop(
             [("chaos", "exalted", 14.5), ("exalted", "chaos", 1.0 / 14.5),
@@ -229,16 +198,15 @@ class ChainEngineTests(unittest.TestCase):
         self.assertIsNone(evaluate_user_loop(
             by_id, "chaos", ["exalted", "regal", "chaos"], [16.0, 0.0, 1.0 / 18.0], 1.0))
         # Zero start amount.
-        self.assertIsNone(evaluate_named_loop(
-            _live_items(), ["Chaos Orb", "Exalted Orb", "Regal Orb", "Chaos Orb"], 0.0))
+        self.assertIsNone(evaluate_user_loop(
+            by_id, "chaos", ["exalted", "regal", "chaos"], [16.0, 1.9, 1.0 / 18.0], 0.0))
 
     def test_gold_fee_grows_with_hops(self):
         by_id = {it.item_id: it for it in _live_items()}
         two = evaluate_loop(
             [("chaos", "exalted", 14.5), ("exalted", "chaos", 1.0 / 14.5)],
             1.0, by_id, "live mid-prices")
-        three = evaluate_named_loop(
-            _live_items(), ["Chaos Orb", "Exalted Orb", "Regal Orb", "Chaos Orb"], 1.0)
+        three = evaluate_loop(_mid_legs(), 1.0, by_id, "live mid-prices")
         self.assertIsNotNone(two)
         self.assertIsNotNone(three)
         self.assertGreater(three.est_gold_fee, two.est_gold_fee)

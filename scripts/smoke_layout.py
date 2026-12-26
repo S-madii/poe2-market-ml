@@ -187,6 +187,31 @@ def main() -> int:
         check(f"advisor headers fit at {width}x{height}",
               not clipped_hdr, f"clipped={clipped_hdr}")
 
+    # 0.9.2: the Advisor table used to show ~3 rows at 1280x760
+    # because Movers and Hot took the rest of the tab. The table and
+    # the two cards are now in a vertical splitter, and the table has
+    # a six-row floor: at 1280x760 it must show at least 6 rows (row
+    # height measured from the widget itself), and the split must be
+    # draggable.
+    win.resize(1280, 760)
+    QApplication.processEvents()
+    time.sleep(0.4)
+    QApplication.processEvents()
+    _row_h = win.adv_view.rowHeight(0)
+    _visible = win.adv_view.viewport().height() // _row_h
+    check("advisor shows 6+ rows at 1280x760",
+          _visible >= 6,
+          f"visible={_visible} viewport={win.adv_view.viewport().height()}px row={_row_h}px")
+    _h0 = win.adv_view.height()
+    _total = sum(win.adv_vsplit.sizes())
+    win.adv_vsplit.setSizes([_total - 250, 250])
+    QApplication.processEvents()
+    check("advisor splitter moves the table",
+          win.adv_view.height() < _h0,
+          f"table height {_h0}px -> {win.adv_view.height()}px")
+    win.adv_vsplit.setSizes([400, 160])
+    QApplication.processEvents()
+
     # --- Detail panel values fit inside the panel (dark theme) ----------
     # Select the first row, then every value label's right edge must sit
     # inside the detail card (16px card margin) — previously "1.00",
@@ -436,13 +461,15 @@ def main() -> int:
           (not win.flip_model.rows or
            all("spread" in r and "per_hr" in r for r in win.flip_model.rows)),
           f"rows={len(win.flip_model.rows)}")
-    # 0.9.1: the chain table showed five identical 2-hop Chaos loops
-    # — one best loop per start currency, so the rows must start at
-    # at least two different currencies (live data has 12).
-    _starts = {r["loop"].split(" → ")[0] for r in win.chain_model.rows}
-    check("chain table shows varied start currencies",
-          bool(win.chain_model.rows) and len(_starts) >= 2,
-          f"rows={len(win.chain_model.rows)} starts={sorted(_starts)}")
+    # 0.9.2: the live chain table is gone — a loop priced at mids
+    # always closes at zero, so the table could never show a working
+    # loop. The tester stays: its currency lists fill from the live
+    # market, and no live-table attributes remain on the window.
+    check("live chain table removed, tester kept",
+          not hasattr(win, "chain_model") and not hasattr(win, "chain_view")
+          and not hasattr(win, "chain_verdict")
+          and win.chain_start.count() > 0 and len(win.chain_hops) == 3,
+          f"start options={win.chain_start.count()} hops={len(win.chain_hops)}")
     # Stale demotion: with 2h-old price ages, every shown flip must be stale-flagged.
     from poe2_market_ml.domain.planner import find_flips as _ff
     import time as _time

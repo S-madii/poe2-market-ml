@@ -1,9 +1,10 @@
-"""Multi-hop currency conversion chains (chain finder).
+"""Multi-hop currency conversion chains (loop tester).
 
 A chain is a loop of Currency Exchange trades — Chaos -> Exalted ->
 Regal -> Chaos — that ends with more of the starting currency than
 it began with. The Flip Finder only finds single-step recipes; this
-module prices loops.
+module prices loops the user enters, at rates they read in the
+exchange window.
 
 Honesty rules, in order of importance:
 
@@ -11,12 +12,11 @@ Honesty rules, in order of importance:
    mid price, so a loop priced at mids telescopes to exactly zero
    gross margin: rate(A->B) = price(A)/price(B), and the product
    around any cycle is 1. Only a leg executed better than the mid —
-   a real listing on the exchange — can make a loop pay. The live
-   search below therefore never claims a profit from mids alone; it
-   evaluates the loops and shows them losing by the gold fees, which
-   is the true answer at live mid-prices. A loop the user prices with
-   rates they read in the exchange window ("your rates") is evaluated
-   on those rates instead, and labelled as such.
+   a real listing on the exchange — can make a loop pay. That is why
+   there is no live chain table any more (0.9.2): every row read
+   Loses. A loop the user prices with rates they read in the
+   exchange window ("your rates") is evaluated on those rates
+   instead, and labelled as such.
 2. Gold fees are charged on every hop, with the same rough estimator
    the Flip Finder uses, and shown in Gold — never converted into
    Exalts and deducted, because no Gold->Ex rate exists. A loop whose
@@ -33,11 +33,6 @@ from dataclasses import dataclass, field
 from poe2_market_ml.data.fetcher import MarketItem
 from poe2_market_ml.domain.planner import _estimate_gold_fee
 
-CHAIN_MIN_HOPS = 2
-CHAIN_MAX_HOPS = 4
-CHAIN_UNIVERSE_TOP_N = 12       # top currencies by daily volume bound the search
-CHAIN_MIN_VOLUME_DIVINE = 1.0   # a loop leg must be liquid to be tradable
-CHAIN_TOP_N = 8
 # Mirror of Flip.rank_score: a loop whose estimated Gold fee is more
 # than this many Gold per Ex of profit is not called profitable — the
 # fee would eat the gain before it ever lands.
@@ -178,31 +173,6 @@ def evaluate_loop(legs: list[tuple[str, str, float]], start_amount: float,
     )
 
 
-def live_rate(from_item: MarketItem, to_item: MarketItem) -> float:
-    """Units of ``to`` per 1 unit of ``from`` at poe.ninja mid-prices."""
-    if to_item.exalt_value <= 0:
-        return 0.0
-    return from_item.exalt_value / to_item.exalt_value
-
-
-def evaluate_named_loop(items: list[MarketItem], names: list[str],
-                        start_amount: float = 1.0) -> Chain | None:
-    """Price one named loop at live mid-prices, e.g. ["Chaos Orb",
-    "Exalted Orb", "Regal Orb", "Chaos Orb"]. Returns None when a
-    name is not a known item or the loop is not a simple cycle."""
-    by_name = {it.name: it for it in items}
-    by_id = {it.item_id: it for it in items}
-    if len(names) < 3 or names[0] != names[-1]:
-        return None
-    legs: list[tuple[str, str, float]] = []
-    for a, b in zip(names[:-1], names[1:]):
-        ia, ib = by_name.get(a), by_name.get(b)
-        if ia is None or ib is None:
-            return None
-        legs.append((ia.item_id, ib.item_id, live_rate(ia, ib)))
-    return evaluate_loop(legs, start_amount, by_id, "live mid-prices")
-
-
 def evaluate_user_loop(by_id: dict[str, MarketItem], start_id: str,
                        hop_targets: list[str], rates: list[float],
                        start_amount: float = 1.0) -> Chain | None:
@@ -229,110 +199,3 @@ def evaluate_user_loop(by_id: dict[str, MarketItem], start_id: str,
     for frm, to, rate in zip(path[:-1], path[1:], rates):
         legs.append((frm, to, rate))
     return evaluate_loop(legs, start_amount, by_id, "your rates")
-
-
-def _universe(items: list[MarketItem]) -> list[MarketItem]:
-    """Liquid currencies, top by daily volume — the only legs worth
-    trading. A loop through a currency nobody trades cannot fill."""
-    liquid = [it for it in items
-              if it.category == "Currency" and it.volume_divine >= CHAIN_MIN_VOLUME_DIVINE
-              and it.exalt_value > 0 and it.primary_value_divine > 0]
-    liquid.sort(key=lambda it: it.volume_divine, reverse=True)
-    return liquid[:CHAIN_UNIVERSE_TOP_N]
-
-
-def _cycles(nodes: list[str], max_hops: int) -> list[list[str]]:
-    """All simple cycles (as node lists, start repeated at the end)
-    of length 2..max_hops, deduplicated by canonical rotation."""
-    out: list[list[str]] = []
-    seen: set[tuple[str, ...]] = set()
-
-    def visit(path: list[str]) -> None:
-        if len(path) >= 2:
-            cyc = path + [path[0]]
-            # Canonical rotation: start at the smallest node id.
-            core = path
-            k = core.index(min(core))
-            canon = tuple(core[k:] + core[:k])
-            if canon not in seen:
-                seen.add(canon)
-                out.append(cyc)
-        if len(path) >= max_hops:
-            return
-        for n in nodes:
-            if n not in path:
-                visit(path + [n])
-
-    for start in nodes:
-        visit([start])
-    return out
-
-
-def diversify_chains(chains: list[Chain], limit: int = 5) -> list[Chain]:
-    """Pick the rows for the live table out of a ranked list.
-
-    At mid-prices every loop's gross margin is ~0% by construction,
-    so the ranked list is a tie almost all the way down and the
-    tie-break (most liquid start currency first) fills the whole top
-    of the table with 2-hop loops starting at Chaos Orb — five rows
-    that all read "1 Chaos Orb in, 1.00 Chaos Orb out". The table
-    shows one best loop per start currency instead (the first, i.e.
-    cheapest to test, for each start), then fills any remaining slots
-    from the ranked list in order. The result is ranked by the
-    biggest size the volumes support first — the loops anyone could
-    actually trade — then by the lowest gold fee. No math changes:
-    the gross margins, fees and verdicts are exactly as evaluated."""
-    picked: list[Chain] = []
-    seen: set[str] = set()
-    for chain in chains:
-        if chain.start_id not in seen:
-            picked.append(chain)
-            seen.add(chain.start_id)
-        if len(picked) >= limit:
-            break
-    if len(picked) < limit:
-        have = {c.loop_text for c in picked}
-        for chain in chains:
-            if chain.loop_text not in have:
-                picked.append(chain)
-                have.add(chain.loop_text)
-            if len(picked) >= limit:
-                break
-    picked.sort(key=lambda c: (-(c.max_start_amount or 0.0), c.est_gold_fee))
-    return picked
-
-
-def find_chains(items: list[MarketItem], start_amount: float = 1.0,
-                max_hops: int = CHAIN_MAX_HOPS, top_n: int | None = CHAIN_TOP_N) -> list[Chain]:
-    """Evaluate every 2..max_hops loop over the liquid currencies at
-    live mid-prices, best first. At mid-prices every loop's gross
-    margin is ~0% by construction (see the module docstring), so the
-    list reads as the honest answer: no loop pays at mid-prices, and
-    each row shows how much the gold fees lose. The ranking alone
-    would fill the top of the table with 2-hop loops starting at the
-    most liquid currency, so the table presents the list through
-    diversify_chains (one best loop per start currency) instead.
-    top_n=None returns every evaluated loop: each cycle is recorded
-    starting at its most liquid member, so a capped list can hold a
-    single start currency and leave diversify nothing to diversify."""
-    nodes = _universe(items)
-    if len(nodes) < 2:
-        return []
-    by_id = {it.item_id: it for it in items}
-    node_ids = [it.item_id for it in nodes]
-    found: list[Chain] = []
-    for cyc in _cycles(node_ids, max(2, min(max_hops, CHAIN_MAX_HOPS))):
-        legs: list[tuple[str, str, float]] = []
-        for a, b in zip(cyc[:-1], cyc[1:]):
-            legs.append((a, b, live_rate(by_id[a], by_id[b])))
-        chain = evaluate_loop(legs, start_amount, by_id, "live mid-prices")
-        if chain is not None:
-            found.append(chain)
-    # Gross margins at mid-prices are ~0% by construction, so round
-    # the key to kill float noise (1e-13 differences are not a ranking).
-    # Among the ties, the most liquid loops first — those are the ones
-    # anyone could actually trade — then the cheapest to test.
-    found.sort(key=lambda c: (c.profitable, round(c.gross_pct, 6),
-                              by_id[c.start_id].volume_divine, -c.est_gold_fee),
-               reverse=True)
-    return found if top_n is None else found[:top_n]

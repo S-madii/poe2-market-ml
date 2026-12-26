@@ -1,5 +1,5 @@
 """0.9.1: Advisor headers fit, resize grips, shopping-list headers and
-the remove button, and a diversified chain table.
+the remove button.
 
 Same scaffolding as test_090_features: the real MainWindow with a
 mocked fetcher, so no network is touched. Thresholds are computed
@@ -147,88 +147,13 @@ class AdvisorHeaderFitTests(_Base):
             self._close(win)
 
 
-class ChainDiversityTests(_Base):
-    def _live_items(self):
-        return [
-            _map_item("chaos", "Chaos Orb", "Currency", 14.5, 397669.0),
-            _map_item("divine", "Divine Orb", "Currency", 354.0, 150000.0),
-            _map_item("exalted", "Exalted Orb", "Currency", 1.0, 200000.0),
-            _map_item("regal", "Regal Orb", "Currency", 1.0, 141.7),
-            _map_item("alchemy", "Orb of Alchemy", "Currency", 0.25, 5000.0),
-            _map_item("chance", "Orb of Chance", "Currency", 0.9, 3000.0),
-        ]
-
-    def _synthetic_items(self):
-        return [
-            _map_item("alpha", "Alpha Orb", "Currency", 2.0, 5000.0),
-            _map_item("beta", "Beta Orb", "Currency", 0.5, 4000.0),
-            _map_item("gamma", "Gamma Orb", "Currency", 1.0, 3000.0),
-            _map_item("delta", "Delta Orb", "Currency", 0.25, 2000.0),
-        ]
-
-    def test_live_rows_are_diverse_and_biggest_first(self):
-        # At mid-prices every loop's gross margin is ~0%, so the old
-        # ranking filled the table with 2-hop Chaos loops. One best
-        # loop per start currency, ranked by the biggest size the
-        # volumes support, must give five rows over five different
-        # start currencies, in non-increasing max-size order.
-        from poe2_market_ml.domain.chains import diversify_chains, find_chains
-        shown = diversify_chains(find_chains(self._live_items(), top_n=None), 5)
-        self.assertEqual(len(shown), 5)
-        starts = [c.start_name for c in shown]
-        self.assertEqual(len(set(starts)), 5, f"rows share a start currency: {starts}")
-        sizes = [c.max_start_amount or 0.0 for c in shown]
-        self.assertEqual(sizes, sorted(sizes, reverse=True),
-                         "rows are not biggest-size first")
-        self.assertTrue(all(c.gross_pct == 0.0 or abs(c.gross_pct) < 0.01 for c in shown),
-                        "a mid-priced loop shows a non-zero gross")
-
-    def test_synthetic_market_gives_one_row_per_start(self):
-        # Four made-up currencies, five slots: three distinct starts
-        # plus fill rows. Delta never starts a recorded loop — every
-        # cycle containing it also contains a more liquid currency,
-        # and cycles are recorded starting at their most liquid
-        # member — so three starts is all four currencies can give.
-        from poe2_market_ml.domain.chains import diversify_chains, find_chains
-        shown = diversify_chains(find_chains(self._synthetic_items(), top_n=None), 5)
-        self.assertEqual(len(shown), 5)
-        self.assertEqual(len({c.start_name for c in shown}), 3)
-
-    def test_ui_table_shows_varied_start_currencies(self):
-        win = self._window_with_items()
-        try:
-            win.tabs.setCurrentIndex(2)
-            QApplication.processEvents()
-            win.refresh_flips()
-            QApplication.processEvents()
-            self.assertTrue(win.chain_model.rows)
-            starts = {r["loop"].split(" → ")[0] for r in win.chain_model.rows}
-            self.assertGreaterEqual(len(starts), 2,
-                                    f"chain table rows all start at one currency: {starts}")
-            self.assertTrue(all("max" in r and r["max"] >= 0 for r in win.chain_model.rows))
-            self.assertIn("mid-prices", win.chain_verdict.text())
-            self.assertIn("loses", win.chain_verdict.text().lower())
-            # The table shows the diversify order, biggest size first:
-            # a fresh table sorts by column 0 descending in this Qt
-            # build, which would show the smallest loop first.
-            first_loop = win.chain_view.model().data(
-                win.chain_view.model().index(0, 0))
-            self.assertEqual(first_loop, win.chain_model.rows[0]["loop"],
-                             "chain table does not show the biggest loop first")
-        finally:
-            self._close(win)
-
-
 class ResizeGripTests(_Base):
     def _send(self, hdr, kind, x):
-        # Drive the header through QWidget.event(), not QTest: a
-        # synthetic press sent with QTest or sendEvent never reaches
-        # QHeaderView.mousePressEvent in this Qt build (verified: the
-        # native header drag fails the same way, while a plain
-        # QWidget dispatches fine and QWidget.event() dispatches to
-        # the header's handler). The dispatch path is Qt's job; what
-        # this test proves is the grip logic itself — boundary
-        # detection, drag math, the header-width clamp, release.
+        # Drive the header through QWidget.event(), which dispatches
+        # straight to the header's mouse handlers. (QApplication.
+        # sendEvent to the header's viewport and QTest reach the same
+        # handlers; QWidget.event is used here because it targets the
+        # header object directly.)
         from PySide6.QtCore import QEvent
         from PySide6.QtGui import QMouseEvent
         from PySide6.QtWidgets import QWidget
