@@ -72,7 +72,7 @@ from poe2_market_ml.domain.ledger import SaleRecord, log_plan_sale, profit_per_i
 from poe2_market_ml.domain.indicators import (
     MIN_DAYS as INDICATOR_MIN_DAYS,
     bollinger,
-    build_daily_ohlc,
+    build_daily_closes,
     change_24h,
     display_change_7d,
     liquid_movers,
@@ -105,7 +105,7 @@ from poe2_market_ml.ui.tabs import (
     set_empty_hint,
     subtle,
 )
-from poe2_market_ml.ui.theme import GOLD, GREEN, MUTED, RED
+from poe2_market_ml.ui.theme import GOLD, GREEN, MUTED, RED, load_fonts
 from poe2_market_ml.ui.widgets import (
     OBJ_ROLE,
     THEME,
@@ -229,6 +229,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("PoE 2 Market & Farm Advisor")
         self.setWindowIcon(app_icon())
+        # 0.8.0: bundled Cinzel/Spectral, registered once a QApplication
+        # exists (main() also calls it; this covers the smoke script and
+        # tests, which build the window directly).
+        load_fonts()
         # 0.3.3: the window used to start at 1380x860 with a layout-driven
         # minimum of ~1198x1039. The detail panel alone needed ~695px
         # tall, so on a 1366x768 / 1280x800 screen it opened taller than
@@ -417,7 +421,7 @@ class MainWindow(QMainWindow):
         h.setSpacing(2)
         titles = QVBoxLayout()
         titles.setSpacing(0)
-        t = QLabel("PoE 2 Market & Farm Advisor")
+        t = QLabel("PoE 2 Market Advisor")
         t.setObjectName("Title")
         titles.addWidget(t)
         # 0.4.0: ML is secondary. Forecasts are info only until proven useful.
@@ -429,15 +433,18 @@ class MainWindow(QMainWindow):
         self.act_combo = QComboBox()
         self.act_combo.addItems(list(ACTS))
         # The header must fit at 1000px wide: cap the two wide combos so
-        # the title keeps its width instead of being squeezed away.
-        self.act_combo.setMaximumWidth(170)
+        # the title keeps its width instead of being squeezed away. The
+        # title is the short form ("PoE 2 Market Advisor", not "& Farm")
+        # for the same reason — the full name in 20px Cinzel needs
+        # 319px and only ~253px is left once the controls take theirs.
+        self.act_combo.setMaximumWidth(150)
         self.level_spin = QSpinBox()
         self.level_spin.setRange(1, 100)
-        self.level_spin.setMaximumWidth(64)
+        self.level_spin.setMaximumWidth(60)
         self.goal_spin = QDoubleSpinBox()
         self.goal_spin.setRange(1, 100000)
         self.goal_spin.setDecimals(0)
-        self.goal_spin.setMaximumWidth(96)
+        self.goal_spin.setMaximumWidth(88)
         self.goal_curr = QComboBox()
         self.goal_curr.addItems(["Exalted Orb", "Chaos Orb", "Divine Orb"])
         self.goal_curr.setMaximumWidth(128)
@@ -500,9 +507,9 @@ class MainWindow(QMainWindow):
         # KPI row ---------------------------------------------------------
         kpis = QHBoxLayout()
         kpis.setSpacing(10)
-        self.k_div = KpiCard("1 Divine Orb")
-        self.k_chaos = KpiCard("1 Chaos Orb")
-        self.k_ex = KpiCard("1 Exalted Orb")
+        self.k_div = KpiCard("Divine Orb")
+        self.k_chaos = KpiCard("Chaos Orb")
+        self.k_ex = KpiCard("Exalted Orb")
         self.k_goal = KpiCard("Your goal")
         self.k_model = KpiCard("ML forecast")
         self.k_hist = KpiCard("Price history")
@@ -683,11 +690,14 @@ class MainWindow(QMainWindow):
         # drives the window's minimum — scroll to the bottom and the
         # buttons are always reachable, at any window height.
         detail, d = card(margins=(0, 0, 0, 0))
+        # 0.8.0: the detail panel is the hero card of the Advisor view —
+        # gold-dim border, lighter gradient, one emphasised element.
+        detail.setObjectName("HeroCard")
         detail.setMinimumWidth(280)
         det_body = QWidget()
         bl = QVBoxLayout(det_body)
-        bl.setContentsMargins(16, 14, 16, 14)
-        bl.setSpacing(10)
+        bl.setContentsMargins(18, 22, 18, 22)
+        bl.setSpacing(12)
         top = QHBoxLayout()
         self.det_icon = QLabel()
         self.det_icon.setFixedSize(52, 52)
@@ -739,14 +749,20 @@ class MainWindow(QMainWindow):
         bl.addWidget(self.det_chart, stretch=1)
         self.det_indicators = subtle("")
         bl.addWidget(self.det_indicators)
-        btns = QHBoxLayout()
+        # 0.8.0: the three buttons side by side are 327px at minimum
+        # (Spectral 15px + gold-button padding) — wider than the panel
+        # at 1000x600, so the panel body grew past its viewport and the
+        # Keep value clipped at the right edge. The hero card has one
+        # full-width gold primary; Watch and Copy share the row below.
         b_add = QPushButton("Add to stash")
         b_add.clicked.connect(self._add_selected_to_stash)
+        bl.addWidget(b_add)
+        btns = QHBoxLayout()
         b_watch = ghost("Watch")
         b_watch.clicked.connect(lambda: self._watch_item(self.selected_item))
         b_copy = ghost("Copy")
         b_copy.clicked.connect(lambda: self.selected_item and QGuiApplication.clipboard().setText(self.selected_item.name))
-        for b in (b_add, b_watch, b_copy):
+        for b in (b_watch, b_copy):
             btns.addWidget(b)
         bl.addLayout(btns)
         self.det_scroll = QScrollArea()
@@ -772,7 +788,7 @@ class MainWindow(QMainWindow):
         split.setStretchFactor(1, 1)
         split.setHandleWidth(6)
         split.setCollapsible(1, True)
-        split.setSizes([920, 320])
+        split.setSizes([900, 340])
         self.adv_split = split
         lay.addWidget(split, stretch=1)
 
@@ -941,14 +957,24 @@ class MainWindow(QMainWindow):
         r.addWidget(self.nw_label)
         self.nw_hist_label = subtle("")
         r.addWidget(self.nw_hist_label)
+        # 0.8.0: the five buttons in one row were 914px at minimum
+        # (Cinzel 15px + gold-button padding), so the Sell Plan card
+        # needed ~998px and the tab scrolled horizontally at 1280x760
+        # — on main it fit. Two rows, and the export labels drop the
+        # "(CSV/JSON)" the save dialog already shows.
         exp_row = QHBoxLayout()
-        b_exp_stash = ghost("Export stash (CSV/JSON)")
+        b_exp_stash = ghost("Export stash")
         b_exp_stash.clicked.connect(self._export_stash)
-        b_exp_plan = ghost("Export sell plan (CSV/JSON)")
+        b_exp_plan = ghost("Export sell plan")
         b_exp_plan.clicked.connect(self._export_sell_plan)
+        exp_row.addWidget(b_exp_stash)
+        exp_row.addWidget(b_exp_plan)
+        exp_row.addStretch()
+        r.addLayout(exp_row)
+        act_row = QHBoxLayout()
         # 0.4.0: one click to log a sale from the plan — pre-filled in the
         # Profit tab, still confirmed by the user before anything is logged.
-        b_log_sale = QPushButton("Log sale from plan")
+        b_log_sale = QPushButton("Log sale")
         b_log_sale.setToolTip("Open the Profit tab with the first sell-plan step pre-filled")
         b_log_sale.clicked.connect(lambda: self._log_sale_from_plan())
         # 0.5.0: one-click Sold — logs the selected step (or the first
@@ -959,13 +985,11 @@ class MainWindow(QMainWindow):
         b_undo = ghost("Undo last sale")
         b_undo.setToolTip("Remove the last sale logged from the plan and put its units back in the stash")
         b_undo.clicked.connect(self._undo_last_sale)
-        exp_row.addWidget(b_exp_stash)
-        exp_row.addWidget(b_exp_plan)
-        exp_row.addWidget(b_log_sale)
-        exp_row.addWidget(b_sold)
-        exp_row.addWidget(b_undo)
-        exp_row.addStretch()
-        r.addLayout(exp_row)
+        act_row.addWidget(b_log_sale)
+        act_row.addWidget(b_sold)
+        act_row.addWidget(b_undo)
+        act_row.addStretch()
+        r.addLayout(act_row)
         lay.addWidget(right, stretch=2)
         return w
 
@@ -3520,7 +3544,7 @@ class MainWindow(QMainWindow):
     def _show_detail_chart(self, it: MarketItem) -> None:
         days = {"7 days": 7, "30 days": 30, "All history": None}[self.det_range.currentText()]
         history = self.db.get_item_history(self.league, it.item_id)
-        # 0.6.0: daily candles + indicators once an item has 8 distinct
+        # 0.6.0: daily closes + indicators once an item has 8 distinct
         # days of local history (snapshots + backfill). With fewer days
         # the indicators would be noise, so the plain sparkline stays.
         backfill = self.db.get_backfill_closes(self.league).get(it.item_id, {})
@@ -3529,23 +3553,23 @@ class MainWindow(QMainWindow):
         if distinct_days >= INDICATOR_MIN_DAYS:
             exalt_div = self.market.rates["exalt_div"] if self.market else 0.0
             closes_ex = {day: (pv / exalt_div if exalt_div > 0 else pv) for day, pv in backfill.items()}
-            candles = build_daily_ohlc(history, closes_ex)
-            if len(candles) >= INDICATOR_MIN_DAYS:
-                close_vals = [c[4] for c in candles]
-                ma = [(candles[i][0], v) for i, v in moving_average(close_vals)]
+            closes = build_daily_closes(history, closes_ex)
+            if len(closes) >= INDICATOR_MIN_DAYS:
+                close_vals = [v for _, v in closes]
+                ma = [(closes[i][0], v) for i, v in moving_average(close_vals)]
                 upper, lower = bollinger(close_vals)
-                boll = ([(candles[i][0], v) for i, v in upper],
-                        [(candles[i][0], v) for i, v in lower])
-                self.det_chart.show_ohlc(it.name, candles, ma=ma, bollinger=boll)
+                boll = ([(closes[i][0], v) for i, v in upper],
+                        [(closes[i][0], v) for i, v in lower])
+                self.det_chart.show_daily(closes, ma=ma, bollinger=boll)
                 rsi_v = rsi(close_vals)
                 ma_v = ma[-1][1] if ma else None
                 self.det_indicators.setText(
                     f"Moving average (5d): {fmt_ex(ma_v)} Ex · "
                     f"Bollinger: {fmt_ex(boll[1][-1][1])} – {fmt_ex(boll[0][-1][1])} Ex · "
-                    f"RSI (7d): {rsi_label(rsi_v)} — from {len(candles)} days of your own history.")
+                    f"RSI (7d): {rsi_label(rsi_v)} — from {len(closes)} days of your own history.")
                 return
         self.det_indicators.setText(
-            f"Only {distinct_days} day(s) of local history — candles and indicators need 8 days. "
+            f"Only {distinct_days} day(s) of local history — the line chart and indicators need 8 days. "
             "Showing the 7-day sparkline.")
         self.det_chart.show_item(it.name, it.exalt_value, it.sparkline, history, days=days)
 
@@ -4193,6 +4217,7 @@ def main() -> None:
     app.setApplicationName("PoE 2 Market Advisor")
     app.setDesktopFileName("poe2-market-advisor")
     app.setQuitOnLastWindowClosed(False)
+    load_fonts()
     app.setStyleSheet(THEME)
     # 0.5.1: merge the GitHub Actions snapshots branch into the local
     # DB before the window loads data — at most once a day, and when

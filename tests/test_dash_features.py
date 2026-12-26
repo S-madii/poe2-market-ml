@@ -19,7 +19,7 @@ from poe2_market_ml.data.scout import (
 from poe2_market_ml.data.storage import MarketDatabase
 from poe2_market_ml.domain.indicators import (
     bollinger,
-    build_daily_ohlc,
+    build_daily_closes,
     moving_average,
     rsi,
 )
@@ -38,26 +38,27 @@ def _item(iid, name, cat, ex, vol=10.0, change=0.0, spark=None):
 
 
 class IndicatorTests(unittest.TestCase):
-    def test_ohlc_from_snapshots(self):
-        # Three points on one day, two on the next.
+    def test_daily_closes_from_snapshots(self):
+        # Three points on one day, two on the next: the close is the
+        # last point of each day.
         day1 = int(datetime.datetime(2026, 12, 18, 10, tzinfo=datetime.timezone.utc).timestamp())
         day2 = int(datetime.datetime(2026, 12, 19, 10, tzinfo=datetime.timezone.utc).timestamp())
         hist = [(day1, 10.0), (day1 + 3600, 12.0), (day1 + 7200, 11.0),
                 (day2, 11.0), (day2 + 3600, 9.0)]
-        candles = build_daily_ohlc(hist)
-        self.assertEqual(len(candles), 2)
-        self.assertEqual(candles[0], ("2026-12-18", 10.0, 12.0, 10.0, 11.0))
-        self.assertEqual(candles[1], ("2026-12-19", 11.0, 11.0, 9.0, 9.0))
+        closes = build_daily_closes(hist)
+        self.assertEqual(len(closes), 2)
+        self.assertEqual(closes[0], ("2026-12-18", 11.0))
+        self.assertEqual(closes[1], ("2026-12-19", 9.0))
 
-    def test_ohlc_backfill_day_uses_previous_close_as_open(self):
+    def test_daily_close_backfill_day_uses_its_own_close(self):
         day1 = int(datetime.datetime(2026, 12, 18, 10, tzinfo=datetime.timezone.utc).timestamp())
-        candles = build_daily_ohlc([(day1, 10.0)], {"2026-12-19": 12.0})
-        self.assertEqual(candles[1], ("2026-12-19", 10.0, 12.0, 10.0, 12.0))
+        closes = build_daily_closes([(day1, 10.0)], {"2026-12-19": 12.0})
+        self.assertEqual(closes[1], ("2026-12-19", 12.0))
 
-    def test_ohlc_live_day_wins_over_backfill(self):
+    def test_daily_close_live_day_wins_over_backfill(self):
         day1 = int(datetime.datetime(2026, 12, 18, 10, tzinfo=datetime.timezone.utc).timestamp())
-        candles = build_daily_ohlc([(day1, 10.0), (day1 + 3600, 11.0)], {"2026-12-18": 99.0})
-        self.assertEqual(candles[0][4], 11.0)
+        closes = build_daily_closes([(day1, 10.0), (day1 + 3600, 11.0)], {"2026-12-18": 99.0})
+        self.assertEqual(closes[0][1], 11.0)
 
     def test_moving_average(self):
         self.assertEqual(moving_average([1, 2, 3, 4, 5], 3), [(2, 2.0), (3, 3.0), (4, 4.0)])
@@ -383,14 +384,15 @@ class ScoutTests(unittest.TestCase):
 
 class ThemeTests(unittest.TestCase):
     def test_dark_palette(self):
+        # 0.8.0: palette is the Ryuvaak Gear Plan tokens.
         from poe2_market_ml.ui.theme import BG, CARD, GOLD, GREEN, RED, TEXT
 
-        self.assertEqual(BG, "#14100c")
-        self.assertEqual(CARD, "#221a12")
-        self.assertEqual(GOLD, "#c9a227")
-        self.assertEqual(GREEN, "#7ac79a")
-        self.assertEqual(RED, "#e07a6a")
-        self.assertEqual(TEXT, "#f2ead8")
+        self.assertEqual(BG, "#0c0906")
+        self.assertEqual(CARD, "#17110b")
+        self.assertEqual(GOLD, "#c9a45c")
+        self.assertEqual(GREEN, "#8fbf6f")
+        self.assertEqual(RED, "#e07a52")
+        self.assertEqual(TEXT, "#ede1c9")
 
     def test_text_reads_on_dark_cards(self):
         # WCAG contrast of TEXT on CARD must clear 4.5:1.

@@ -1,6 +1,6 @@
 [project]
 name = "poe2-market-ml"
-version = "0.7.8"
+version = "0.8.0"
 description = "Standalone PoE 2 Currency Exchange advisor, stash sell planner, flip finder, and ML price forecaster powered by poe.ninja."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,7 +20,7 @@ poe2-market-advisor = "poe2_market_ml.main:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-poe2_market_ml = ["domain/*.json", "ui/assets/*.svg"]
+poe2_market_ml = ["domain/*.json", "ui/assets/*.svg", "ui/assets/fonts/*.ttf"]
 
 # Notes:
 # - pandas was dropped in 0.3.0: nothing in src/ ever imported it.
