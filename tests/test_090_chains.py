@@ -9,10 +9,11 @@ down, because getting either wrong would cost the user real currency:
    user's Chaos -> Exalted -> Regal -> Chaos loop must show as losing
    at live-style mids.
 2. The same loop priced at the rates the user read in the exchange
-   window (16 Ex per Chaos, 1.9 Regal per Ex, 18 Regal per Chaos)
-   really does pay on paper — and it stops paying the moment the
-   Regal -> Chaos leg is priced at the real buy-now rate with the
-   Regal at its live ~1 Ex value.
+3. The search is generic: it enumerates every 2–4 hop cycle over
+   the liquid currencies, with no currency names, pairs, or loops
+   built in anywhere — the user's loop above is only a test case.
+   A market of made-up currencies must find its own cycles, and a
+   made-up loop at made-up rates must pay.
 """
 import sys
 import unittest
@@ -57,6 +58,80 @@ def _live_items() -> list[MarketItem]:
         _item("alchemy", "Orb of Alchemy", 0.25, 566.7),
         _item("chance", "Orb of Chance", 0.9, 800.0),
     ]
+
+
+def _synthetic_items() -> list[MarketItem]:
+    """Four made-up currencies, no real names anywhere: the search
+    must find cycles over these exactly as it does over live data."""
+    return [
+        _item("alpha", "Alpha Orb", 2.0, 5000.0),
+        _item("beta", "Beta Orb", 0.5, 4000.0),
+        _item("gamma", "Gamma Orb", 1.0, 3000.0),
+        _item("delta", "Delta Orb", 0.25, 2000.0),
+    ]
+
+
+class ChainGenericityTests(unittest.TestCase):
+    def test_find_chains_with_made_up_names(self):
+        # Four nodes, every 2–4 hop simple cycle: 6 two-hop + 8
+        # three-hop + 6 four-hop = 20 cycles, top 8 returned. Every
+        # row must be a valid cycle over the synthetic names only —
+        # no real currency name may appear anywhere.
+        chains = find_chains(_synthetic_items(), start_amount=1.0)
+        self.assertEqual(len(chains), 8)
+        seen: set[str] = set()
+        for chain in chains:
+            self.assertNotIn(chain.loop_text, seen)
+            seen.add(chain.loop_text)
+            names = chain.loop_text.split(" → ")
+            self.assertEqual(names[0], names[-1])
+            self.assertEqual(len(set(names[:-1])), len(names) - 1)
+            self.assertTrue(2 <= len(names) - 1 <= 4)
+            self.assertTrue(set(names) <= {"Alpha Orb", "Beta Orb",
+                                           "Gamma Orb", "Delta Orb"})
+            self.assertFalse(chain.profitable)
+            self.assertAlmostEqual(chain.gross_pct, 0.0, places=6)
+            self.assertNotIn("Chaos", chain.loop_text)
+            self.assertNotIn("Exalted", chain.loop_text)
+            self.assertNotIn("Regal", chain.loop_text)
+
+    def test_user_loop_rates_pay_with_made_up_names(self):
+        # The same shape as the user's loop, different names and
+        # rates: 1 Alpha -> 6 Beta -> 3.6 Gamma -> 2.16 Alpha, +116%,
+        # +2.32 Ex against ~2,232 gold in fees — pays.
+        by_id = {it.item_id: it for it in _synthetic_items()}
+        chain = evaluate_user_loop(by_id, "alpha", ["beta", "gamma", "alpha"],
+                                   [6.0, 0.6, 0.6], 1.0)
+        self.assertIsNotNone(chain)
+        self.assertTrue(chain.profitable)
+        self.assertAlmostEqual(chain.end_amount, 2.16, places=6)
+        self.assertAlmostEqual(chain.gross_pct, 116.0, places=6)
+        self.assertAlmostEqual(chain.profit_ex, 2.32, places=6)
+        self.assertEqual(chain.basis, "your rates")
+
+    def test_four_hop_loop_with_made_up_names(self):
+        # The tester/evaluator is length-generic, not fixed at three
+        # hops: 1 Alpha -> 3 Beta -> 9 Gamma -> 27 Delta -> 2.7 Alpha.
+        by_id = {it.item_id: it for it in _synthetic_items()}
+        chain = evaluate_user_loop(by_id, "alpha",
+                                   ["beta", "gamma", "delta", "alpha"],
+                                   [3.0, 3.0, 3.0, 0.1], 1.0)
+        self.assertIsNotNone(chain)
+        self.assertEqual(len(chain.hops), 4)
+        self.assertTrue(chain.profitable)
+        self.assertAlmostEqual(chain.end_amount, 2.7, places=6)
+        self.assertAlmostEqual(chain.gross_pct, 170.0, places=6)
+
+    def test_two_node_universe_finds_two_hop_cycle(self):
+        # A two-currency universe still yields its one round trip —
+        # the search covers 2-hop cycles, not just 3–4 hop ones.
+        items = _synthetic_items()[:2]
+        chains = find_chains(items, start_amount=1.0)
+        self.assertEqual(len(chains), 1)
+        self.assertEqual(chains[0].loop_text,
+                         "Alpha Orb → Beta Orb → Alpha Orb")
+        self.assertFalse(chains[0].profitable)
+        self.assertAlmostEqual(chains[0].gross_pct, 0.0, places=6)
 
 
 class ChainEngineTests(unittest.TestCase):

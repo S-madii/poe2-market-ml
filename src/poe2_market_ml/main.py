@@ -89,7 +89,7 @@ from poe2_market_ml.domain.ml_engine import (
     SPIKE_THRESHOLD, PriceForecaster, Recommendation, goal_in_exalts, liquidity_score, rank_for_stage,
 )
 from poe2_market_ml.domain.planner import GOLD_FEE_NOTE, Flip, SellStep, check_watchlist, compute_net_worth, find_flips, plan_sales
-from poe2_market_ml.domain.chains import evaluate_named_loop, evaluate_user_loop, find_chains
+from poe2_market_ml.domain.chains import evaluate_user_loop, find_chains
 from poe2_market_ml.domain.pricecheck import check_price, exchange_ratios, search_maps
 from poe2_market_ml.domain.xp_tracker import XpEntry, validate_entry, xp_summary
 from poe2_market_ml.platform.clipboard_watch import parse_item_text
@@ -1151,7 +1151,8 @@ class MainWindow(QMainWindow):
                 lambda v: GREEN if v == "Pays" else RED),
         ])
         self.chain_view, _ = make_view(self.chain_model, stretch_col=0,
-                                       settings=self.settings, widths_key="chain")
+                                       settings=self.settings, widths_key="chain",
+                                       fit_headers=True)
         self.chain_view.setMinimumHeight(310)
         set_empty_hint(self.chain_view, "No liquid currency loops to evaluate.")
         cl.addWidget(self.chain_view)
@@ -1644,7 +1645,8 @@ class MainWindow(QMainWindow):
         ], self.icons)
         self.pc_hist_rows: list[dict] = []
         v, _ = make_view(self.pc_hist_model, sortable=False,
-                      settings=self.settings, widths_key="pc_hist")
+                      settings=self.settings, widths_key="pc_hist",
+                      max_widths={0: 90, 2: 60, 3: 120, 4: 120}, fit_headers=True)
         set_empty_hint(v, "Items you Ctrl+C in-game show up here.")
         # Inside the tab's scroll area a table takes its minimum height
         # and scrolls internally; without one it collapses to a sliver.
@@ -1666,13 +1668,25 @@ class MainWindow(QMainWindow):
         e.addWidget(self.ex_anchors)
         self.ex_model = RowModel([
             Col("name", "Currency", "name"),
-            Col("chaos", "Chaos each", "num", fmt_ex),
-            Col("ex", "Ex each", "num", fmt_ex),
-            Col("div", "Divine each", "num", fmt_ex),
-            Col("vol", "24h volume (Div)", "num", fmt_ex),
+            Col("chaos", "Chaos", "num", fmt_ex,
+                tooltip="Chaos Orbs for one unit of this currency"),
+            Col("ex", "Ex", "num", fmt_ex,
+                tooltip="Exalted Orbs for one unit of this currency"),
+            Col("div", "Div", "num", fmt_ex,
+                tooltip="Divine Orbs for one unit of this currency"),
+            Col("vol", "Vol (Div)", "num", fmt_ex,
+                tooltip="24h traded volume in Divine Orbs"),
         ], self.icons)
-        ev, _ = make_view(self.ex_model, sortable=False,
-                       settings=self.settings, widths_key="exchange")
+        # 0.9.0: Currency is the stretch column, like Item everywhere
+        # else. The headers used to spell out "Chaos each" / "Divine
+        # each" / "24h volume (Div)" — 78–110px each — and with Chaos
+        # each as the stretch column the fitted widths left it 25px at
+        # 1000x600. The terse headers match the Advisor's "Vol (Div)"
+        # and the subtitle above already says what one unit costs; the
+        # full meaning lives in the tooltips.
+        ev, _ = make_view(self.ex_model, stretch_col=0, sortable=False,
+                       settings=self.settings, widths_key="exchange",
+                       max_widths={1: 120, 2: 100, 3: 110, 4: 140}, fit_headers=True)
         set_empty_hint(ev, "Load prices to see exchange ratios.")
         ev.setMinimumHeight(220)
         e.addWidget(ev, stretch=1)
@@ -4088,14 +4102,24 @@ class MainWindow(QMainWindow):
             bar.setValue(pos)
 
     # ------------------------------------------------------------- chains
+    # The tester defaults to the user's loop: Chaos -> Exalted ->
+    # Regal -> Chaos. Every currency in the exchange data is offered
+    # in the tester combos, so any loop the user wants to test is
+    # selectable — no currency is ever left out because it ranks low
+    # on volume. The defaults are only the starting selection.
+    DEFAULT_CHAIN_LOOP = ("Chaos Orb", "Exalted Orb", "Regal Orb")
+
     def _chain_currencies(self) -> list[MarketItem]:
-        """Currencies for the chain tester combos: top 20 by daily
-        volume, so the lists stay short and every leg is tradable."""
+        """Currencies for the chain tester combos: every currency in
+        the exchange data, sorted by daily volume, so any loop is
+        testable. No volume cutoff and no special-cased names — the
+        live chain search bounds itself to liquid currencies, but the
+        tester must let the user pick any currency at all."""
         if not self.market:
             return []
         curs = [it for it in self.market.items if it.category == "Currency"]
         curs.sort(key=lambda it: it.volume_divine, reverse=True)
-        return curs[:20]
+        return curs
 
     def _fill_chain_combos(self) -> None:
         """Rebuild the tester combos from live prices, keeping the
@@ -4104,7 +4128,7 @@ class MainWindow(QMainWindow):
         curs = self._chain_currencies()
         if not curs:
             return
-        defaults = ["Chaos Orb", "Exalted Orb", "Regal Orb"]
+        defaults = list(self.DEFAULT_CHAIN_LOOP)
         combos = [self.chain_start] + self.chain_hops
         for combo, default in zip(combos, defaults):
             current = combo.currentData()
@@ -4118,6 +4142,11 @@ class MainWindow(QMainWindow):
                 idx = combo.findText(default)
                 if idx >= 0:
                     combo.setCurrentIndex(idx)
+                else:
+                    # _chain_currencies guarantees the defaults are in
+                    # the list; if one is ever missing, say so in the
+                    # log instead of silently leaving the first item.
+                    log.warning("chain tester: default currency %r not in combo list", default)
             combo.blockSignals(False)
         # Hop 3 always returns to the start currency, so it is not a
         # choice: show the start currency and disable the combo. The
@@ -4179,15 +4208,10 @@ class MainWindow(QMainWindow):
                          "_tip": tip})
         if not self.chain_model.update_rows(rows, key="loop"):
             self.chain_model.set_rows(rows)
-        user_loop = evaluate_named_loop(
-            self.market.items, ["Chaos Orb", "Exalted Orb", "Regal Orb", "Chaos Orb"])
-        if user_loop is not None:
+        if chains:
             self.chain_verdict.setText(
-                f"Your loop at live mid-prices: {user_loop.loop_text} — {user_loop.verdict}. "
+                f"Best loop at live mid-prices: {chains[0].loop_text} — {chains[0].verdict}. "
                 "Mid-price loops always close at zero; only beating the mid on a leg can make one pay.")
-        elif chains:
-            self.chain_verdict.setText(
-                f"Best loop at live mid-prices: {chains[0].loop_text} — {chains[0].verdict}.")
         else:
             self.chain_verdict.setText("No liquid currency loops to evaluate right now.")
 

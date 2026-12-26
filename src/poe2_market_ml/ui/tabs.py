@@ -60,12 +60,40 @@ def ghost(text: str) -> QPushButton:
     return b
 
 
-def fit_column_widths(view, min_widths=None, max_widths=None) -> None:
+def fit_column_widths(view, min_widths=None, max_widths=None, fit_headers=False) -> None:
     """Size each user-resizable column to its widest content, clamped.
 
     Only columns the user has not dragged by hand are fitted, so a
     refresh never undoes a width the user chose. Called when a model's
     rows are replaced; the fixed starting widths are the minimums.
+
+    fit_headers: also cover the header text. sizeHintForColumn only
+    measures cell content, so a column of short numbers under a long
+    header ("Divine each", "24h volume (Div)") fitted to 47px and
+    sliced its own header at every window size — and with no rows at
+    all it returned 0, leaving the 100px default section size, which
+    crushed the stretch column to its 25px minimum at 1000x600. The
+    header's own sectionSizeHint already includes the header text
+    plus the sort-indicator and padding room, measured in the header's
+    own font, so it is the right floor for both cases.
+
+    Only the tables that have room for it get fit_headers (the chain
+    table and the two Price Check tables): their header and content
+    widths together leave the stretch column a usable width. The
+    Advisor does not — its 11 non-stretch columns total ~840px of
+    header width against an 860px viewport at 1280x800, so the
+    header-aware fit widened every column to its header and crushed
+    the Item column to 25px, failing the smoke check. The Advisor
+    keeps content-only fitting, which is the pre-0.9.0 behaviour its
+    widths were tuned for.
+
+    With fit_headers, a column the user dragged (or a restored saved
+    width) is never shrunk by the fit — but it is widened when it
+    clips its own content or header. That matters because a
+    layout-driven resize during tab build used to be saved as if the
+    user had dragged it, freezing narrow widths that no refresh could
+    ever correct; the fit-as-floor corrects those on the next refresh
+    while keeping genuinely wider user widths untouched.
     """
     hdr = view.horizontalHeader()
     manual = getattr(view, "_manual_cols", None) or set()
@@ -74,11 +102,17 @@ def fit_column_widths(view, min_widths=None, max_widths=None) -> None:
         for c in range(hdr.count()):
             if hdr.sectionResizeMode(c) in (QHeaderView.Stretch, QHeaderView.Fixed):
                 continue
-            if c in manual:
-                continue
             lo = (min_widths or {}).get(c, 36)
             hi = (max_widths or {}).get(c, 200)
-            view.setColumnWidth(c, max(lo, min(view.sizeHintForColumn(c) + 6, hi)))
+            need = view.sizeHintForColumn(c) + 6
+            if fit_headers:
+                need = max(need, hdr.sectionSizeHint(c))
+            fitted = max(lo, min(need, hi))
+            if c in manual:
+                if fit_headers:
+                    view.setColumnWidth(c, max(view.columnWidth(c), fitted))
+            else:
+                view.setColumnWidth(c, fitted)
     finally:
         view._fitting = False
 
@@ -145,7 +179,7 @@ def persist_table_widths(view, settings, key: str) -> None:
 def make_view(model: RowModel, spark_cols=(), badge_cols=(), stretch_col: int | None = 1,
               sortable: bool = True, fixed_widths: dict | None = None,
               rank_col: int | None = None, settings=None, widths_key: str | None = None,
-              max_widths: dict | None = None) -> tuple[QTableView, SortProxy]:
+              max_widths: dict | None = None, fit_headers: bool = False) -> tuple[QTableView, SortProxy]:
     """Build a sortable table view.
 
     fixed_widths: {column: px} starting widths for compact numeric/badge
@@ -160,9 +194,11 @@ def make_view(model: RowModel, spark_cols=(), badge_cols=(), stretch_col: int | 
     "499..." with no way to see it. On each model reset the columns the
     user has not dragged are fitted to their widest content (clamped to
     the fixed width at minimum, 200px at most), so the defaults already
-    show full values. Dragged widths persist across restarts via
-    QSettings when ``settings`` and ``widths_key`` are given; clicking a
-    header still sorts, dragging an edge resizes.
+    show full values. A dragged column is never shrunk by the fit; on
+    fit_headers tables the fit still widens one if it clips its own
+    content or header (see fit_column_widths). Dragged widths persist
+    across restarts via QSettings when ``settings`` and ``widths_key``
+    are given; clicking a header still sorts, dragging an edge resizes.
     rank_col: column whose "#" shows the row's position in the current
     sort (see RankDelegate), instead of the stored score rank.
     """
@@ -216,7 +252,16 @@ def make_view(model: RowModel, spark_cols=(), badge_cols=(), stretch_col: int | 
 
     hdr.sectionResized.connect(_mark_manual)
     model.modelReset.connect(
-        lambda: fit_column_widths(v, min_widths=fixed_widths, max_widths=max_widths))
+        lambda: fit_column_widths(v, min_widths=fixed_widths, max_widths=max_widths,
+                                  fit_headers=fit_headers))
+    # Fit once now, not only on the first model reset: with no rows yet
+    # sizeHintForColumn returns 0 and the columns sit at the 100px
+    # default section size, which crushes the stretch column to its
+    # 25px minimum on a narrow window. The fit above sizes them from
+    # their header text instead (fit_headers tables) or their fixed
+    # minimums, so an empty table still lays out sanely.
+    fit_column_widths(v, min_widths=fixed_widths, max_widths=max_widths,
+                      fit_headers=fit_headers)
     if settings is not None and widths_key:
         persist_table_widths(v, settings, widths_key)
     return v, proxy

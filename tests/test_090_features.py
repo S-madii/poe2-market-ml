@@ -75,6 +75,56 @@ class _Base(unittest.TestCase):
         QApplication.processEvents()
         return win
 
+    def _window_with_many_currencies(self):
+        """54 currencies with Regal Orb 31st by volume, like live data
+        (141.7 Div/day), plus one below the chain search's 1.0 Div/day
+        liquidity line — the tester lists every currency in the
+        exchange data, liquid or not, so the fixture covers both."""
+        win = self._window()
+        items = [
+            _map_item("chaos", "Chaos Orb", "Currency", 14.5, 397669.0),
+            _map_item("divine", "Divine Orb", "Currency", 354.0, 350000.0),
+            _map_item("exalted", "Exalted Orb", "Currency", 1.0, 17134.0),
+        ]
+        for i in range(27):
+            items.append(_map_item(f"filler{i:02d}", f"Filler Orb {i:02d}", "Currency",
+                                   0.5 + i * 0.1, 17000.0 - i * 600.0))
+        items.append(_map_item("regal", "Regal Orb", "Currency", 1.0, 141.7))
+        for i in range(22):
+            items.append(_map_item(f"low{i:02d}", f"Low Orb {i:02d}", "Currency",
+                                   0.3, 140.0 - i * 5.0))
+        items.append(_map_item("dust", "Dust Orb", "Currency", 0.2, 0.5))
+        ranked = sorted(items, key=lambda it: it.volume_divine, reverse=True)
+        assert ranked.index(next(it for it in items if it.name == "Regal Orb")) == 30
+        rates = {"exalt_div": 0.004, "chaos_div": 0.048, "exalts_per_divine": 250.0,
+                 "chaos_per_divine": 20.8, "exalts_per_chaos": 12.0}
+        from poe2_market_ml.data.fetcher import MarketData
+        win.market = MarketData(items=items, rates=rates, from_network=True, errors=[])
+        win.by_id = {it.item_id: it for it in items}
+        win.refresh_advisor()
+        QApplication.processEvents()
+        return win
+
+    def _window_with_synthetic_currencies(self):
+        """Four made-up currencies and nothing else: the live chain
+        search must work over these, with no built-in loop to fall
+        back on — a market with no Chaos, Exalted, or Regal at all."""
+        win = self._window()
+        items = [
+            _map_item("alpha", "Alpha Orb", "Currency", 2.0, 5000.0),
+            _map_item("beta", "Beta Orb", "Currency", 0.5, 4000.0),
+            _map_item("gamma", "Gamma Orb", "Currency", 1.0, 3000.0),
+            _map_item("delta", "Delta Orb", "Currency", 0.25, 2000.0),
+        ]
+        rates = {"exalt_div": 0.004, "chaos_div": 0.048, "exalts_per_divine": 250.0,
+                 "chaos_per_divine": 20.8, "exalts_per_chaos": 12.0}
+        from poe2_market_ml.data.fetcher import MarketData
+        win.market = MarketData(items=items, rates=rates, from_network=True, errors=[])
+        win.by_id = {it.item_id: it for it in items}
+        win.refresh_advisor()
+        QApplication.processEvents()
+        return win
+
     def _active_forecaster(self, spike=None):
         """A forecaster that behaves like a trained, useful model."""
         from poe2_market_ml.domain.ml_engine import PriceForecaster
@@ -290,6 +340,190 @@ class ChainsUiTests(_Base):
                                         f"loop {r['loop']!r} is clipped at {width}x{height}")
         finally:
             self._close(win)
+
+
+    def test_every_currency_selectable_and_defaults_pay(self):
+        # The tester combos list every currency in the exchange data —
+        # no top-N cutoff, no liquidity line, no special-cased names.
+        # Regal Orb ranks 31st of 54 by volume and Dust Orb sits below
+        # the chain search's 1.0 Div/day liquidity line; both must be
+        # selectable in every combo. The defaults still resolve to the
+        # user's loop (Chaos -> Exalted -> Regal -> Chaos) instead of
+        # silently falling back, and evaluating them pays at the
+        # user's rates.
+        win = self._window_with_many_currencies()
+        try:
+            self._open_flips_tab(win)
+            win.refresh_flips()
+            QApplication.processEvents()
+            expected = {it.name for it in win.market.items
+                        if it.category == "Currency"}
+            self.assertEqual(len(expected), 54)
+            for combo in [win.chain_start] + win.chain_hops:
+                names = [combo.itemText(i) for i in range(combo.count())]
+                self.assertEqual(set(names), expected,
+                                 "tester combo does not list every currency")
+                self.assertIn("Regal Orb", names)
+                self.assertIn("Dust Orb", names)
+            self.assertEqual(win.chain_start.currentText(), "Chaos Orb")
+            self.assertEqual(win.chain_hops[0].currentText(), "Exalted Orb")
+            self.assertEqual(win.chain_hops[1].currentText(), "Regal Orb")
+            win._evaluate_chain_form()
+            QApplication.processEvents()
+            result = win.chain_test_result.text()
+            self.assertIn("1.69", result)
+            self.assertIn("Pays", result)
+        finally:
+            self._close(win)
+
+    def test_live_search_has_no_built_in_loop(self):
+        # The user's loop is only a test case, never a built-in: with
+        # a market containing none of its currencies, the live table
+        # and the verdict line still work, and mention only the
+        # currencies that exist in the data.
+        win = self._window_with_synthetic_currencies()
+        try:
+            self._open_flips_tab(win)
+            win.refresh_flips()
+            QApplication.processEvents()
+            self.assertNotIn("Your loop", win.chain_verdict.text())
+            self.assertIn("mid-prices", win.chain_verdict.text())
+            self.assertTrue(win.chain_model.rows)
+            allowed = {"Alpha Orb", "Beta Orb", "Gamma Orb", "Delta Orb"}
+            for row in win.chain_model.rows:
+                names = set(row["loop"].split(" → "))
+                self.assertTrue(names <= allowed,
+                                f"live row names a currency outside the data: {row['loop']}")
+                self.assertNotIn("Chaos Orb", row["loop"])
+                self.assertNotIn("Exalted Orb", row["loop"])
+                self.assertNotIn("Regal Orb", row["loop"])
+        finally:
+            self._close(win)
+
+    def test_chain_verdict_and_gold_columns_fit_headers(self):
+        # The Verdict header was sliced at both sizes: it needs its
+        # sectionSizeHint (header text + sort indicator + padding),
+        # measured from the header itself, never a hard-coded width.
+        win = self._window_with_items()
+        try:
+            self._open_flips_tab(win)
+            win.refresh_flips()
+            QApplication.processEvents()
+            hdr = win.chain_view.horizontalHeader()
+            for width, height in ((1280, 760), (1000, 600)):
+                win.resize(width, height)
+                QApplication.processEvents()
+                for col, name in ((4, "~Gold"), (5, "Verdict")):
+                    self.assertGreaterEqual(
+                        win.chain_view.columnWidth(col), hdr.sectionSizeHint(col),
+                        f"{name} header clipped at {width}x{height}")
+        finally:
+            self._close(win)
+
+
+class PriceCheckColumnTests(_Base):
+    def _open_price_check_tab(self, win):
+        win.tabs.setCurrentIndex(5)
+        QApplication.processEvents()
+
+    def _pc_views(self, win):
+        from PySide6.QtWidgets import QTableView
+        out = {}
+        for v in win.findChildren(QTableView):
+            m = v.model()
+            src = m.sourceModel() if hasattr(m, "sourceModel") else m
+            if src is win.pc_hist_model:
+                out["hist"] = v
+            elif src is win.ex_model:
+                out["ex"] = v
+        return out
+
+    def test_columns_fit_headers_and_stretch_keeps_room(self):
+        # Recent Checks and Exchange ratios: every non-stretch column
+        # must cover its header (sectionSizeHint, from the header
+        # itself), and the stretch column must keep a usable width at
+        # 1000x600 — it used to crush to the 25px section minimum.
+        # The history table is empty here on purpose: with no rows the
+        # content hint is 0, which is exactly when the old fit left
+        # the 100px defaults in place.
+        win = self._window_with_items()
+        try:
+            self._open_price_check_tab(win)
+            win.refresh_exchange()
+            QApplication.processEvents()
+            views = self._pc_views(win)
+            self.assertIn("hist", views)
+            self.assertIn("ex", views)
+            for width, height in ((1280, 760), (1000, 600)):
+                win.resize(width, height)
+                QApplication.processEvents()
+                for view, stretch in ((views["hist"], 1), (views["ex"], 0)):
+                    hdr = view.horizontalHeader()
+                    for c in range(view.model().columnCount()):
+                        if c == stretch:
+                            continue
+                        self.assertGreaterEqual(
+                            view.columnWidth(c), hdr.sectionSizeHint(c),
+                            f"col {c} header clipped at {width}x{height}")
+                    self.assertGreater(
+                        view.columnWidth(stretch), hdr.minimumSectionSize(),
+                        f"stretch column crushed at {width}x{height}")
+        finally:
+            self._close(win)
+
+    def test_advisor_names_still_fit_at_1280(self):
+        # The header-aware fit is scoped to the chain and Price Check
+        # tables for a reason: applied to the Advisor, its 11
+        # non-stretch columns total ~840px of header width against an
+        # 860px viewport at 1280x800 and crush the Item column to 25px.
+        # Same condition as the smoke check: the first 20 names, icon
+        # (~30px) plus cell padding, must fit the Item column.
+        win = self._window_with_items()
+        try:
+            win.tabs.setCurrentIndex(0)
+            QApplication.processEvents()
+            win.resize(1280, 800)
+            QApplication.processEvents()
+            col_w = win.adv_view.columnWidth(1)
+            fm = win.adv_view.fontMetrics()
+            truncated = []
+            for r in range(min(win.adv_view.model().rowCount(), 20)):
+                name = win.adv_view.model().data(
+                    win.adv_view.model().index(r, 1)) or ""
+                if fm.horizontalAdvance(name) + 34 > col_w:
+                    truncated.append(name)
+            self.assertEqual(truncated, [],
+                             f"advisor names truncated at 1280x800: {truncated}")
+        finally:
+            win._stop_workers()
+            win.close()
+
+    def test_manual_width_is_widened_when_it_clips_content(self):
+        # The fit never shrinks a width the user chose, but it widens
+        # one that clips its own content or header: a layout-driven
+        # resize during tab build used to be saved as a user width,
+        # freezing narrow columns no refresh could correct.
+        _app()
+        model = RowModel([Col("name", "Item"), Col("ex", "Ex", "num")])
+        from poe2_market_ml.ui.tabs import make_view
+        view, _ = make_view(model, stretch_col=0, fit_headers=True)
+        view.show()
+        model.set_rows([{"name": "Mirror of Kalandra", "ex": 499123.0}])
+        QApplication.processEvents()
+        fm = view.fontMetrics()
+        need = fm.horizontalAdvance("499,123") + 6
+        view.setColumnWidth(1, 30)
+        QApplication.processEvents()
+        model.set_rows([{"name": "Mirror of Kalandra", "ex": 499123.0}])
+        QApplication.processEvents()
+        self.assertGreaterEqual(view.columnWidth(1), need,
+                                "clipped manual width was not widened")
+        view.setColumnWidth(1, 200)
+        QApplication.processEvents()
+        model.set_rows([{"name": "Mirror of Kalandra", "ex": 499123.0}])
+        QApplication.processEvents()
+        self.assertEqual(view.columnWidth(1), 200,
+                         "wider manual width must not shrink")
 
 
 class ScoutUniquePriceCheckTests(_Base):

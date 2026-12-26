@@ -276,7 +276,7 @@ def find_chains(items: list[MarketItem], start_amount: float = 1.0,
     list reads as the honest answer: no loop pays at mid-prices, and
     each row shows how much the gold fees lose."""
     nodes = _universe(items)
-    if len(nodes) < 3:
+    if len(nodes) < 2:
         return []
     by_id = {it.item_id: it for it in items}
     node_ids = [it.item_id for it in nodes]
