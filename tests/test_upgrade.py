@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -1257,8 +1258,14 @@ class PackagingTests(unittest.TestCase):
 class BackfillTests(unittest.TestCase):
     """0.5.0: league-launch backfill parsing, validation, storage, training."""
 
-    DAYS = ["2026-12-11", "2026-12-12", "2026-12-13", "2026-12-14", "2026-12-15",
-            "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-19"]
+    # Nine consecutive days ending today, computed at import time: the
+    # backfill refuses series whose latest day is more than 2 days old,
+    # so fixed December dates aged out and the mock-transport test
+    # started failing once real time moved past 2026-12-21.
+    # (The date is recomputed inside the comprehension because a
+    # comprehension in a class body cannot see the class attributes.)
+    DAYS = [(datetime.now(timezone.utc).date() - timedelta(days=8 - i)).isoformat()
+            for i in range(9)]
     DIVINE = [0.050, 0.055, 0.052, 0.060, 0.058, 0.062, 0.060, 0.057, 0.055]
 
     def _payload(self, divine=None, drop_day=None, duplicate=False):
@@ -1269,7 +1276,7 @@ class BackfillTests(unittest.TestCase):
                 continue
             hist.append({"timestamp": day + "T00:00:00Z", "rate": rate,
                          "volumePrimaryValue": 1000})
-            if duplicate and day == "2026-12-15":
+            if duplicate and day == self.DAYS[4]:
                 hist.append({"timestamp": day + "T00:00:00Z", "rate": rate,
                              "volumePrimaryValue": 1000})
         return {
@@ -1307,7 +1314,7 @@ class BackfillTests(unittest.TestCase):
         from datetime import date
 
         from poe2_market_ml.data.backfill import parse_details, validate_series
-        series, _ = parse_details(self._payload(drop_day="2026-12-15"), self._item())
+        series, _ = parse_details(self._payload(drop_day=self.DAYS[4]), self._item())
         self.assertIn("missing day", validate_series(self._item(), series, today=date(2026, 12, 20)))
 
     def test_validate_rejects_duplicate_day(self):
@@ -1356,19 +1363,21 @@ class BackfillTests(unittest.TestCase):
         item = self._item()
         series, _ = parse_details(self._payload(), item)
         db.save_backfill("Conquerors of Wraeclast", series)
-        self.assertEqual(db.backfill_status("Conquerors of Wraeclast", "chaos"), (9, "2026-12-19"))
+        self.assertEqual(db.backfill_status("Conquerors of Wraeclast", "chaos"), (9, self.DAYS[-1]))
         self.assertEqual(db.snapshot_distinct_days("Conquerors of Wraeclast"), 9)
         closes = db.get_daily_closes("Conquerors of Wraeclast")
         self.assertEqual(closes["chaos"], self.DIVINE)
         # A live snapshot for a backfilled day wins over the backfill row.
+        live_day = datetime.strptime(self.DAYS[4], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        fetched_at = int(live_day.timestamp())
         with sqlite3.connect(db.db_path) as conn:
             conn.execute(
                 "INSERT INTO snapshots (fetched_at, league, category, item_id, name, primary_value,"
                 " exalt_value, chaos_value, volume_divine, total_change_7d, sparkline_json)"
-                " VALUES (1797292800, 'Conquerors of Wraeclast', 'Currency', 'chaos', 'Chaos Orb',"
+                f" VALUES ({fetched_at}, 'Conquerors of Wraeclast', 'Currency', 'chaos', 'Chaos Orb',"
                 " 0.099, 24.0, 2.0, 1000, 0, '[]')")
         closes = db.get_daily_closes("Conquerors of Wraeclast")
-        self.assertEqual(closes["chaos"][4], 0.099)  # 2026-12-15, live value kept
+        self.assertEqual(closes["chaos"][4], 0.099)  # DAYS[4], live value kept
         self.assertEqual(closes["chaos"][0], self.DIVINE[0])
 
     def test_training_picks_up_backfilled_days(self):
