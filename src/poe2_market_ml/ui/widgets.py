@@ -7,8 +7,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 from PySide6.QtCharts import (
-    QCandlestickSeries,
-    QCandlestickSet,
     QChart,
     QChartView,
     QDateTimeAxis,
@@ -17,14 +15,17 @@ from PySide6.QtCharts import (
 )
 from PySide6.QtCore import (QAbstractTableModel, QDateTime, QEvent, QMargins, QModelIndex, QObject, QPointF, QRectF,
                             QSortFilterProxyModel, QSize, Qt)
-from PySide6.QtGui import QFontMetrics, QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QCursor, QFontMetrics, QBrush, QColor, QFont, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QFrame,
+    QHBoxLayout,
     QLabel,
     QStyle,
     QStyledItemDelegate,
     QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -34,6 +35,7 @@ from poe2_market_ml.ui.theme import (
     BG,  # noqa: F401  (palette re-exported for callers)
     BLUE,
     CARD,
+    CARD_EDGE,
     FAINT,  # noqa: F401  (palette re-exported for callers)
     GOLD,
     GOLD_TEXT,
@@ -49,23 +51,24 @@ SPARK_ROLE = Qt.UserRole + 1
 OBJ_ROLE = Qt.UserRole + 2
 
 BADGE_COLORS = {
-    "SELL NOW": ("#f3d9d3", "#8a2f22"),
-    "HOLD": ("#d5ead9", "#1f5c36"),
-    "KEEP": ("#d5ead9", "#1f5c36"),
-    "FAST SELL": ("#f3e6bd", "#7a5c10"),
-    "STEADY": ("#dde6f0", "#33507a"),
-    "ILLIQUID": ("#e8e4d8", "#6d6250"),
-    "High": ("#d5ead9", "#1f5c36"),
-    "Medium - check bench": ("#f3e6bd", "#7a5c10"),
-    "Low - EV estimate": ("#f3ddc8", "#8a5a1f"),
-    "Suspicious - verify recipe in-game": ("#f3d9d3", "#8a2f22"),
-    "TRIGGERED": ("#f3d9d3", "#8a2f22"),
-    "WATCHING": ("#dde6f0", "#33507a"),
-    "OFF": ("#e8e4d8", "#6d6250"),
-    "STRONG DIP": ("#c4e8cf", "#14532a"),
-    "DIP": ("#d5ead9", "#1f5c36"),
-    "FAIR": ("#dde6f0", "#33507a"),
-    "HIGH": ("#f3d9d3", "#8a2f22"),
+    # Gear-plan pills: dark translucent fill, 1px border, coloured text.
+    "SELL NOW": ("#331a12", "#e07a52"),
+    "HOLD": ("#1d2a16", "#8fbf6f"),
+    "KEEP": ("#1d2a16", "#8fbf6f"),
+    "FAST SELL": ("#2e2410", "#e0b45c"),
+    "STEADY": ("#1a2430", "#7fb0d6"),
+    "ILLIQUID": ("#221a12", "#b3a284"),
+    "High": ("#1d2a16", "#8fbf6f"),
+    "Medium - check bench": ("#2e2410", "#e0b45c"),
+    "Low - EV estimate": ("#2e2410", "#e0b45c"),
+    "Suspicious - verify recipe in-game": ("#331a12", "#e07a52"),
+    "TRIGGERED": ("#331a12", "#e07a52"),
+    "WATCHING": ("#1a2430", "#7fb0d6"),
+    "OFF": ("#221a12", "#b3a284"),
+    "STRONG DIP": ("#1d2a16", "#8fbf6f"),
+    "DIP": ("#1d2a16", "#8fbf6f"),
+    "FAIR": ("#1a2430", "#7fb0d6"),
+    "HIGH": ("#331a12", "#e07a52"),
 }
 
 _ASSETS = (Path(__file__).resolve().parent / "assets").as_posix()
@@ -250,15 +253,16 @@ class BadgeDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
         f = QFont(option.font)
+        f.setFamily("Cinzel")
         f.setPointSizeF(max(9.0, f.pointSizeF() - 1.0))
         f.setBold(True)
         painter.setFont(f)
         short = text if len(text) <= 22 else text[:20] + "…"
         w = painter.fontMetrics().horizontalAdvance(short) + 16
         rect = QRectF(option.rect.left() + 6, option.rect.center().y() - 10, min(w, option.rect.width() - 10), 20)
-        painter.setPen(Qt.NoPen)
+        painter.setPen(QPen(QColor(fg), 1))
         painter.setBrush(QColor(bg))
-        painter.drawRoundedRect(rect, 10, 10)
+        painter.drawRect(rect)
         painter.setPen(QColor(fg))
         painter.drawText(rect, Qt.AlignCenter, short)
         painter.restore()
@@ -306,6 +310,11 @@ class KpiCard(QFrame):
         super().__init__(parent)
         self.setObjectName("Card")
         lay = QVBoxLayout(self)
+        # KPI cards are a dense strip (7 across at 1000px): 22px padding
+        # here made the strip taller than the old one and squeezed the
+        # content below it at 1000x600 (Portfolio labels clipped, market
+        # map lost readable tiles). The big panels keep 22px; the strip
+        # keeps the old 14/10 so the strip is no taller than before.
         lay.setContentsMargins(14, 10, 14, 10)
         lay.setSpacing(2)
         self.label = QLabel(label.upper())
@@ -330,42 +339,211 @@ class KpiCard(QFrame):
 
 
 # ------------------------------------------------------------------------- chart
-class PriceChart(QChartView):
+class _ChartView(QChartView):
+    """Inner chart view: wheel to zoom (anchored at the cursor), drag to
+    pan, double-click to reset. QtCharts draws the chart; this only wires
+    the mouse to chart().zoom/scroll."""
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setRenderHint(QPainter.Antialiasing)
-        # 0.3.3: was 220 — at short window heights the chart alone pushed
-        # the detail panel's buttons below the fold; the panel scrolls now,
-        # but a shorter chart means more of it fits without scrolling.
-        self.setMinimumHeight(180)
         self.setStyleSheet("background: transparent;")
+        self._drag_pos = None
+
+    def _series(self):
+        ch = self.chart()
+        return ch.series()[0] if ch is not None and ch.series() else None
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        series = self._series()
+        ch = self.chart()
+        if series is None or ch is None:
+            return
+        steps = event.angleDelta().y() / 120.0
+        if steps == 0:
+            return
+        factor = 1.25 ** steps
+        pos = event.position()
+        before = ch.mapToValue(pos, series)
+        ch.zoom(factor)
+        after_pos = ch.mapToPosition(before, series)
+        ch.scroll(after_pos.x() - pos.x(), after_pos.y() - pos.y())
+        event.accept()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self._drag_pos = event.position()
+            self.setCursor(Qt.ClosedHandCursor)
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_pos is not None and self.chart() is not None:
+            delta = event.position() - self._drag_pos
+            self.chart().scroll(delta.x(), delta.y())
+            self._drag_pos = event.position()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self._drag_pos = None
+            self.unsetCursor()
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if self.chart() is not None:
+            self.chart().zoomReset()
+        super().mouseDoubleClickEvent(event)
+
+
+class PriceChart(QWidget):
+    """Price chart: one plain price line over time, moving average and
+    Bollinger bands as toggles, hover for the exact price and date,
+    wheel zoom and drag pan — like a Desmos graph, not a trading
+    terminal.
+
+    The old chart drew daily candles + MA + Bollinger together under
+    QtCharts' own bottom legend, whose labels were elided ("Moving
+    aver…", "Bollinger u…") at both window sizes — the legend sizes to
+    the chart width and elides what does not fit. The legend is now a
+    plain widget row under the chart with full labels, and MA/Bollinger
+    are checkboxes the user turns on; the line alone is the default, and
+    the chart stays readable with any combination.
+    """
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._view = _ChartView(self)
+        self._view.setMinimumHeight(180)
+        self._legend = QVBoxLayout()
+        self._legend.setContentsMargins(2, 6, 2, 0)
+        self._legend.setSpacing(2)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(self._view, stretch=1)
+        lay.addLayout(self._legend)
+        self._closes: list = []
+        self._ma: list | None = None
+        self._bollinger: tuple | None = None
+        self._mode = "empty"
+        self._ma_on = False
+        self._boll_on = False
         self.show_empty("Select an item")
 
-    def _base_chart(self, title: str) -> QChart:
-        ch = QChart()
-        ch.setTheme(QChart.ChartThemeLight)
-        ch.setBackgroundBrush(QBrush(QColor(CARD)))
-        ch.setBackgroundRoundness(6)
-        ch.setTitle(title)
-        ch.setTitleBrush(QBrush(QColor(GOLD_TEXT)))
-        tf = QFont(self.font())
-        tf.setBold(True)
-        ch.setTitleFont(tf)
-        ch.legend().setFont(self._small_font())
-        ch.legend().setLabelColor(QColor(TEXT))
-        ch.legend().setAlignment(Qt.AlignBottom)
-        ch.setMargins(QMargins(4, 4, 4, 4))
-        return ch
+    def chart(self) -> QChart | None:
+        return self._view.chart()
 
     def _small_font(self) -> QFont:
         f = QFont(self.font())
         f.setPointSizeF(max(9.0, f.pointSizeF() - 1.0))
         return f
 
-    def show_empty(self, msg: str) -> None:
-        ch = self._base_chart(msg)
+    def _title_font(self) -> QFont:
+        f = QFont(self.font())
+        f.setFamily("Cinzel")
+        f.setBold(True)
+        return f
+
+    def _base_chart(self, title: str) -> QChart:
+        ch = QChart()
+        ch.setTheme(QChart.ChartThemeLight)
+        ch.setBackgroundBrush(QBrush(QColor(CARD)))
+        ch.setBackgroundRoundness(0)
+        ch.setTitle(title)
+        ch.setTitleBrush(QBrush(QColor(GOLD_TEXT)))
+        ch.setTitleFont(self._title_font())
+        # No QtCharts legend: it elides labels to the chart width.
+        # The legend is a widget row under the chart (see _legend_row).
         ch.legend().hide()
-        self.setChart(ch)
+        ch.setMargins(QMargins(4, 4, 4, 4))
+        return ch
+
+    def _axes(self, ch: QChart, all_ts: list[int], all_vals: list[float]) -> None:
+        ax = QDateTimeAxis()
+        ax.setFormat("dd MMM")
+        ax.setLabelsColor(QColor(MUTED))
+        ax.setLabelsFont(self._small_font())
+        ax.setGridLineColor(QColor(CARD_EDGE))
+        ax.setRange(QDateTime.fromMSecsSinceEpoch(min(all_ts)), QDateTime.fromMSecsSinceEpoch(max(all_ts)))
+        ay = QValueAxis()
+        lo, hi = min(all_vals), max(all_vals)
+        pad = (hi - lo) * 0.12 or max(0.05, hi * 0.1)
+        ay.setRange(max(0.0, lo - pad), hi + pad)
+        ay.setLabelFormat("%.2f")
+        ay.setLabelsColor(QColor(MUTED))
+        ay.setLabelsFont(self._small_font())
+        ay.setGridLineColor(QColor(CARD_EDGE))
+        ch.addAxis(ax, Qt.AlignBottom)
+        ch.addAxis(ay, Qt.AlignLeft)
+        for s in ch.series():
+            s.attachAxis(ax)
+            s.attachAxis(ay)
+
+    def _clear_legend(self) -> None:
+        while self._legend.count():
+            item = self._legend.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _legend_row(self, color: str, text: str, checkable: str | None = None) -> None:
+        """One legend row: coloured swatch + full label, never elided.
+        checkable is "ma" or "boll": the row is a checkbox that toggles
+        that overlay instead of a plain label."""
+        row = QWidget()
+        hl = QHBoxLayout(row)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(8)
+        swatch = QLabel()
+        swatch.setFixedSize(12, 12)
+        swatch.setStyleSheet(f"background-color: {color}; border: 1px solid {CARD_EDGE};")
+        hl.addWidget(swatch)
+        if checkable == "ma":
+            box = QCheckBox(text)
+            box.setChecked(self._ma_on)
+            box.toggled.connect(self._on_ma_toggled)
+            hl.addWidget(box, stretch=1)
+        elif checkable == "boll":
+            box = QCheckBox(text)
+            box.setChecked(self._boll_on)
+            box.toggled.connect(self._on_boll_toggled)
+            hl.addWidget(box, stretch=1)
+        else:
+            lab = QLabel(text)
+            lab.setWordWrap(False)
+            hl.addWidget(lab, stretch=1)
+        self._legend.addWidget(row)
+
+    def _on_ma_toggled(self, on: bool) -> None:
+        self._ma_on = on
+        self._render_daily()
+
+    def _on_boll_toggled(self, on: bool) -> None:
+        self._boll_on = on
+        self._render_daily()
+
+    @staticmethod
+    def price_tip(day: str, value: float) -> str:
+        return f"{day} — {value:.2f} Ex"
+
+    def _on_point_hovered(self, point: QPointF, hovered: bool) -> None:
+        if not hovered:
+            return
+        import datetime as _dt
+
+        ts = int(round(point.x()))
+        day = self._day_by_ts.get(ts)
+        if day is None:
+            # The hovered x is the point's own timestamp, so this only
+            # happens if the series was rebuilt under the cursor.
+            return
+        QToolTip.showText(QCursor.pos(), self.price_tip(day, point.y()), self)
+
+    def show_empty(self, msg: str) -> None:
+        self._mode = "empty"
+        ch = self._base_chart(msg)
+        self._view.setChart(ch)
+        self._clear_legend()
 
     def show_item(self, name: str, current_ex: float, sparkline: list[float], history: list[tuple[int, float]],
                   days: int | None = None) -> None:
@@ -373,8 +551,12 @@ class PriceChart(QChartView):
 
         days: limit the snapshot series to the last N days (None = all).
         The sparkline is always the last 7 days from poe.ninja.
+        The title carries no item name — the detail panel already shows
+        it above the chart, and at the panel's ~280px width a named
+        title is clipped ("CHAOS ORB — DAILY PRICE IN EX...").
         """
-        ch = self._base_chart(f"{name} — price in Exalts")
+        self._mode = "line"
+        ch = self._base_chart("Price in Exalts")
         now_ms = int(time.time() * 1000)
         all_vals: list[float] = []
         all_ts: list[int] = []
@@ -407,55 +589,61 @@ class PriceChart(QChartView):
             ch.addSeries(h)
 
         if not all_vals:
-            self.show_empty(f"{name} — no history yet")
+            self.show_empty("No history yet")
             return
 
-        ax = QDateTimeAxis()
-        ax.setFormat("dd MMM")
-        ax.setLabelsColor(QColor(MUTED))
-        ax.setLabelsFont(self._small_font())
-        ax.setGridLineColor(QColor("#ddd5c2"))
-        ax.setRange(QDateTime.fromMSecsSinceEpoch(min(all_ts)), QDateTime.fromMSecsSinceEpoch(max(all_ts)))
-        ay = QValueAxis()
-        lo, hi = min(all_vals), max(all_vals)
-        pad = (hi - lo) * 0.12 or max(0.05, hi * 0.1)
-        ay.setRange(max(0.0, lo - pad), hi + pad)
-        ay.setLabelFormat("%.2f")
-        ay.setLabelsColor(QColor(MUTED))
-        ay.setLabelsFont(self._small_font())
-        ay.setGridLineColor(QColor("#ddd5c2"))
-        ch.addAxis(ax, Qt.AlignBottom)
-        ch.addAxis(ay, Qt.AlignLeft)
-        for s in ch.series():
-            s.attachAxis(ax)
-            s.attachAxis(ay)
-        self.setChart(ch)
+        self._axes(ch, all_ts, all_vals)
+        self._view.setChart(ch)
+        self._clear_legend()
+        if len(sparkline) >= 2:
+            self._legend_row(GOLD, "poe.ninja last 7 days")
+        if len(history) >= 2:
+            self._legend_row(BLUE, f"Your snapshots ({len(history)})")
 
-    def show_ohlc(self, name: str, candles: list, ma: list | None = None,
-                  bollinger: tuple | None = None) -> None:
-        """Candlestick chart from daily OHLC plus moving-average and
-        Bollinger lines. candles: [(day "YYYY-MM-DD", open, high, low,
+    def show_daily(self, closes: list, ma: list | None = None,
+                   bollinger: tuple | None = None) -> None:
+        """Plain line graph of daily closes. closes: [(day "YYYY-MM-DD",
         close)] in Exalts, oldest first. ma: [(day, value)] or None.
-        bollinger: ((day, upper), (day, lower)) or None."""
+        bollinger: ((day, upper), (day, lower)) or None. Overlays are
+        stored and drawn only when their toggle is on; the line alone
+        is the default."""
+        self._closes = list(closes)
+        self._ma = ma
+        self._bollinger = bollinger
+        self._mode = "daily"
+        if len(self._closes) < 2:
+            self.show_empty("Not enough history")
+            return
+        self._render_daily()
+
+    def _render_daily(self) -> None:
+        if self._mode != "daily" or len(self._closes) < 2:
+            return
         import datetime as _dt
 
-        if len(candles) < 2:
-            self.show_empty(f"{name} — not enough history for candles")
-            return
-        ch = self._base_chart(f"{name} — daily candles in Exalts")
-        series = QCandlestickSeries()
-        series.setName("Daily candle")
-        series.setIncreasingColor(QColor(GREEN))
-        series.setDecreasingColor(QColor(RED))
-        series.setBodyOutlineVisible(False)
+        def _ts(day: str) -> int:
+            return int(_dt.datetime.strptime(day, "%Y-%m-%d").replace(
+                tzinfo=_dt.timezone.utc).timestamp() * 1000)
+
+        def _label(day: str) -> str:
+            return _dt.datetime.strptime(day, "%Y-%m-%d").strftime("%d %b %Y")
+
+        ch = self._base_chart("Daily price in Exalts")
+        series = QLineSeries()
+        series.setName("Daily close")
+        series.setPen(QPen(QColor(GOLD), 2.2))
+        series.setPointsVisible(True)
         all_vals: list[float] = []
         all_ts: list[int] = []
-        for day, o, h, l, c in candles:
-            ts = int(_dt.datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=_dt.timezone.utc).timestamp() * 1000)
-            series.append(QCandlestickSet(o, h, l, c, ts))
-            all_vals += [h, l]
+        self._day_by_ts: dict[int, str] = {}
+        for day, close in self._closes:
+            ts = _ts(day)
+            series.append(ts, close)
+            self._day_by_ts[ts] = _label(day)
+            all_vals.append(close)
             all_ts.append(ts)
         ch.addSeries(series)
+        series.hovered.connect(self._on_point_hovered)
 
         def _line(points, label, color, width=1.8):
             if not points or len(points) < 2:
@@ -464,39 +652,25 @@ class PriceChart(QChartView):
             s.setName(label)
             s.setPen(QPen(QColor(color), width))
             for day, v in points:
-                ts = int(_dt.datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=_dt.timezone.utc).timestamp() * 1000)
-                s.append(ts, v)
+                s.append(_ts(day), v)
                 all_vals.append(v)
             ch.addSeries(s)
 
-        if ma:
-            _line(ma, "Moving average (5d)", GOLD_TEXT, 2.0)
-        if bollinger:
-            upper, lower = bollinger
+        if self._ma_on and self._ma:
+            _line(self._ma, "Moving average (5d)", GOLD_TEXT, 2.0)
+        if self._boll_on and self._bollinger:
+            upper, lower = self._bollinger
             _line(upper, "Bollinger upper", MUTED, 1.2)
             _line(lower, "Bollinger lower", MUTED, 1.2)
 
-        ax = QDateTimeAxis()
-        ax.setFormat("dd MMM")
-        ax.setLabelsColor(QColor(MUTED))
-        ax.setLabelsFont(self._small_font())
-        ax.setGridLineColor(QColor("#ddd5c2"))
-        ax.setRange(QDateTime.fromMSecsSinceEpoch(min(all_ts)), QDateTime.fromMSecsSinceEpoch(max(all_ts)))
-        ay = QValueAxis()
-        lo, hi = min(all_vals), max(all_vals)
-        pad = (hi - lo) * 0.12 or max(0.05, hi * 0.1)
-        ay.setRange(max(0.0, lo - pad), hi + pad)
-        ay.setLabelFormat("%.2f")
-        ay.setLabelsColor(QColor(MUTED))
-        ay.setLabelsFont(self._small_font())
-        ay.setGridLineColor(QColor("#ddd5c2"))
-        ch.addAxis(ax, Qt.AlignBottom)
-        ch.addAxis(ay, Qt.AlignLeft)
-        for s in ch.series():
-            s.attachAxis(ax)
-            s.attachAxis(ay)
-        self.setChart(ch)
-
+        self._axes(ch, all_ts, all_vals)
+        self._view.setChart(ch)
+        self._clear_legend()
+        self._legend_row(GOLD, "Daily close")
+        if self._ma:
+            self._legend_row(GOLD_TEXT, "Moving average (5d)", checkable="ma")
+        if self._bollinger:
+            self._legend_row(MUTED, "Bollinger bands", checkable="boll")
 
 def app_icon() -> QIcon:
     pm = QPixmap(64, 64)
@@ -638,11 +812,17 @@ class TreemapView(QWidget):
             btn.setGeometry(0, 0, 0, 0)
         self._relayout()
 
-    @staticmethod
-    def _style_tile(btn: _TreemapTileButton, font_px: int) -> None:
-        # Font size goes in the stylesheet: the app theme sets a
-        # global 14px font that overrides setFont(), which stopped
-        # small tiles shrinking their text to fit.
+    def _style_tile(self, btn: _TreemapTileButton, font_px: int) -> None:
+        # Font size goes in the stylesheet and in the button's own font:
+        # the app theme sets a global 15px font that overrides setFont()
+        # for rendering, so the stylesheet carries the visible size — but
+        # fontMetrics() (which the line gate and the smoke audit use)
+        # reads the widget font, not the stylesheet. Without setFont the
+        # gate measured 15px Spectral lines (~21px) for text actually
+        # drawn at 13px (~17px) and dropped the price line from tiles
+        # that had room for it. Both are set to the same size so the
+        # measure and the render agree.
+        btn.setFont(self._sized_font(font_px))
         btn.setStyleSheet(
             f"QToolButton {{ background-color: {getattr(btn, 'tile_color', '#3a3835')}; "
             f"color: #fffdf7; border: none; border-radius: 2px; padding: 3px; "
@@ -722,32 +902,33 @@ class TreemapView(QWidget):
             pct = "no data" if tile.change_7d is None else f"{tile.change_7d:+.1f}%"
             lines = [name, price, pct]
         # Line counts are gated on the button's own measured font
-        # heights, not guesses: a tile shows only as many lines as fit
-        # inside it with the icon and padding. The gate uses the
-        # button's fontMetrics, the same measure the smoke audit uses
-        # (lines * height + 8 for padding): the stylesheet font-size
-        # does not change fontMetrics, so sizing by the styled size
-        # let a 59px tile show 3 lines that need 62px.
-        fm = btn.fontMetrics()
-        if w >= 104 and text_h >= 3 * fm.height() + 8:
-            self._style_tile(btn, 13)
-            shown = [QFontMetrics(self._sized_font(13)).elidedText(lines[0], Qt.ElideRight, max(10, w - 8)),
-                     lines[1], lines[2]]
-            btn.setText("\n".join(shown))
-            return
-        if w >= 72 and text_h >= 3 * fm.height() + 8:
+        # heights, after styling: the button renders in Spectral (the
+        # theme family, inherited through its parent), whose lines are
+        # taller than the default sans at the same pixel size (11px
+        # Spectral is 17px a line, 13px is 20px). Gating on a fresh
+        # family-less QFont measured the sans heights and let a 53px
+        # tile show 3 lines that need 59px. So each size is applied
+        # first and then measured; the smoke audit measures the same
+        # button font, so gate and audit agree.
+        for px, min_w in ((13, 104), (11, 72)):
+            if w < min_w:
+                continue
+            self._style_tile(btn, px)
+            fm = btn.fontMetrics()
+            if text_h >= 3 * fm.height() + 8:
+                shown = [fm.elidedText(lines[0], Qt.ElideRight, max(10, w - 8)),
+                         lines[1], lines[2]]
+                btn.setText("\n".join(shown))
+                return
+        if w >= 58:
             self._style_tile(btn, 11)
-            shown = [QFontMetrics(self._sized_font(11)).elidedText(lines[0], Qt.ElideRight, max(10, w - 8)),
-                     lines[1], lines[2]]
-            btn.setText("\n".join(shown))
-            return
-        if w >= 58 and text_h >= 2 * fm.height() + 8:
-            self._style_tile(btn, 11)
-            second = lines[2] if pct is not None else lines[1]
-            btn.setText(f"{QFontMetrics(self._sized_font(11)).elidedText(name, Qt.ElideRight, max(10, w - 8))}\n{second}")
-            return
+            fm = btn.fontMetrics()
+            if text_h >= 2 * fm.height() + 8:
+                second = lines[2] if pct is not None else lines[1]
+                btn.setText(f"{fm.elidedText(name, Qt.ElideRight, max(10, w - 8))}\n{second}")
+                return
         self._style_tile(btn, 10)
-        fm = QFontMetrics(self._sized_font(10))
+        fm = btn.fontMetrics()
         btn.setText(fm.elidedText(name, Qt.ElideRight, max(10, w - 8)))
 
     @staticmethod

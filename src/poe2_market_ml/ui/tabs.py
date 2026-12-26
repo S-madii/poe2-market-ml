@@ -28,12 +28,12 @@ from poe2_market_ml.ui.widgets import (
 )
 
 
-def card(parent_layout=None, margins=(16, 14, 16, 14)) -> tuple[QFrame, QVBoxLayout]:
+def card(parent_layout=None, margins=(22, 22, 22, 22)) -> tuple[QFrame, QVBoxLayout]:
     f = QFrame()
     f.setObjectName("Card")
     lay = QVBoxLayout(f)
     lay.setContentsMargins(*margins)
-    lay.setSpacing(10)
+    lay.setSpacing(12)
     if parent_layout is not None:
         parent_layout.addWidget(f)
     return f, lay
