@@ -72,6 +72,41 @@ class PriceCheckTests(unittest.TestCase):
         self.assertIn("+50 to maximum Life", res.modifiers)
         self.assertNotIn("Item Level: 55", res.modifiers)
 
+    def test_unique_falls_back_to_scout_price(self):
+        # 0.9.0: uniques never trade on the exchange, so a pasted unique
+        # gets its poe2scout cross-check price — labelled as such, never
+        # as an exchange price. Polcirkeln at 0.0633 Chaos is 0.0044 Ex
+        # at 1 Chaos = 0.069 Ex.
+        unique_text = (
+            "Item Class: Rings\nRarity: Unique\nPolcirkeln\nSapphire Ring\n--------\n"
+            "Ring Level: 1\n--------\n+30% to Cold Resistance\n--------\nItem Level: 55\n"
+        )
+        parsed = parse_item_text(unique_text)
+        self.assertIsNotNone(parsed)
+        items = [_item("chaos", "Chaos Orb", "Currency", 13.0)]
+        res = check_price(parsed, items, {"Polcirkeln": 0.0044})
+        self.assertIsNone(res.item)
+        self.assertEqual(res.confidence, "none")
+        self.assertAlmostEqual(res.scout_price_ex, 0.0044)
+        self.assertIn("poe2scout", res.confidence_note)
+
+    def test_unique_without_scout_price_stays_unpriced(self):
+        unique_text = (
+            "Item Class: Rings\nRarity: Unique\nPolcirkeln\nSapphire Ring\n--------\n"
+            "Item Level: 55\n"
+        )
+        parsed = parse_item_text(unique_text)
+        res = check_price(parsed, [_item("chaos", "Chaos Orb", "Currency", 13.0)])
+        self.assertIsNone(res.item)
+        self.assertIsNone(res.scout_price_ex)
+        self.assertIn("Gear has no Currency Exchange price", res.confidence_note)
+
+    def test_rare_does_not_use_scout_price(self):
+        parsed = parse_item_text(GEAR_TEXT)
+        res = check_price(parsed, [_item("chaos", "Chaos Orb", "Currency", 13.0)],
+                          {"Doom Carapace": 5.0})
+        self.assertIsNone(res.scout_price_ex)
+
     def test_fuzzy_match_says_so(self):
         parsed = parse_item_text(CHAOS_TEXT.replace("Chaos Orb", "Chao Orb"))
         items = [_item("chaos", "Chaos Orb", "Currency", 13.0)]

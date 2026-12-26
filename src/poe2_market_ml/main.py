@@ -89,6 +89,7 @@ from poe2_market_ml.domain.ml_engine import (
     SPIKE_THRESHOLD, PriceForecaster, Recommendation, goal_in_exalts, liquidity_score, rank_for_stage,
 )
 from poe2_market_ml.domain.planner import GOLD_FEE_NOTE, Flip, SellStep, check_watchlist, compute_net_worth, find_flips, plan_sales
+from poe2_market_ml.domain.chains import evaluate_user_loop, find_chains
 from poe2_market_ml.domain.pricecheck import check_price, exchange_ratios, search_maps
 from poe2_market_ml.domain.xp_tracker import XpEntry, validate_entry, xp_summary
 from poe2_market_ml.platform.clipboard_watch import parse_item_text
@@ -883,6 +884,32 @@ class MainWindow(QMainWindow):
         m.addLayout(grid)
         lay.addWidget(movers)
 
+        # 0.9.0: Hot items — the volume-spike data the model already
+        # computes (today's volume / the item's median daily volume),
+        # surfaced as a list instead of hiding in the diagnostics: the
+        # spike multiple, the 24h direction, and whether the forecast
+        # was halved for it. Only real volume data, top 5 by spike.
+        hot, h = card(margins=(16, 10, 16, 10))
+        h.addWidget(section("Hot — trading at ≥2× usual volume"))
+        self.hot_empty = subtle("No item is trading at 2× its usual volume right now.")
+        h.addWidget(self.hot_empty)
+        self.hot_rows: list[tuple[QWidget, QLabel, QLabel]] = []
+        for _ in range(5):
+            cell = QWidget()
+            cell_lay = QHBoxLayout(cell)
+            cell_lay.setContentsMargins(0, 0, 0, 0)
+            cell_lay.setSpacing(6)
+            icon = QLabel()
+            icon.setFixedSize(24, 24)
+            text = QLabel("—")
+            text.setObjectName("Small")
+            text.setWordWrap(True)
+            cell_lay.addWidget(icon)
+            cell_lay.addWidget(text, stretch=1)
+            h.addWidget(cell)
+            self.hot_rows.append((cell, icon, text))
+        lay.addWidget(hot)
+
         self.adv_cat.currentTextChanged.connect(self._on_adv_filter_changed)
         self.adv_search.textChanged.connect(self._on_adv_filter_changed)
         self.adv_liquid.toggled.connect(self._on_adv_filter_changed)
@@ -1040,8 +1067,20 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ flips
     def _build_flips_tab(self) -> QWidget:
+        # 0.9.0: the tab scrolls now — the chains card below the recipes
+        # table needs ~600px, and at 1000x600 the plain layout would
+        # have squeezed the recipes table to nothing. Same pattern as
+        # the stash tab: the table keeps a minimum height and the tab
+        # scrolls.
         w = QWidget()
-        lay = QVBoxLayout(w)
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        body = QWidget()
+        lay = QVBoxLayout(body)
         lay.setContentsMargins(10, 10, 10, 10)
         bar = QHBoxLayout()
         bar.addWidget(subtle(
@@ -1075,6 +1114,7 @@ class MainWindow(QMainWindow):
         self.flip_view, _ = make_view(self.flip_model, badge_cols=(11,), stretch_col=2,
                                       fixed_widths={7: 64, 8: 112, 9: 76, 10: 82},
                                       settings=self.settings, widths_key="flip")
+        self.flip_view.setMinimumHeight(300)
         self.flip_view.setColumnWidth(11, 190)
         set_empty_hint(self.flip_view, "No profitable conversions right now.")
         lay.addWidget(self.flip_view, stretch=1)
@@ -1086,6 +1126,83 @@ class MainWindow(QMainWindow):
         exp_row.addWidget(b_exp)
         exp_row.addStretch()
         lay.addLayout(exp_row)
+
+        # 0.9.0: Currency chains — multi-hop loops. The live table prices
+        # every 2–4 hop loop over the liquid currencies at poe.ninja
+        # mid-prices; the tester prices a loop at rates the user read
+        # in the exchange window. See domain/chains.py for why a loop
+        # priced at mids can never show a profit.
+        chains, cl = card()
+        cl.addWidget(section("Currency chains — multi-hop loops"))
+        cl.addWidget(subtle(
+            "Live rates are poe.ninja mid-prices. A loop priced at mids always closes at zero — "
+            "the exchange spread decides whether a loop really pays, so check each leg in the "
+            "exchange window before trading. Gold fees are estimates, shown not deducted."))
+        self.chain_verdict = subtle("")
+        cl.addWidget(self.chain_verdict)
+        self.chain_model = RowModel([
+            Col("loop", "Loop"),
+            Col("inn", "In"),
+            Col("out", "Out"),
+            Col("gross", "Gross", "num", lambda v: f"{v:+.1f}%",
+                lambda v: GREEN if v > 0 else None),
+            Col("gold", "~Gold", "num", lambda v: f"{v:,}"),
+            Col("verdict", "Verdict", "text", None,
+                lambda v: GREEN if v == "Pays" else RED),
+        ])
+        self.chain_view, _ = make_view(self.chain_model, stretch_col=0,
+                                       settings=self.settings, widths_key="chain",
+                                       fit_headers=True)
+        self.chain_view.setMinimumHeight(310)
+        set_empty_hint(self.chain_view, "No liquid currency loops to evaluate.")
+        cl.addWidget(self.chain_view)
+        cl.addWidget(section("Test a loop with rates you read in-game"))
+        cl.addWidget(subtle(
+            "Enter what the exchange window shows for each leg, as units of the target you get "
+            "for 1 unit of the source (16 Ex per 1 Chaos, 1.9 Regal per 1 Ex, 0.056 Chaos per "
+            "1 Regal at 18 Regal per Chaos). The loop is priced at your rates, not at mids."))
+        form = QGridLayout()
+        form.setHorizontalSpacing(8)
+        form.setVerticalSpacing(8)
+        form.addWidget(subtle("Start", wrap=False), 0, 0)
+        self.chain_start = QComboBox()
+        self.chain_start.currentTextChanged.connect(self._update_chain_labels)
+        form.addWidget(self.chain_start, 0, 1)
+        form.addWidget(subtle("Amount", wrap=False), 0, 2)
+        self.chain_amount = QDoubleSpinBox()
+        self.chain_amount.setRange(0.01, 1000000)
+        self.chain_amount.setValue(1.0)
+        self.chain_amount.setDecimals(2)
+        form.addWidget(self.chain_amount, 0, 3)
+        self.chain_hops: list[QComboBox] = []
+        self.chain_rates: list[QDoubleSpinBox] = []
+        self.chain_units: list[QLabel] = []
+        for i, default_rate in enumerate((16.0, 1.9, 1.0 / 18.0)):
+            hop = QComboBox()
+            hop.currentTextChanged.connect(self._update_chain_labels)
+            rate = QDoubleSpinBox()
+            rate.setRange(0.0001, 100000)
+            rate.setDecimals(4)
+            rate.setValue(default_rate)
+            unit = QLabel("")
+            self.chain_hops.append(hop)
+            self.chain_rates.append(rate)
+            self.chain_units.append(unit)
+            form.addWidget(subtle(f"Hop {i + 1} →", wrap=False), i + 1, 0)
+            form.addWidget(hop, i + 1, 1)
+            form.addWidget(rate, i + 1, 2)
+            form.addWidget(unit, i + 1, 3)
+        form.addWidget(subtle("Hop 3 returns to the start currency.", wrap=False), 4, 0, 1, 4)
+        cl.addLayout(form)
+        b_eval = QPushButton("Evaluate loop")
+        b_eval.clicked.connect(self._evaluate_chain_form)
+        cl.addWidget(b_eval)
+        self.chain_test_result = subtle("")
+        cl.addWidget(self.chain_test_result)
+        lay.addWidget(chains)
+
+        scroll.setWidget(body)
+        outer.addWidget(scroll)
         return w
 
     # -------------------------------------------------------------- watchlist
@@ -1528,7 +1645,8 @@ class MainWindow(QMainWindow):
         ], self.icons)
         self.pc_hist_rows: list[dict] = []
         v, _ = make_view(self.pc_hist_model, sortable=False,
-                      settings=self.settings, widths_key="pc_hist")
+                      settings=self.settings, widths_key="pc_hist",
+                      max_widths={0: 90, 2: 60, 3: 120, 4: 120}, fit_headers=True)
         set_empty_hint(v, "Items you Ctrl+C in-game show up here.")
         # Inside the tab's scroll area a table takes its minimum height
         # and scrolls internally; without one it collapses to a sliver.
@@ -1550,13 +1668,25 @@ class MainWindow(QMainWindow):
         e.addWidget(self.ex_anchors)
         self.ex_model = RowModel([
             Col("name", "Currency", "name"),
-            Col("chaos", "Chaos each", "num", fmt_ex),
-            Col("ex", "Ex each", "num", fmt_ex),
-            Col("div", "Divine each", "num", fmt_ex),
-            Col("vol", "24h volume (Div)", "num", fmt_ex),
+            Col("chaos", "Chaos", "num", fmt_ex,
+                tooltip="Chaos Orbs for one unit of this currency"),
+            Col("ex", "Ex", "num", fmt_ex,
+                tooltip="Exalted Orbs for one unit of this currency"),
+            Col("div", "Div", "num", fmt_ex,
+                tooltip="Divine Orbs for one unit of this currency"),
+            Col("vol", "Vol (Div)", "num", fmt_ex,
+                tooltip="24h traded volume in Divine Orbs"),
         ], self.icons)
-        ev, _ = make_view(self.ex_model, sortable=False,
-                       settings=self.settings, widths_key="exchange")
+        # 0.9.0: Currency is the stretch column, like Item everywhere
+        # else. The headers used to spell out "Chaos each" / "Divine
+        # each" / "24h volume (Div)" — 78–110px each — and with Chaos
+        # each as the stretch column the fitted widths left it 25px at
+        # 1000x600. The terse headers match the Advisor's "Vol (Div)"
+        # and the subtitle above already says what one unit costs; the
+        # full meaning lives in the tooltips.
+        ev, _ = make_view(self.ex_model, stretch_col=0, sortable=False,
+                       settings=self.settings, widths_key="exchange",
+                       max_widths={1: 120, 2: 100, 3: 110, 4: 140}, fit_headers=True)
         set_empty_hint(ev, "Load prices to see exchange ratios.")
         ev.setMinimumHeight(220)
         e.addWidget(ev, stretch=1)
@@ -3437,7 +3567,7 @@ class MainWindow(QMainWindow):
             tip = f"{it.category} · {rec.farm_line}\n{rec.where}"
             if rec.keep_note:
                 tip += f"\nKEEP — {rec.keep_note}"
-            rows.append({
+            row: dict = {
                 "rank": i, "name": it.name, "category": it.category, "action": rec.action,
                 "ex": it.exalt_value, "chaos": it.chaos_value, "spark": it.sparkline, "_spark_sort": it.total_change_7d,
                 "chg": display_change_7d(it.name, it.total_change_7d), "fc": rec.forecast_pct, "liq": rec.liquidity, "units": rec.units_for_goal,
@@ -3446,7 +3576,16 @@ class MainWindow(QMainWindow):
                 # 0.4.0: the tooltip explains the rank in one line
                 # (value × liquidity × drop realism) and says where it drops.
                 "_tip": tip,
-            })
+            }
+            # 0.9.0: the Fcst cell carries its own tooltip with the 80%
+            # range (same condition as the detail panel: active model,
+            # item not patch-flagged). The RowModel shows a _tip_<key>
+            # value for that column instead of the row tip.
+            if self.forecaster.report.forecasts_active and not self.forecaster.is_patch_flagged(it.item_id):
+                lo, hi = self.forecaster.forecast_interval_pct(it.item_id)
+                row["_tip_fc"] = (f"Forecast {rec.forecast_pct:+.1f}% — 80% range "
+                                  f"{lo:+.1f}% to {hi:+.1f}% (from walk-forward misses)")
+            rows.append(row)
         # 0.4.0 smoothness: a refresh used to reset the whole model, so
         # the table jumped to the top and lost the selection on every
         # load. When the item set is unchanged, update in place; otherwise
@@ -3501,6 +3640,32 @@ class MainWindow(QMainWindow):
                 self.movers_trend.setText(f"{hidden} thinly traded entries hidden")
             else:
                 self.movers_trend.setText("No liquid movers yet — not enough history.")
+        self._refresh_hot()
+
+    def _refresh_hot(self) -> None:
+        """Hot items: trading at >= 2x their usual volume (the spike
+        ratio the model already computes in forecaster.volume_spike).
+        Top 5 by spike multiple, with the 24h direction and whether
+        the forecast was halved for the spike. Runs with the movers,
+        so it refreshes on load and again when training lands."""
+        if not self.market or not hasattr(self, "hot_rows"):
+            return
+        by_id = self.market.by_id
+        hot = sorted(
+            ((ratio, by_id[iid]) for iid, ratio in self.forecaster.volume_spike.items()
+             if ratio >= SPIKE_THRESHOLD and iid in by_id),
+            key=lambda t: t[0], reverse=True)[:5]
+        self.hot_empty.setVisible(not hot)
+        for i, (cell, icon, text) in enumerate(self.hot_rows):
+            cell.setVisible(i < len(hot))
+            if i >= len(hot):
+                continue
+            ratio, it = hot[i]
+            chg = change_24h(it.sparkline)
+            chg_txt = f" ({chg:+.1f}% in 24h)" if chg is not None else ""
+            halved = " · forecast halved" if self.forecaster.report.forecasts_active else ""
+            text.setText(f"{it.name} — {ratio:.1f}× usual volume{chg_txt}{halved}")
+            self._set_icon_label(icon, it)
 
     def _advisor_hint_text(self) -> str:
         useful = self.forecaster.report.useful
@@ -3569,9 +3734,18 @@ class MainWindow(QMainWindow):
         spike = self.forecaster.volume_spike.get(it.item_id, 1.0)
         if spike >= SPIKE_THRESHOLD:
             note += f" — volume {spike:.1f}× its usual level, forecast halved"
+        # 0.9.0: the 80% range from walk-forward residuals (PR #30
+        # computed it, nothing showed it). Only when the forecast is
+        # actually driving anything: an active model and an item the
+        # patch watch did not flag. Info-only forecasts get no range —
+        # a range around a number nobody should act on reads as a
+        # prediction.
+        if self.forecaster.report.forecasts_active and not self.forecaster.is_patch_flagged(it.item_id):
+            lo, hi = self.forecaster.forecast_interval_pct(it.item_id)
+            note += f" · 80% range {lo:+.1f}% to {hi:+.1f}%"
         f["Forecast 24h"].setText(f"<span style='color:{fc_color}'>{rec.forecast_pct:+.1f}%</span>{note}")
         f["7 days"].setText(f"<span style='color:{ch_color}'>{chg7:+.1f}%</span>")
-        # 0.6.0: poe2scout cross-check (currency only in this release).
+        # 0.6.0: poe2scout cross-check (currency + uniques since 0.9.0).
         # poe.ninja stays the price used everywhere; this line only shows
         # what the second source says, or that it has no price for the item.
         if it.name in self.scout_prices:
@@ -3582,8 +3756,6 @@ class MainWindow(QMainWindow):
             f["poe2scout"].setText("unavailable — poe.ninja is the price used")
         elif self._scout_worker is not None and self._scout_worker.isRunning():
             f["poe2scout"].setText("loading…")
-        elif it.category != "Currency":
-            f["poe2scout"].setText("no price — currency only in this release")
         else:
             f["poe2scout"].setText("no price for this item")
         f["Sell for goal"].setText(f"{rec.units_for_goal:.1f}× to reach {self._goal_ex():.0f} Ex")
@@ -3918,6 +4090,7 @@ class MainWindow(QMainWindow):
             f"No flips clear your thresholds (profit ≥ {mn_profit:g} Ex, spread ≥ {mn_roi:g}%, "
             f"liquidity ≥ {mn_liq:g}, volume ≥ {mn_vol:g} Divine/day). "
             "Lower a threshold in Settings to see more.")
+        self._refresh_chains()
 
     def _set_flip_rows(self, rows: list[dict]) -> None:
         """Set flip rows, preserving scroll position (see RowModel.update_rows)."""
@@ -3927,6 +4100,144 @@ class MainWindow(QMainWindow):
             self.flip_model.set_rows(rows)
         if bar is not None:
             bar.setValue(pos)
+
+    # ------------------------------------------------------------- chains
+    # The tester defaults to the user's loop: Chaos -> Exalted ->
+    # Regal -> Chaos. Every currency in the exchange data is offered
+    # in the tester combos, so any loop the user wants to test is
+    # selectable — no currency is ever left out because it ranks low
+    # on volume. The defaults are only the starting selection.
+    DEFAULT_CHAIN_LOOP = ("Chaos Orb", "Exalted Orb", "Regal Orb")
+
+    def _chain_currencies(self) -> list[MarketItem]:
+        """Currencies for the chain tester combos: every currency in
+        the exchange data, sorted by daily volume, so any loop is
+        testable. No volume cutoff and no special-cased names — the
+        live chain search bounds itself to liquid currencies, but the
+        tester must let the user pick any currency at all."""
+        if not self.market:
+            return []
+        curs = [it for it in self.market.items if it.category == "Currency"]
+        curs.sort(key=lambda it: it.volume_divine, reverse=True)
+        return curs
+
+    def _fill_chain_combos(self) -> None:
+        """Rebuild the tester combos from live prices, keeping the
+        user's picks by item id (and the user's loop as the default:
+        Chaos -> Exalted -> Regal -> Chaos)."""
+        curs = self._chain_currencies()
+        if not curs:
+            return
+        defaults = list(self.DEFAULT_CHAIN_LOOP)
+        combos = [self.chain_start] + self.chain_hops
+        for combo, default in zip(combos, defaults):
+            current = combo.currentData()
+            combo.blockSignals(True)
+            combo.clear()
+            for it in curs:
+                combo.addItem(it.name, it.item_id)
+            if current and any(it.item_id == current for it in curs):
+                combo.setCurrentIndex(combo.findData(current))
+            else:
+                idx = combo.findText(default)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+                else:
+                    # _chain_currencies guarantees the defaults are in
+                    # the list; if one is ever missing, say so in the
+                    # log instead of silently leaving the first item.
+                    log.warning("chain tester: default currency %r not in combo list", default)
+            combo.blockSignals(False)
+        # Hop 3 always returns to the start currency, so it is not a
+        # choice: show the start currency and disable the combo. The
+        # zip above only covers three combos, and without this the
+        # third hop combo stayed empty after clear(), looking unset.
+        hop3 = self.chain_hops[2]
+        hop3.blockSignals(True)
+        hop3.clear()
+        for it in curs:
+            hop3.addItem(it.name, it.item_id)
+        idx = hop3.findData(self.chain_start.currentData())
+        if idx >= 0:
+            hop3.setCurrentIndex(idx)
+        hop3.blockSignals(False)
+        hop3.setEnabled(False)
+        hop3.setToolTip("Hop 3 always returns to the start currency.")
+        self._update_chain_labels()
+
+    def _update_chain_labels(self, *_args) -> None:
+        """Unit labels for the tester rates: "Exalted Orb per 1 Chaos
+        Orb" — the rate is get-per-give, so the label has to name both
+        sides or the number is meaningless."""
+        if not hasattr(self, "chain_hops"):
+            return
+        sources = [self.chain_start.currentText(),
+                   self.chain_hops[0].currentText(),
+                   self.chain_hops[1].currentText()]
+        targets = [self.chain_hops[0].currentText(),
+                   self.chain_hops[1].currentText(),
+                   self.chain_start.currentText()]
+        for label, src, tgt in zip(self.chain_units, sources, targets):
+            label.setText(f"{tgt} per 1 {src}" if src and tgt else "")
+        # The disabled Hop 3 combo follows the start currency.
+        hop3 = self.chain_hops[2]
+        if hop3.currentData() != self.chain_start.currentData():
+            hop3.blockSignals(True)
+            idx = hop3.findData(self.chain_start.currentData())
+            if idx >= 0:
+                hop3.setCurrentIndex(idx)
+            hop3.blockSignals(False)
+
+    def _refresh_chains(self) -> None:
+        """Live chain table + the verdict line for the user's loop, at
+        poe.ninja mid-prices. Runs with the recipes refresh."""
+        if not self.market or not hasattr(self, "chain_model"):
+            return
+        self._fill_chain_combos()
+        chains = find_chains(self.market.items)
+        rows = []
+        for c in chains[:5]:
+            tip = f"{c.loop_text}\n{c.verdict}"
+            if c.limiting_leg:
+                tip += f"\nLimited by {c.limiting_leg}"
+            rows.append({"loop": c.loop_text,
+                         "inn": f"{c.start_amount:g} {c.start_name}",
+                         "out": f"{c.end_amount:.2f} {c.start_name}",
+                         "gross": c.gross_pct, "gold": c.est_gold_fee,
+                         "verdict": "Pays" if c.profitable else "Loses",
+                         "_tip": tip})
+        if not self.chain_model.update_rows(rows, key="loop"):
+            self.chain_model.set_rows(rows)
+        if chains:
+            self.chain_verdict.setText(
+                f"Best loop at live mid-prices: {chains[0].loop_text} — {chains[0].verdict}. "
+                "Mid-price loops always close at zero; only beating the mid on a leg can make one pay.")
+        else:
+            self.chain_verdict.setText("No liquid currency loops to evaluate right now.")
+
+    def _evaluate_chain_form(self) -> None:
+        """Price the loop the user entered, at their rates."""
+        if not self.market:
+            return
+        by_id = self.market.by_id
+        start_id = self.chain_start.currentData()
+        targets = [self.chain_hops[0].currentData(),
+                   self.chain_hops[1].currentData(), start_id]
+        rates = [r.value() for r in self.chain_rates]
+        chain = evaluate_user_loop(by_id, start_id, targets, rates, self.chain_amount.value())
+        if chain is None:
+            self.chain_test_result.setText(
+                "That is not a loop — pick three different currencies that return to the start, "
+                "with a rate above 0 for each leg.")
+            return
+        limit = ""
+        if chain.max_start_amount is not None:
+            limit = (f" · biggest size the volumes support: {chain.max_start_amount:,.0f} "
+                     f"{chain.start_name} (limited by {chain.limiting_leg})")
+        self.chain_test_result.setText(
+            f"{chain.loop_text}: {chain.start_amount:g} {chain.start_name} → "
+            f"{chain.end_amount:.2f} {chain.start_name} ({chain.gross_pct:+.1f}%) · "
+            f"~{chain.est_gold_fee:,} gold in fees{limit} — {chain.verdict}")
 
     # -------------------------------------------------------------- watchlist
     def _on_watch_kind_changed(self, kind: str) -> None:
@@ -4079,14 +4390,20 @@ class MainWindow(QMainWindow):
             return
         # 0.5.3: check_price() is the honest verdict — exact match, close
         # match only (the price may be for a different item), or no
-        # exchange price at all (gear, maps, Waystones).
-        res = check_price(parsed, self.market.items)
+        # exchange price at all (gear, maps, Waystones). 0.9.0: a Unique
+        # with no exchange price also gets its poe2scout cross-check
+        # price when one is known — shown as a cross-check, never as
+        # an exchange price, and never added to the stash value.
+        res = check_price(parsed, self.market.items, self.scout_prices)
         it = res.item
         self.last_parsed_item = it
         qty = parsed.stack_size
         if not it:
             self.pc_name.setText(parsed.lookup_names[0])
-            self.pc_price.setText("No exchange price")
+            if res.scout_price_ex is not None:
+                self.pc_price.setText(f"{fmt_ex(res.scout_price_ex)} Ex (poe2scout)")
+            else:
+                self.pc_price.setText("No exchange price")
             self.pc_icon.clear()
             self.pc_icon.hide()
             self.pc_details.setText(

@@ -5,7 +5,10 @@ overview only: currency, uncut gems, runes, soul cores, essences, omens,
 fragments and similar stackable items. It has no prices for gear, and no
 prices for maps or Waystones — those trade on the official trade site,
 not the Currency Exchange. Nothing here invents a price: when an item
-has no exchange price, the result says so plainly.
+has no exchange price, the result says so plainly. The one exception
+is a pasted Unique: uniques never trade on the exchange, so when a
+poe2scout uniques price is supplied it is shown as a cross-check
+(never as an exchange price, never feeding the stash value).
 """
 from __future__ import annotations
 
@@ -76,14 +79,24 @@ class PriceCheckResult:
     confidence_note: str
     modifiers: list[str]
     is_map: bool
+    # 0.9.0: poe2scout cross-check price in Ex for a unique with no
+    # exchange price. None when there is no scout price either. The
+    # scout price is never a poe.ninja price and never feeds the stash
+    # value — it is shown as a cross-check only.
+    scout_price_ex: float | None = None
 
 
-def check_price(parsed: ParsedItem | None, items: list[MarketItem]) -> PriceCheckResult:
+def check_price(parsed: ParsedItem | None, items: list[MarketItem],
+                scout_prices: dict[str, float] | None = None) -> PriceCheckResult:
     """Value a parsed item against live exchange prices, honestly.
 
     Exact: the matched name is one of the names from the item text.
     Fuzzy: only a close name match was found — the price may be for a
     different item, and the note says so. None: no exchange price.
+    Uniques are never in the exchange data, so a Unique with no market
+    match falls back to the poe2scout uniques cross-check when one is
+    supplied: the scout price is returned in scout_price_ex, clearly
+    labelled as a cross-check, never as an exchange price.
     """
     if parsed is None:
         return PriceCheckResult(None, "none", "That text does not look like a PoE item.", [], False)
@@ -95,6 +108,15 @@ def check_price(parsed: ParsedItem | None, items: list[MarketItem]) -> PriceChec
         if is_map:
             return PriceCheckResult(None, "none", MAP_NOTE, modifiers, True)
         if parsed.rarity in GEAR_RARITIES:
+            if parsed.rarity == "Unique" and scout_prices:
+                for name in parsed.lookup_names:
+                    if name in scout_prices:
+                        return PriceCheckResult(
+                            None, "none",
+                            "No Currency Exchange price — uniques do not trade "
+                            "there. The poe2scout price below is a cross-check "
+                            "only, not a poe.ninja price.",
+                            modifiers, False, scout_price_ex=scout_prices[name])
             return PriceCheckResult(None, "none", GEAR_NOTE, modifiers, False)
         return PriceCheckResult(
             None, "none",
