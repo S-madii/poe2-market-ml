@@ -89,7 +89,7 @@ from poe2_market_ml.domain.ml_engine import (
     SPIKE_THRESHOLD, PriceForecaster, Recommendation, goal_in_exalts, liquidity_score, rank_for_stage,
 )
 from poe2_market_ml.domain.planner import GOLD_FEE_NOTE, Flip, SellStep, check_watchlist, compute_net_worth, find_flips, plan_sales
-from poe2_market_ml.domain.chains import evaluate_user_loop, find_chains
+from poe2_market_ml.domain.chains import diversify_chains, evaluate_user_loop, find_chains
 from poe2_market_ml.domain.pricecheck import check_price, exchange_ratios, search_maps
 from poe2_market_ml.domain.xp_tracker import XpEntry, validate_entry, xp_summary
 from poe2_market_ml.platform.clipboard_watch import parse_item_text
@@ -684,7 +684,8 @@ class MainWindow(QMainWindow):
             Col("ex", "Ex", "num", fmt_ex),
             Col("chaos", "Ch", "num", fmt_ex),
             Col("spark", "7d", "spark"),
-            Col("chg", "7d %", "num", fmt_pct, pct_color),
+            Col("chg", "7d%", "num", fmt_pct, pct_color,
+                tooltip="Price change over the last 7 days"),
             # "Fcst", not "24h": this column is the ML forecast of the
             # next-day change, info only. It reads 0.0% while the model
             # has not beaten the flat baseline — that is the forecast
@@ -697,7 +698,7 @@ class MainWindow(QMainWindow):
             # indices (Signal is 2, 7d % / Fcst are 6 / 7) do not move.
             Col("keep", "Keep", "badge",
                 tooltip="KEEP = worth keeping for crafting/trading, sell only the surplus. Advice only — it does not change the ranking or the sell plan"),
-            Col("vol", "Vol (Div)", "num", lambda v: f"{v:,.0f}",
+            Col("vol", "Vol", "num", lambda v: f"{v:,.0f}",
                 tooltip="24h traded volume, in Divine Orbs"),
         ], self.icons)
         # Fixed widths for every compact column (0.3.2): ResizeToContents
@@ -706,8 +707,15 @@ class MainWindow(QMainWindow):
         # ordinary window widths. Fixed caps leave the rest to Item.
         # Columns: 0 # / 1 Item (stretch) / 2 Signal / 3 Ex / 4 Ch /
         # 5 7d spark / 6 7d % / 7 24h / 8 Liq / 9 Goal / 10 Keep.
-        # Fixed total ≈ 658px, so Item gets ~270px at 1280px window
-        # width and ~430px at 1600px.
+        # 0.9.1: the fit is header-aware now (fit_headers), so a width
+        # saved from an earlier narrow layout can no longer freeze a
+        # clipped header — the fit widens it to its header on the next
+        # refresh. The header-aware fit costs ~140px against the
+        # content-only widths, so the stretch floor (stretch_floor)
+        # keeps Item at its widest name instead of crushing it, and
+        # the table scrolls horizontally at 1000x600 with the detail
+        # panel open rather than squeezing the columns. "Vol (Div)" is
+        # shortened to "Vol" (tooltip carries the unit) to save ~40px.
         # 0.3.3: 7d % / 24h widened from 68px — "+1106.0%" truncated to
         # "+1106...." at 68px even though fmt_pct now drops the decimal
         # for |v| >= 100 ("+1106%").
@@ -719,7 +727,8 @@ class MainWindow(QMainWindow):
         self.adv_view, self.adv_proxy = make_view(
             self.adv_model, spark_cols=(5,), badge_cols=(2, 10), rank_col=0,
             fixed_widths={0: 32, 2: 78, 3: 52, 4: 52, 6: 64, 7: 54, 8: 40, 9: 48, 10: 52, 11: 80},
-            settings=self.settings, widths_key="advisor")
+            settings=self.settings, widths_key="advisor",
+            fit_headers=True, stretch_floor=True)
         set_empty_hint(self.adv_view, "Loading prices from poe.ninja…")
         self.adv_view.setMinimumHeight(220)
         self.adv_view.selectionModel().selectionChanged.connect(self._on_adv_selected)
@@ -988,6 +997,9 @@ class MainWindow(QMainWindow):
         # did not — clicking a header did nothing. Sort the entries and
         # re-render; never QTableWidget.sortItems(), which moves cell
         # widgets (Qty/Keep spinboxes) away from their rows.
+        # 0.9.1: make_widget_table_resizable swaps in the grip header,
+        # which deletes the old one — re-fetch it before using it.
+        sh = self.stash_table.horizontalHeader()
         sh.setSortIndicatorShown(True)
         sh.sectionClicked.connect(self._on_stash_sort)
         set_empty_hint(self.stash_table, "Your stash is empty.\nAdd items above, or Ctrl+C them in-game.")
@@ -1135,24 +1147,32 @@ class MainWindow(QMainWindow):
         chains, cl = card()
         cl.addWidget(section("Currency chains — multi-hop loops"))
         cl.addWidget(subtle(
-            "Live rates are poe.ninja mid-prices. A loop priced at mids always closes at zero — "
-            "the exchange spread decides whether a loop really pays, so check each leg in the "
-            "exchange window before trading. Gold fees are estimates, shown not deducted."))
+            "Live rates are poe.ninja mid-prices. Every row is priced per 1 unit of its start "
+            "currency — that is why every In reads \"1 Chaos Orb\" or \"1 Divine Orb\", not a "
+            "trade size. A loop priced at mids always closes at zero, so rows differ only in "
+            "the gold fee and the biggest size the volumes support. One best loop per start "
+            "currency is shown, biggest size first. To find a loop that pays, test one below "
+            "with rates you read in the exchange window. Gold fees are estimates, shown not "
+            "deducted."))
         self.chain_verdict = subtle("")
         cl.addWidget(self.chain_verdict)
         self.chain_model = RowModel([
             Col("loop", "Loop"),
-            Col("inn", "In"),
-            Col("out", "Out"),
+            Col("inn", "In (1 unit)", "text", None,
+                tooltip="Amount in, per 1 unit of the start currency — a unit price, not a trade size"),
+            Col("out", "Out (1 unit)", "text", None,
+                tooltip="Amount out, per 1 unit of the start currency — a unit price, not a trade size"),
             Col("gross", "Gross", "num", lambda v: f"{v:+.1f}%",
                 lambda v: GREEN if v > 0 else None),
             Col("gold", "~Gold", "num", lambda v: f"{v:,}"),
+            Col("max", "Max", "num", lambda v: f"{v:,.0f}" if v else "—",
+                tooltip="Largest starting amount the daily volumes support, in units of the start currency — limited by the thinnest leg"),
             Col("verdict", "Verdict", "text", None,
                 lambda v: GREEN if v == "Pays" else RED),
         ])
         self.chain_view, _ = make_view(self.chain_model, stretch_col=0,
                                        settings=self.settings, widths_key="chain",
-                                       fit_headers=True)
+                                       fit_headers=True, stretch_floor=True)
         self.chain_view.setMinimumHeight(310)
         set_empty_hint(self.chain_view, "No liquid currency loops to evaluate.")
         cl.addWidget(self.chain_view)
@@ -1353,7 +1373,8 @@ class MainWindow(QMainWindow):
             Col("liq", "Liq", "num", lambda v: f"{v:.0f}", liq_color),
         ], self.icons)
         self.buy_view, self.buy_proxy = make_view(self.buy_model, badge_cols=(1,), stretch_col=0,
-                                                  settings=self.settings, widths_key="buy")
+                                                  settings=self.settings, widths_key="buy",
+                                                  fit_headers=True, stretch_floor=True)
         self.buy_view.setMinimumHeight(200)
         set_empty_hint(self.buy_view, "No liquid items are trading below their 7-day median.")
         self.buy_view.sortByColumn(4, Qt.AscendingOrder)
@@ -1385,7 +1406,15 @@ class MainWindow(QMainWindow):
         r.addWidget(self.shop_filter)
 
         self.shop_table = QTableWidget(0, 6)
-        self.shop_table.setHorizontalHeaderLabels(["Item", "Qty", "Total (Ex)", "vs 7d", "Verdict", ""])
+        # 0.9.1: terse headers with the full meaning in tooltips — the
+        # old "Total (Ex)" header clipped to "TAL (E" and "Verdict" to
+        # "RDI" at the table's width, because the columns were fitted
+        # to their contents ("317", "DIP") with no room for the header
+        # text. The fit below is header-aware now, so the headers fit.
+        self.shop_table.setHorizontalHeaderLabels(["Item", "Qty", "Total", "vs 7d", "Verdict", ""])
+        self.shop_table.horizontalHeaderItem(2).setToolTip("Total cost, Exalted Orbs")
+        self.shop_table.horizontalHeaderItem(3).setToolTip("Price vs its 7-day median")
+        self.shop_table.horizontalHeaderItem(4).setToolTip("DIP when trading below its 7-day median")
         self.shop_table.verticalHeader().setVisible(False)
         self.shop_table.verticalHeader().setDefaultSectionSize(34)
         self.shop_table.setShowGrid(False)
@@ -1395,7 +1424,8 @@ class MainWindow(QMainWindow):
         sh = self.shop_table.horizontalHeader()
         sh.setSectionResizeMode(0, QHeaderView.Stretch)
         # Qty stays fixed (76px): the spinbox inside it needs a fixed home.
-        make_widget_table_resizable(self.shop_table, self.settings, "shop", fixed_cols={1: 76, 5: 46})
+        make_widget_table_resizable(self.shop_table, self.settings, "shop", fixed_cols={1: 76, 5: 46},
+                                    fit_headers=True, stretch_floor=True)
         set_empty_hint(self.shop_table, "Your shopping list is empty.\nDouble-click a dip on the left to add it.")
         self.shop_table.setMinimumHeight(200)
         r.addWidget(self.shop_table, stretch=1)
@@ -1496,14 +1526,27 @@ class MainWindow(QMainWindow):
             if opp:
                 verd.setForeground(QColor(GREEN if "DIP" in opp.verdict else (RED if opp.verdict == "HIGH" else MUTED)))
             t.setItem(r, 4, verd)
-            rm = QPushButton("✕")
+            # 0.9.1: the remove button used to read "✕" (U+2715), which
+            # is in neither bundled font, so it rendered as a solid red
+            # block with no visible glyph. "×" (U+00D7) is in both
+            # Cinzel and Spectral and reads the same. That alone was
+            # not enough: the theme gives every QPushButton 16px of
+            # horizontal padding and a 44px min-height, which leaves a
+            # 32px-wide button zero room for its glyph — the text
+            # clipped to nothing even with a present glyph. The local
+            # override drops the padding and min-height for this
+            # icon-only button; the Settings "Remove" button keeps the
+            # normal padding.
+            rm = QPushButton("×")
             rm.setAccessibleName("Remove item")
+            rm.setToolTip("Remove from shopping list")
             rm.setObjectName("Danger")
+            rm.setStyleSheet("padding: 0px; min-height: 0px;")
             rm.setFixedWidth(32)
             rm.clicked.connect(lambda _=False, iid=e.item_id: (self.db.delete_shopping(self.league, iid), self.refresh_shopping()))
             t.setCellWidget(r, 5, rm)
         t.setUpdatesEnabled(True)
-        fit_column_widths(t)
+        fit_column_widths(t, fit_headers=True, stretch_floor=True)
         self._set_shop_summary(summary, len(entries))
 
     def _set_shop_summary(self, summary, n_entries: int) -> None:
@@ -1681,7 +1724,7 @@ class MainWindow(QMainWindow):
         # else. The headers used to spell out "Chaos each" / "Divine
         # each" / "24h volume (Div)" — 78–110px each — and with Chaos
         # each as the stretch column the fitted widths left it 25px at
-        # 1000x600. The terse headers match the Advisor's "Vol (Div)"
+        # 1000x600. The terse headers match the Advisor's "Vol"
         # and the subtitle above already says what one unit costs; the
         # full meaning lives in the tooltips.
         ev, _ = make_view(self.ex_model, stretch_col=0, sortable=False,
@@ -3826,7 +3869,7 @@ class MainWindow(QMainWindow):
     def _on_stash_sort(self, col: int) -> None:
         """Header click: sort by that column, click again to reverse.
 
-        Column 6 is the ✕ button — not sortable. Numeric columns sort
+        Column 6 is the × button — not sortable. Numeric columns sort
         descending on first click (highest Total / Qty first is what a
         seller wants); Item sorts A–Z first. The sell plan is untouched:
         its order is the plan, not a sort.
@@ -3888,10 +3931,11 @@ class MainWindow(QMainWindow):
             if c:
                 fcell.setForeground(QColor(c))
             t.setItem(r, 5, fcell)
-            rm = QPushButton("✕")
+            rm = QPushButton("×")
             rm.setAccessibleName("Remove item")
             rm.setObjectName("Danger")
             rm.setFixedWidth(34)
+            rm.setStyleSheet("padding: 0px; min-height: 0px;")
             rm.setToolTip("Remove from stash")
             rm.clicked.connect(lambda _=False, iid=e.item_id: (self.db.delete_stash(self.league, iid), self.refresh_stash()))
             t.setCellWidget(r, 6, rm)
@@ -4189,28 +4233,46 @@ class MainWindow(QMainWindow):
             hop3.blockSignals(False)
 
     def _refresh_chains(self) -> None:
-        """Live chain table + the verdict line for the user's loop, at
-        poe.ninja mid-prices. Runs with the recipes refresh."""
+        """Live chain table + the verdict line, at poe.ninja
+        mid-prices. Runs with the recipes refresh. The search
+        evaluates every loop, but the table shows one best loop per
+        start currency (see diversify_chains) — otherwise the top of
+        the table is five identical 2-hop Chaos loops, because at
+        mid-prices every loop's gross margin is ~0% and the ranking
+        ties all the way down."""
         if not self.market or not hasattr(self, "chain_model"):
             return
         self._fill_chain_combos()
-        chains = find_chains(self.market.items)
+        chains = diversify_chains(find_chains(self.market.items, top_n=None))
         rows = []
-        for c in chains[:5]:
+        for c in chains:
             tip = f"{c.loop_text}\n{c.verdict}"
+            if c.max_start_amount:
+                tip += (f"\nBiggest size the volumes support: "
+                        f"{c.max_start_amount:,.0f} {c.start_name}")
             if c.limiting_leg:
-                tip += f"\nLimited by {c.limiting_leg}"
+                tip += f" (limited by {c.limiting_leg})"
             rows.append({"loop": c.loop_text,
                          "inn": f"{c.start_amount:g} {c.start_name}",
                          "out": f"{c.end_amount:.2f} {c.start_name}",
                          "gross": c.gross_pct, "gold": c.est_gold_fee,
+                         "max": c.max_start_amount or 0.0,
                          "verdict": "Pays" if c.profitable else "Loses",
                          "_tip": tip})
         if not self.chain_model.update_rows(rows, key="loop"):
             self.chain_model.set_rows(rows)
+            # A fresh table sorts by column 0 descending in this Qt
+            # build, which would show the smallest loop first and hide
+            # the diversify order. Sort by Max (biggest size first)
+            # when the model is rebuilt — the same order diversify
+            # produces, and the loop the verdict line names. An
+            # in-place refresh keeps whatever sort the user chose,
+            # like the Advisor.
+            self.chain_view.sortByColumn(5, Qt.DescendingOrder)
         if chains:
+            best = chains[0]
             self.chain_verdict.setText(
-                f"Best loop at live mid-prices: {chains[0].loop_text} — {chains[0].verdict}. "
+                f"Best loop at live mid-prices: {best.loop_text} — {best.verdict}. "
                 "Mid-price loops always close at zero; only beating the mid on a leg can make one pay.")
         else:
             self.chain_verdict.setText("No liquid currency loops to evaluate right now.")
@@ -4345,10 +4407,12 @@ class MainWindow(QMainWindow):
             hl.setContentsMargins(8, 0, 0, 0)
             hl.addWidget(cb)
             t.setCellWidget(r, 4, holder)
-            rm = QPushButton("✕")
+            rm = QPushButton("×")
             rm.setAccessibleName("Remove item")
             rm.setObjectName("Danger")
             rm.setFixedWidth(34)
+            rm.setStyleSheet("padding: 0px; min-height: 0px;")
+            rm.setToolTip("Remove from watchlist")
             rm.clicked.connect(lambda _=False, wid=w.watch_id: (self.db.delete_watch(wid), self.refresh_watchlist()))
             t.setCellWidget(r, 5, rm)
         t.setUpdatesEnabled(True)
