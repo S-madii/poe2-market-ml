@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.2 — 2026-12-26 (branch `fix/0.9.2-advisor-split-sort-chains`)
+
+- Advisor table is resizable now. The Movers and Hot cards below it took the rest of the tab, so the table sat at its 220px minimum and showed about 3 rows at 1280x760. The table and the two cards are now in a vertical splitter the user can drag, and the split is saved like the horizontal one. The table never shows fewer than six rows (a floor measured from its own row and header heights), and the split has room to move in both directions — the default shows six rows with the load-error banner up and eight with live prices. The lower pane scrolls internally so Movers and Hot stay reachable when it is squeezed.
+- Header click sorts again. The 0.9.1 grip header never sorted: a header installed with setHorizontalHeader defaults to sectionsClickable off, and QTableView only turns clicking on for the header it creates itself. The grip header turns clicking on in its own constructor, so every table that installs one sorts. Dragging a divider still resizes (clamped at the header's own width) and double-clicking one still auto-fits.
+- Live chain table removed, tester kept. A loop priced at poe.ninja mid-prices always closes at exactly zero, so the live table could never show a working loop — every row read Loses, and the sizes and fees at the extremes (millions of Chaos, hundreds of millions of gold) read as broken. The table, its verdict line and the search behind it are gone; the loop tester stays and still prices any loop at rates read in the exchange window, with the same gold-fee estimator and stock-depth limits.
+
 ## 0.9.1 — 2026-12-26 (branch `fix/0.9.1-table-resize-chains`)
 
 - Advisor headers no longer clip. The fit is header-aware on the Advisor too, and the crush the 0.9.0 round hit is solved the other way: the Item column gets a floor measured from its own widest name (never below 120px, never above 480px) and the table scrolls horizontally when the fitted columns plus the floor do not fit the viewport, instead of crushing Item to 25px. "Vol (Div)" is shortened to "Vol" (tooltip carries the unit) and "7d %" to "7d%". A width saved from an earlier narrow layout no longer freezes a clipped header — the fit widens any column that clips its own header or content on the next refresh.

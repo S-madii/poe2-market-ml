@@ -140,6 +140,15 @@ class ResizeGripHeader(QHeaderView):
     own font), so dragging cannot clip a header. Double-click a
     divider auto-fits that column. Clicks away from a divider behave
     exactly as before — a click sorts, a divider click does nothing.
+
+    0.9.2: a header installed with setHorizontalHeader defaults to
+    sectionsClickable == False — QTableView only turns clicking on
+    for the header it creates itself — so the 0.9.1 header never
+    emitted sectionPressed / sectionClicked and no click sorted.
+    That is the whole regression: the mouse-handler overrides were
+    innocent (a plain swapped-in QHeaderView, and even a logging-only
+    subclass, sort no better). This class turns clicking on in
+    __init__ so every table that installs one sorts.
     """
 
     GRIP_PX = 8
@@ -148,6 +157,9 @@ class ResizeGripHeader(QHeaderView):
     def __init__(self, orientation, parent=None):
         super().__init__(orientation, parent)
         self.setMouseTracking(True)
+        # A swapped-in header is not clickable by default (see the
+        # class docstring); without this no header click sorts.
+        self.setSectionsClickable(True)
         self._drag_section = -1
         self._drag_start_x = 0
         self._drag_start_w = 0
@@ -277,7 +289,17 @@ def fit_column_widths(view, min_widths=None, max_widths=None, fit_headers=False,
                 if fit_headers:
                     need = max(need, hdr.sectionSizeHint(c))
                 fitted = max(lo, min(need, hi))
-            if c in manual:
+            if c in manual and column is None:
+                # A refresh never undoes a width the user chose. But
+                # a single-column fit only ever comes from
+                # double-clicking that column's divider (see
+                # fit_section) — the user explicitly asking for the
+                # fit — so it bypasses the manual guard below and
+                # sets the fitted width. Without this a dragged
+                # column could never be auto-fitted back: the fit
+                # refused to touch it at all on fit_headers=False
+                # tables, and only ever widened it on fit_headers
+                # ones.
                 if fit_headers or (c == stretch_col and stretch_floor):
                     view.setColumnWidth(c, max(view.columnWidth(c), fitted))
             else:

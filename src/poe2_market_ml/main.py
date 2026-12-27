@@ -89,7 +89,7 @@ from poe2_market_ml.domain.ml_engine import (
     SPIKE_THRESHOLD, PriceForecaster, Recommendation, goal_in_exalts, liquidity_score, rank_for_stage,
 )
 from poe2_market_ml.domain.planner import GOLD_FEE_NOTE, Flip, SellStep, check_watchlist, compute_net_worth, find_flips, plan_sales
-from poe2_market_ml.domain.chains import diversify_chains, evaluate_user_loop, find_chains
+from poe2_market_ml.domain.chains import evaluate_user_loop
 from poe2_market_ml.domain.pricecheck import check_price, exchange_ratios, search_maps
 from poe2_market_ml.domain.xp_tracker import XpEntry, validate_entry, xp_summary
 from poe2_market_ml.platform.clipboard_watch import parse_item_text
@@ -730,7 +730,22 @@ class MainWindow(QMainWindow):
             settings=self.settings, widths_key="advisor",
             fit_headers=True, stretch_floor=True)
         set_empty_hint(self.adv_view, "Loading prices from poe.ninja…")
-        self.adv_view.setMinimumHeight(220)
+        # 0.9.2: the table used to sit at a 220px minimum (about 3
+        # rows) because nothing in the tab's content-driven height
+        # pushed it taller — the Movers and Hot cards below it took
+        # the rest, and with the detail panel closed even the
+        # horizontal split's size hint was small, so the vertical
+        # splitter alone could not lift it: the split only divides
+        # what the tab gives it. The floor is now six rows, measured
+        # from the view itself (row height plus header height), so the
+        # table never shows fewer than six rows at any window size.
+        # The splitter still lets the user drag it taller, and the
+        # lower pane scrolls.
+        _row_h = self.adv_view.verticalHeader().defaultSectionSize()
+        _hdr_h = self.adv_view.horizontalHeader().sizeHint().height()
+        _frame = 2 * self.adv_view.frameWidth()
+        _table_floor = 6 * _row_h + _hdr_h + _frame
+        self.adv_view.setMinimumHeight(_table_floor)
         self.adv_view.selectionModel().selectionChanged.connect(self._on_adv_selected)
         self.adv_view.doubleClicked.connect(lambda _: self._add_selected_to_stash())
         self.adv_view.horizontalHeader().sortIndicatorChanged.connect(self._on_adv_sort_changed)
@@ -845,7 +860,49 @@ class MainWindow(QMainWindow):
         split.setCollapsible(1, True)
         split.setSizes([900, 340])
         self.adv_split = split
-        lay.addWidget(split, stretch=1)
+
+        # 0.9.2: the table used to sit at its 220px minimum (about 3
+        # rows) because the Movers and Hot cards below it took the rest
+        # of the tab's height — the user could not see more rows without
+        # scrolling the whole tab. The table and the two cards now live
+        # in a vertical splitter the user can drag, and the split is
+        # persisted like the horizontal one. The lower pane scrolls
+        # internally so Movers and Hot stay reachable when it is
+        # squeezed. Neither pane collapses to nothing.
+        lower = QWidget()
+        lower_lay = QVBoxLayout(lower)
+        lower_lay.setContentsMargins(0, 0, 0, 0)
+        lower_lay.setSpacing(10)
+        lower_scroll = QScrollArea()
+        lower_scroll.setWidgetResizable(True)
+        lower_scroll.setFrameShape(QFrame.NoFrame)
+        lower_scroll.setWidget(lower)
+        lower_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        lower_scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        lower_scroll.setMinimumHeight(160)
+        self.adv_lower_scroll = lower_scroll
+        vsplit = QSplitter(Qt.Vertical)
+        vsplit.addWidget(split)
+        vsplit.addWidget(lower_scroll)
+        vsplit.setStretchFactor(0, 3)
+        vsplit.setStretchFactor(1, 1)
+        vsplit.setHandleWidth(6)
+        vsplit.setCollapsible(0, False)
+        vsplit.setCollapsible(1, False)
+        # The split needs room to move: the tab's height is
+        # content-driven and lands exactly on the children's
+        # minimums, which would wedge the handle — neither pane
+        # could shrink, so dragging would do nothing. Give the
+        # splitter a minimum height two rows taller than the
+        # children's minimums: the extra splits between the table
+        # and the lower pane (six rows by default with the
+        # load-error banner up, eight with live prices), and the
+        # handle has room in both directions. The setSizes call is
+        # gone: the layout's stretch distribution sets the default,
+        # a saved split still restores from settings.
+        vsplit.setMinimumHeight(_table_floor + 160 + 6 + 2 * _row_h)
+        self.adv_vsplit = vsplit
+        lay.addWidget(vsplit, stretch=1)
 
         # 0.7.0: Movers — the 5 biggest 24h risers and fallers among
         # genuinely liquid items (see liquid_movers), as a compact grid:
@@ -891,7 +948,7 @@ class MainWindow(QMainWindow):
         for c in range(1, 6):
             grid.setColumnStretch(c, 1)
         m.addLayout(grid)
-        lay.addWidget(movers)
+        lower_lay.addWidget(movers)
 
         # 0.9.0: Hot items — the volume-spike data the model already
         # computes (today's volume / the item's median daily volume),
@@ -917,7 +974,7 @@ class MainWindow(QMainWindow):
             cell_lay.addWidget(text, stretch=1)
             h.addWidget(cell)
             self.hot_rows.append((cell, icon, text))
-        lay.addWidget(hot)
+        lower_lay.addWidget(hot)
 
         self.adv_cat.currentTextChanged.connect(self._on_adv_filter_changed)
         self.adv_search.textChanged.connect(self._on_adv_filter_changed)
@@ -1139,43 +1196,19 @@ class MainWindow(QMainWindow):
         exp_row.addStretch()
         lay.addLayout(exp_row)
 
-        # 0.9.0: Currency chains — multi-hop loops. The live table prices
-        # every 2–4 hop loop over the liquid currencies at poe.ninja
-        # mid-prices; the tester prices a loop at rates the user read
-        # in the exchange window. See domain/chains.py for why a loop
-        # priced at mids can never show a profit.
+        # 0.9.2: the live chain table is gone — poe.ninja gives
+        # mid-prices only, and a loop priced at mids always closes at
+        # zero, so every row read Loses and the sizes and fees at the
+        # extremes read as broken numbers. What stays is the tester:
+        # it prices a loop at rates the user read in the exchange
+        # window, which is where a loop can actually pay.
         chains, cl = card()
         cl.addWidget(section("Currency chains — multi-hop loops"))
         cl.addWidget(subtle(
-            "Live rates are poe.ninja mid-prices. Every row is priced per 1 unit of its start "
-            "currency — that is why every In reads \"1 Chaos Orb\" or \"1 Divine Orb\", not a "
-            "trade size. A loop priced at mids always closes at zero, so rows differ only in "
-            "the gold fee and the biggest size the volumes support. One best loop per start "
-            "currency is shown, biggest size first. To find a loop that pays, test one below "
+            "Live rates are poe.ninja mid-prices, and a loop priced at mids always closes at "
+            "zero — so there is no live table: every loop would read Loses. Test a loop below "
             "with rates you read in the exchange window. Gold fees are estimates, shown not "
             "deducted."))
-        self.chain_verdict = subtle("")
-        cl.addWidget(self.chain_verdict)
-        self.chain_model = RowModel([
-            Col("loop", "Loop"),
-            Col("inn", "In (1 unit)", "text", None,
-                tooltip="Amount in, per 1 unit of the start currency — a unit price, not a trade size"),
-            Col("out", "Out (1 unit)", "text", None,
-                tooltip="Amount out, per 1 unit of the start currency — a unit price, not a trade size"),
-            Col("gross", "Gross", "num", lambda v: f"{v:+.1f}%",
-                lambda v: GREEN if v > 0 else None),
-            Col("gold", "~Gold", "num", lambda v: f"{v:,}"),
-            Col("max", "Max", "num", lambda v: f"{v:,.0f}" if v else "—",
-                tooltip="Largest starting amount the daily volumes support, in units of the start currency — limited by the thinnest leg"),
-            Col("verdict", "Verdict", "text", None,
-                lambda v: GREEN if v == "Pays" else RED),
-        ])
-        self.chain_view, _ = make_view(self.chain_model, stretch_col=0,
-                                       settings=self.settings, widths_key="chain",
-                                       fit_headers=True, stretch_floor=True)
-        self.chain_view.setMinimumHeight(310)
-        set_empty_hint(self.chain_view, "No liquid currency loops to evaluate.")
-        cl.addWidget(self.chain_view)
         cl.addWidget(section("Test a loop with rates you read in-game"))
         cl.addWidget(subtle(
             "Enter what the exchange window shows for each leg, as units of the target you get "
@@ -2617,6 +2650,10 @@ class MainWindow(QMainWindow):
             state = s.value("adv_split_state")
             if state is not None:
                 self.adv_split.restoreState(state)
+        if hasattr(self, "adv_vsplit"):
+            state = s.value("adv_vsplit_state")
+            if state is not None:
+                self.adv_vsplit.restoreState(state)
         self.col_status.setText("Status: " + collector.status())
         self._refresh_sync_status()
         if hasattr(self, "flip_min_profit_s"):
@@ -2656,6 +2693,8 @@ class MainWindow(QMainWindow):
         s.setValue("stash_sort_desc", 1 if self._stash_sort_order == Qt.DescendingOrder else 0)
         if hasattr(self, "adv_split"):
             s.setValue("adv_split_state", self.adv_split.saveState())
+        if hasattr(self, "adv_vsplit"):
+            s.setValue("adv_vsplit_state", self.adv_vsplit.saveState())
 
     def _clamp_to_screen(self) -> None:
         """Shrink/move the window into the primary screen's available area.
@@ -4134,7 +4173,9 @@ class MainWindow(QMainWindow):
             f"No flips clear your thresholds (profit ≥ {mn_profit:g} Ex, spread ≥ {mn_roi:g}%, "
             f"liquidity ≥ {mn_liq:g}, volume ≥ {mn_vol:g} Divine/day). "
             "Lower a threshold in Settings to see more.")
-        self._refresh_chains()
+        # The loop tester's currency lists come from the live market,
+        # so fill them here now the live chain table is gone (0.9.2).
+        self._fill_chain_combos()
 
     def _set_flip_rows(self, rows: list[dict]) -> None:
         """Set flip rows, preserving scroll position (see RowModel.update_rows)."""
@@ -4231,51 +4272,6 @@ class MainWindow(QMainWindow):
             if idx >= 0:
                 hop3.setCurrentIndex(idx)
             hop3.blockSignals(False)
-
-    def _refresh_chains(self) -> None:
-        """Live chain table + the verdict line, at poe.ninja
-        mid-prices. Runs with the recipes refresh. The search
-        evaluates every loop, but the table shows one best loop per
-        start currency (see diversify_chains) — otherwise the top of
-        the table is five identical 2-hop Chaos loops, because at
-        mid-prices every loop's gross margin is ~0% and the ranking
-        ties all the way down."""
-        if not self.market or not hasattr(self, "chain_model"):
-            return
-        self._fill_chain_combos()
-        chains = diversify_chains(find_chains(self.market.items, top_n=None))
-        rows = []
-        for c in chains:
-            tip = f"{c.loop_text}\n{c.verdict}"
-            if c.max_start_amount:
-                tip += (f"\nBiggest size the volumes support: "
-                        f"{c.max_start_amount:,.0f} {c.start_name}")
-            if c.limiting_leg:
-                tip += f" (limited by {c.limiting_leg})"
-            rows.append({"loop": c.loop_text,
-                         "inn": f"{c.start_amount:g} {c.start_name}",
-                         "out": f"{c.end_amount:.2f} {c.start_name}",
-                         "gross": c.gross_pct, "gold": c.est_gold_fee,
-                         "max": c.max_start_amount or 0.0,
-                         "verdict": "Pays" if c.profitable else "Loses",
-                         "_tip": tip})
-        if not self.chain_model.update_rows(rows, key="loop"):
-            self.chain_model.set_rows(rows)
-            # A fresh table sorts by column 0 descending in this Qt
-            # build, which would show the smallest loop first and hide
-            # the diversify order. Sort by Max (biggest size first)
-            # when the model is rebuilt — the same order diversify
-            # produces, and the loop the verdict line names. An
-            # in-place refresh keeps whatever sort the user chose,
-            # like the Advisor.
-            self.chain_view.sortByColumn(5, Qt.DescendingOrder)
-        if chains:
-            best = chains[0]
-            self.chain_verdict.setText(
-                f"Best loop at live mid-prices: {best.loop_text} — {best.verdict}. "
-                "Mid-price loops always close at zero; only beating the mid on a leg can make one pay.")
-        else:
-            self.chain_verdict.setText("No liquid currency loops to evaluate right now.")
 
     def _evaluate_chain_form(self) -> None:
         """Price the loop the user entered, at their rates."""
