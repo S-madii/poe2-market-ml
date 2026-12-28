@@ -197,7 +197,7 @@ class ForecastRangeTests(_Base):
 
 
 class HotItemsTests(_Base):
-    def test_spiked_item_listed_with_multiple_and_halved(self):
+    def test_spiked_item_listed_with_multiple(self):
         fc = self._active_forecaster(spike={"chaos": 3.2, "regal": 2.1})
         win = self._window_with_items(fc)
         try:
@@ -205,7 +205,8 @@ class HotItemsTests(_Base):
             shown = [t.text() for cell, _, t in win.hot_rows if not cell.isHidden()]
             self.assertEqual(len(shown), 2)
             self.assertIn("Chaos Orb — 3.2× usual volume", shown[0])
-            self.assertIn("forecast halved", shown[0])
+            # 0.9.3: the halving is gone, so the row must not promise one.
+            self.assertNotIn("halved", shown[0])
             self.assertIn("Regal Orb — 2.1× usual volume", shown[1])
         finally:
             self._close(win)

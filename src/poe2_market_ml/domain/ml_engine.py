@@ -76,13 +76,14 @@ SHOCK_LIQUID_MIN_VOLUME = 1.0
 # 0.7.7 — per-item volume spike. Today's 24h volume divided by the
 # item's own median daily volume over the last SPIKE_WINDOW_DAYS days.
 # A ratio at or above SPIKE_THRESHOLD means the market is reacting to
-# something, so the item's forecast is shrunk by SPIKE_SHRINK on top
-# of the validated shrink — the recent price is less trustworthy when
-# volume explodes. The ratio is also a model feature (log scale), so
-# the model can learn what spikes usually mean.
+# something. The ratio is a model feature (log scale), so the model can
+# learn what spikes usually mean — and that is all it is since 0.9.3:
+# 0.7.7 also halved a spiked item's forecast on top of the validated
+# shrink, but measuring on real history (Dec 2026, the user's database)
+# showed the halving hurt every walk-forward fold, so the halving is
+# gone and the feature is the ratio alone.
 SPIKE_WINDOW_DAYS = 7
 SPIKE_THRESHOLD = 2.0
-SPIKE_SHRINK = 0.5
 
 
 @dataclass
@@ -201,14 +202,6 @@ def volume_spike_ratio(today_volume: float, recent_volumes: list[float]) -> floa
         return 1.0
     baseline = float(np.median(recent))
     return float(today_volume) / baseline if baseline > 0 else 1.0
-
-
-def _spike_shrink(ratio: float) -> float:
-    """Extra forecast shrink for a spiked item (0.7.7): half the forecast
-    when today's volume is at least SPIKE_THRESHOLD times its usual
-    level. Applied on top of the validated shrink, in training folds
-    and in the final forecast alike, so the gate measures what ships."""
-    return SPIKE_SHRINK if ratio >= SPIKE_THRESHOLD else 1.0
 
 
 def spike_ratios(volumes: list[float]) -> list[float]:
@@ -381,7 +374,7 @@ class PriceForecaster:
                  time.monotonic() - started, len(series), self.report.local_history_items)
 
         # Build every sample once (vectorised per item), tagged with its age (0 = most recent day of that series)
-        X_parts, y_parts, w_parts, age_parts, spike_parts = [], [], [], [], []
+        X_parts, y_parts, w_parts, age_parts = [], [], [], []
         for iid, rets in series.items():
             n = len(rets)
             if n <= WINDOW:
@@ -395,8 +388,6 @@ class PriceForecaster:
             y_parts.append(np.clip(arr[WINDOW:], -TARGET_CLIP, TARGET_CLIP))
             w_parts.append(np.full(n - WINDOW, 0.3 + math.log1p(max(0.0, it.volume_divine))))  # trust liquid markets more
             age_parts.append(np.arange(n - 1 - WINDOW, -1, -1))
-            spike_parts.append(np.asarray([_spike_shrink(r) for r in ratios], dtype=float)
-                               if ratios else np.ones(n - WINDOW))
         y = np.concatenate(y_parts) if y_parts else np.empty(0)
         self.report.samples = len(y)
         log.info("train: %d samples built in %.1fs", len(y), time.monotonic() - started)
@@ -406,7 +397,6 @@ class PriceForecaster:
             return self.report
         X_a, y_a = np.vstack(X_parts), y
         w_a, age_a = np.concatenate(w_parts), np.concatenate(age_parts)
-        spike_a = np.concatenate(spike_parts)
 
         # ---- 0.7.7: measure shock days first, then leave them out of
         # the gate. The gate asks whether the model beats flat on
@@ -441,7 +431,7 @@ class PriceForecaster:
             m = self._new_model()
             m.fit(X_a[tr], y_a[tr], sample_weight=w_a[tr])
             log.info("train: fold %d fit finished in %.1fs (test=%d)", k, time.monotonic() - t_fold, int(te.sum()))
-            fold_preds.append((m.predict(X_a[te]), y_a[te], w_a[te], spike_a[te]))
+            fold_preds.append((m.predict(X_a[te]), y_a[te], w_a[te]))
         self.report.shock_folds_skipped = skipped
         if not fold_preds:
             if skipped:
@@ -454,9 +444,9 @@ class PriceForecaster:
 
         def gains(shrink: float) -> list[float]:
             out = []
-            for p, yt, wt, sp in fold_preds:
+            for p, yt, wt in fold_preds:
                 naive = np.average(np.abs(yt), weights=wt)
-                model = np.average(np.abs(p * shrink * sp - yt), weights=wt)
+                model = np.average(np.abs(p * shrink - yt), weights=wt)
                 out.append((1.0 - model / naive) * 100.0 if naive > 0 else 0.0)
             return out
 
@@ -471,28 +461,28 @@ class PriceForecaster:
         # Per-fold error (with the chosen shrink), so diagnostics show every
         # fold, not just fold 0.
         self.report.fold_maes = [
-            (round(float(np.average(np.abs(p * best * sp - yt), weights=wt)), 4),
+            (round(float(np.average(np.abs(p * best - yt), weights=wt)), 4),
              round(float(np.average(np.abs(yt), weights=wt)), 4))
-            for p, yt, wt, sp in fold_preds
+            for p, yt, wt in fold_preds
         ]
         # Empirical interval from the same walk-forward residuals the
         # gate just judged: where actual returns landed relative to the
         # (shrunk) predictions on unseen days. Percentiles, not a
         # normal approximation — daily returns are fat-tailed.
-        residuals = np.concatenate([yt - p * best * sp for p, yt, _wt, sp in fold_preds])
+        residuals = np.concatenate([yt - p * best for p, yt, _wt in fold_preds])
         self.report.residual_p10 = round(float(np.percentile(residuals, 10)), 4)
         self.report.residual_p90 = round(float(np.percentile(residuals, 90)), 4)
         self.report.confidence = (
             "Moderate" if self.report.local_history_items >= 5 and self.report.distinct_days >= 14
             else "Limited"
         )
-        p0, y0, w0, sp0 = fold_preds[0]
+        p0, y0, w0 = fold_preds[0]
         self.report.holdout = len(y0)
         self.report.mae_naive = float(np.average(np.abs(y0), weights=w0))
-        self.report.mae_model = float(np.average(np.abs(p0 * best * sp0 - y0), weights=w0))
+        self.report.mae_model = float(np.average(np.abs(p0 * best - y0), weights=w0))
         moved = np.abs(y0) > 0.02
         if moved.any():
-            self.report.direction_acc = float(np.mean(np.sign(p0[moved] * sp0[moved]) == np.sign(y0[moved])))
+            self.report.direction_acc = float(np.mean(np.sign(p0[moved]) == np.sign(y0[moved])))
         self.report.useful = float(np.mean(g)) >= USEFUL_MEAN_GAIN and min(g) >= USEFUL_WORST_FOLD
 
         # ---- final model on all data, forecast tomorrow
@@ -507,8 +497,11 @@ class PriceForecaster:
             # 0.7.7: today's volume-spike ratio per item — today's live
             # 24h volume against the median of the recent daily volumes.
             # Sparkline items have no daily volumes, so 1.0 (no spike).
-            # A spiked item's forecast is halved on top of the validated
-            # shrink, the same rule the walk-forward folds just measured.
+            # The ratio is a model feature (log scale, same as in the
+            # folds), and since 0.9.3 that is all it is: the forecast
+            # used to be halved on top of the validated shrink for a
+            # spiked item, but real-history measurement showed the
+            # halving hurt every fold, so it is gone.
             feats, ratios = [], []
             for i in ids:
                 vols = vol_series.get(i, [])
@@ -521,7 +514,6 @@ class PriceForecaster:
                     np.asarray([math.log(max(0.1, min(10.0, ratio)))]))[0])
             feats = np.vstack(feats)
             preds = np.clip(self.model.predict(feats) * best, -0.35, 0.35)
-            preds = preds * np.asarray([_spike_shrink(r) for r in ratios])
             self.forecasts = {i: float(p) for i, p in zip(ids, preds)}
 
         folds_txt = " / ".join(f"{x:+.1f}%" for x in g)

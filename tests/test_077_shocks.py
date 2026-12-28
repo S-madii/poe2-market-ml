@@ -21,12 +21,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from poe2_market_ml.data.fetcher import EXCHANGE_CATEGORIES, MarketItem
 from poe2_market_ml.domain.ml_engine import (
     SHOCK_BIG_MOVE,
-    SPIKE_SHRINK,
     SPIKE_THRESHOLD,
     WINDOW,
     PriceForecaster,
     _feature_matrix,
-    _spike_shrink,
     detect_market_shock,
     spike_ratios,
     volume_spike_ratio,
@@ -78,13 +76,6 @@ class VolumeSpikeTests(unittest.TestCase):
         self.assertEqual(len(ratios), 6)
         self.assertAlmostEqual(ratios[-1], 4.0)
         self.assertAlmostEqual(ratios[0], 1.0)
-
-    def test_spike_shrink_halves_only_spiked_forecasts(self) -> None:
-        self.assertEqual(_spike_shrink(1.0), 1.0)
-        self.assertEqual(_spike_shrink(1.99), 1.0)
-        self.assertEqual(_spike_shrink(SPIKE_THRESHOLD), SPIKE_SHRINK)
-        self.assertEqual(_spike_shrink(5.0), SPIKE_SHRINK)
-
 
 class ShockDetectionTests(unittest.TestCase):
     def _series(self, shock_last_day: bool) -> tuple[dict, dict]:
@@ -204,11 +195,13 @@ class ShockFallbackTests(unittest.TestCase):
                          [s.item.item_id for s in plan_dead.steps])
         self.assertTrue(all("Forecast" not in s.reason for s in plan_shock.steps))
 
-    def test_spiked_item_forecast_is_halved(self) -> None:
-        # Two identical items except today's volume: one trades at its
-        # usual level, the other at 4x. Same return history, so the
-        # model sees the same price pattern; the spiked one's shipped
-        # forecast must be the base prediction times the spike shrink.
+    def test_spiked_item_forecast_is_not_halved(self) -> None:
+        # 0.9.3: the ×0.5 halving is gone. Two identical items except
+        # today's volume: one trades at its usual level, the other at
+        # 4x. Same return history, so the model sees the same price
+        # pattern; the spiked one's shipped forecast must now be the
+        # base prediction times the validated shrink only, and the
+        # spike ratio is still recorded (it is a model feature).
         rng = random.Random(3)
         items, closes, volumes = [], {}, {}
         for i in range(120):
@@ -225,14 +218,14 @@ class ShockFallbackTests(unittest.TestCase):
         self.assertAlmostEqual(forecaster.volume_spike["item-0"], 4.0)
         self.assertAlmostEqual(forecaster.volume_spike["item-1"], 1.0)
         # Recompute the base prediction for item-0 from the fitted
-        # model and check the shipped forecast is that times the shrink.
+        # model and check the shipped forecast is that times the shrink
+        # — no halving on top.
         series = forecaster._series(items, closes)
         feats = _feature_matrix(
             np.asarray(series["item-0"][-WINDOW:]).reshape(1, -1), items[0],
             np.asarray([math.log(4.0)]))
         base = float(np.clip(forecaster.model.predict(feats)[0] * forecaster.report.shrink, -0.35, 0.35))
-        self.assertAlmostEqual(forecaster.forecasts["item-0"], base * SPIKE_SHRINK, places=6)
-        self.assertNotEqual(forecaster.forecasts["item-0"], base)
+        self.assertAlmostEqual(forecaster.forecasts["item-0"], base, places=6)
 
 
 if __name__ == "__main__":

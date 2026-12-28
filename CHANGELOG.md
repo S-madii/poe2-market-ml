@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.3 — 2026-12-28 (branch `fix/0.9.3-drop-spike-halving`)
+
+- Volume-spike forecast halving dropped, spike ratio kept as a model feature. Measured on real history — the user's database, Dec 11–28, 620 items, 614 with ≥8 days, closes and volumes perfectly aligned: the spike log-ratio feature helps (walk-forward gate FAIL +1.02% without volumes → PASS +3.38% as shipped, direction accuracy 0.594 → 0.682), but the ×0.5 halving on top of the validated shrink hurt every fold, and removing just the halving lifts mean gain to +7.50%. So the halving is gone from the walk-forward folds and the final forecast alike — the gate still measures what ships — and the ratio stays a log feature the model learns from. The Hot list and the detail panel no longer say a forecast was halved for a spike; they only say the volume is spiking. Evidence is moderate, not strong (3 test days, one fold dominates the mean), but the halving hurt on all three folds.
+
 ## 0.9.2 — 2026-12-26 (branch `fix/0.9.2-advisor-split-sort-chains`)
 
 - Advisor table is resizable now. The Movers and Hot cards below it took the rest of the tab, so the table sat at its 220px minimum and showed about 3 rows at 1280x760. The table and the two cards are now in a vertical splitter the user can drag, and the split is saved like the horizontal one. The table never shows fewer than six rows (a floor measured from its own row and header heights), and the split has room to move in both directions — the default shows six rows with the load-error banner up and eight with live prices. The lower pane scrolls internally so Movers and Hot stay reachable when it is squeezed.
