@@ -953,8 +953,10 @@ class MainWindow(QMainWindow):
         # 0.9.0: Hot items — the volume-spike data the model already
         # computes (today's volume / the item's median daily volume),
         # surfaced as a list instead of hiding in the diagnostics: the
-        # spike multiple, the 24h direction, and whether the forecast
-        # was halved for it. Only real volume data, top 5 by spike.
+        # spike multiple and the 24h direction. Only real volume data,
+        # top 5 by spike. (0.9.3: the list used to say whether the
+        # forecast was halved for the spike — the halving is gone, the
+        # ratio is a model feature only.)
         hot, h = card(margins=(16, 10, 16, 10))
         h.addWidget(section("Hot — trading at ≥2× usual volume"))
         self.hot_empty = subtle("No item is trading at 2× its usual volume right now.")
@@ -3727,9 +3729,8 @@ class MainWindow(QMainWindow):
     def _refresh_hot(self) -> None:
         """Hot items: trading at >= 2x their usual volume (the spike
         ratio the model already computes in forecaster.volume_spike).
-        Top 5 by spike multiple, with the 24h direction and whether
-        the forecast was halved for the spike. Runs with the movers,
-        so it refreshes on load and again when training lands."""
+        Top 5 by spike multiple, with the 24h direction. Runs with the
+        movers, so it refreshes on load and again when training lands."""
         if not self.market or not hasattr(self, "hot_rows"):
             return
         by_id = self.market.by_id
@@ -3745,8 +3746,7 @@ class MainWindow(QMainWindow):
             ratio, it = hot[i]
             chg = change_24h(it.sparkline)
             chg_txt = f" ({chg:+.1f}% in 24h)" if chg is not None else ""
-            halved = " · forecast halved" if self.forecaster.report.forecasts_active else ""
-            text.setText(f"{it.name} — {ratio:.1f}× usual volume{chg_txt}{halved}")
+            text.setText(f"{it.name} — {ratio:.1f}× usual volume{chg_txt}")
             self._set_icon_label(icon, it)
 
     def _advisor_hint_text(self) -> str:
@@ -3809,13 +3809,16 @@ class MainWindow(QMainWindow):
         f["24h volume"].setText((f"{it.volume_divine:,.0f}" if it.volume_divine >= 100 else f"{it.volume_divine:.2f}") + " Divine")
         f["Liquidity"].setText(f"{rec.liquidity:.0f} / 100")
         note = "" if self.forecaster.report.useful else "  (info only)"
-        # 0.7.7: say why a forecast is weak — a volume spike halves it,
-        # a patch-notes mention makes it unreliable outright.
+        # 0.7.7: say why a forecast is weak — a volume spike means the
+        # recent price is less trustworthy, a patch-notes mention makes
+        # it unreliable outright. The spike ratio is a model feature
+        # (0.9.3: the forecast used to be halved for a spike, that is
+        # gone — the note now only says the volume is spiking).
         if self.forecaster.is_patch_flagged(it.item_id):
             note += f" — named in “{self.forecaster.patch_flag_source}”, forecast unreliable"
         spike = self.forecaster.volume_spike.get(it.item_id, 1.0)
         if spike >= SPIKE_THRESHOLD:
-            note += f" — volume {spike:.1f}× its usual level, forecast halved"
+            note += f" — volume {spike:.1f}× its usual level"
         # 0.9.0: the 80% range from walk-forward residuals (PR #30
         # computed it, nothing showed it). Only when the forecast is
         # actually driving anything: an active model and an item the
